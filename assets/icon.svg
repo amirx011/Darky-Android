@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="tile" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#1E3157"/>
+      <stop offset="50%" stop-color="#121F3A"/>
+      <stop offset="100%" stop-color="#070D1A"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#7DB2FF" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1B3057"/>
+      <stop offset="100%" stop-color="#0A1529"/>
+    </linearGradient>
+    <linearGradient id="frame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E4EFFF"/>
+      <stop offset="100%" stop-color="#6E9BF2"/>
+    </linearGradient>
+    <linearGradient id="bat" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F4F8FF"/>
+      <stop offset="45%" stop-color="#BFD9FF"/>
+      <stop offset="100%" stop-color="#6E9BF2"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#7DB2FF" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#7DB2FF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#7DB2FF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="496" height="496" rx="116" fill="url(#tile)"/>
+  <rect x="8" y="8" width="496" height="496" rx="116" fill="none" stroke="url(#edge)" stroke-width="3"/>
+  <rect x="64" y="84" width="384" height="344" rx="46" fill="url(#screen)" stroke="url(#frame)" stroke-width="14"/>
+  <ellipse cx="256" cy="266" rx="150" ry="110" fill="url(#glow)"/>
+  <path d="M 256 226 C 268 210 280 194 292 174 C 300 190 305 216 306 242 C 344 232 388 220 420 190 Q 406 238 384 286 Q 370 256 354 250 Q 343 276 333 306 Q 320 278 304 272 Q 296 292 288 318 Q 276 294 268 288 Q 262 318 256 350 Q 250 318 244 288 Q 236 294 224 318 Q 216 292 208 272 Q 192 278 179 306 Q 169 276 158 250 Q 142 256 128 286 Q 106 238 92 190 C 124 220 168 232 206 242 C 207 216 212 190 220 174 C 232 194 244 210 256 226 Z" fill="url(#bat)"/>
+  <g fill="#0D1A33" fill-opacity="0.72">
+    <ellipse cx="241" cy="242" rx="5" ry="3.6" transform="rotate(-14 241 242)"/>
+    <ellipse cx="271" cy="242" rx="5" ry="3.6" transform="rotate(14 271 242)"/>
+  </g>
+  <path d="M188 374 L203 386 L188 398" fill="none" stroke="#7DB2FF" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="214" y="393" width="30" height="10" rx="5" fill="#B8D5FF"/>
+</svg>
