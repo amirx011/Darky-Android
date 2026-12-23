@@ -111,10 +111,11 @@ runtime can also be rebuilt directly with `scripts/build-android-runtime.sh`
 releases publish signed APKs for `arm64-v8a` and `x86_64`
 (`darky-android-<version>-<abi>.apk`); the workflow decodes the
 `DARKY_ANDROID_KEYSTORE_BASE64` repository secret and refuses tagged releases
-without it. Manual `workflow_dispatch` runs can set `allow_debug_sign` for
-debug-signed test builds without creating a release. The `CI` workflow runs
-workspace tests, clippy, script/helper syntax checks, Android target checks and
-Java compilation on pushes and pull requests.
+without it. Manual `workflow_dispatch` runs can set `allow_debug_sign` for debug-signed test
+builds, and `publish_release` to create a GitHub Release for `v<VERSION>` from
+the built APKs (debug-signed when the keystore secret is absent). The `CI`
+workflow runs workspace tests, clippy, script/helper syntax checks, Android
+target checks and Java compilation on pushes and pull requests.
 
 The APK targets API 28 with `requestLegacyExternalStorage` for legacy storage
 and W^X compatibility.

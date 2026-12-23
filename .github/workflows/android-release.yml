@@ -10,6 +10,11 @@ on:
         required: false
         default: false
         type: boolean
+      publish_release:
+        description: "Publish a GitHub Release for v<VERSION> from this manual run"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -129,7 +134,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
     needs: [build]
     runs-on: ubuntu-24.04
     permissions:
@@ -176,6 +181,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          ALLOW_DEBUG_SIGN: ${{ github.event.inputs.allow_debug_sign }}
         run: |
           set -euo pipefail
           version="$(tr -d '[:space:]' < VERSION)"
@@ -184,7 +190,14 @@ jobs:
             echo "Release $tag already exists; bump VERSION instead of overwriting it" >&2
             exit 1
           fi
-          gh release create "$tag" release/* \
-            --title "Darky Android ${version}" \
-            --target "${GITHUB_SHA}" \
-            --generate-notes
+          args=(--title "Darky Android ${version}" --target "${GITHUB_SHA}")
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            args+=(--generate-notes)
+          else
+            notes="Manual release from \`${GITHUB_SHA:0:7}\`."
+            if [ "${ALLOW_DEBUG_SIGN:-false}" = "true" ]; then
+              notes+=" APKs are debug-signed because no release keystore secret was available for this run."
+            fi
+            args+=(--notes "$notes")
+          fi
+          gh release create "$tag" release/* "${args[@]}"
