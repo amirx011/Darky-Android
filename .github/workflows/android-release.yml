@@ -4,6 +4,12 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      allow_debug_sign:
+        description: "Allow a debug-signed test build when the release keystore secret is absent"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -70,20 +76,49 @@ jobs:
             echo "DARKY_ANDROID_KEYSTORE=$RUNNER_TEMP/darky-release.jks" >> "$GITHUB_ENV"
           fi
 
+      - name: Require release signing on tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          test -n "${DARKY_ANDROID_KEYSTORE:-}" || {
+            echo "Tagged releases require the DARKY_ANDROID_KEYSTORE_BASE64 secret" >&2
+            exit 1
+          }
+
       - name: Build signed Android APK
         env:
           DARKY_ANDROID_KEY_ALIAS: ${{ secrets.DARKY_ANDROID_KEY_ALIAS }}
           DARKY_ANDROID_KEYSTORE_PASS: ${{ secrets.DARKY_ANDROID_KEYSTORE_PASS }}
           DARKY_ANDROID_KEY_PASS: ${{ secrets.DARKY_ANDROID_KEY_PASS }}
+          ALLOW_DEBUG_SIGN: ${{ github.event.inputs.allow_debug_sign }}
         run: |
           set -euo pipefail
           version="$(tr -d '[:space:]' < VERSION)"
           out="packaging/out/android-${{ matrix.abi }}/darky-android-${version}-${{ matrix.abi }}.apk"
+          sign_args=()
+          if [ "${ALLOW_DEBUG_SIGN:-false}" = "true" ]; then
+            if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+              echo "allow_debug_sign is not permitted for tag builds" >&2
+              exit 1
+            fi
+            sign_args+=(--allow-debug-sign)
+          fi
           bash scripts/build-android.sh \
             --release \
+            "${sign_args[@]}" \
             --target "${{ matrix.rust_target }}" \
             --out "$out"
           test -s "$out"
+
+      - name: Verify APK alignment, signature and ABI
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-$HOME/Android/Sdk}"
+          bt="$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+          version="$(tr -d '[:space:]' < VERSION)"
+          apk="packaging/out/android-${{ matrix.abi }}/darky-android-${version}-${{ matrix.abi }}.apk"
+          "$bt/zipalign" -c -v 4 "$apk" >/dev/null
+          "$bt/apksigner" verify --verbose "$apk"
+          "$bt/aapt2" dump badging "$apk" | grep -qF "native-code: '${{ matrix.abi }}'"
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
@@ -94,6 +129,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [build]
     runs-on: ubuntu-24.04
     permissions:

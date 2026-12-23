@@ -119,6 +119,62 @@ pub enum CursorShape {
     Underline,
 }
 
+/// Mouse pointer icon requested by OSC 22 (Kitty / XTerm pointer shapes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerShape {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    Crosshair,
+    Wait,
+    NotAllowed,
+    Grab,
+    ResizeHorizontal,
+    ResizeVertical,
+    Hidden,
+}
+
+impl PointerShape {
+    pub fn from_name(name: &str) -> Option<Self> {
+        let key = name.trim().to_ascii_lowercase();
+        let shape = match key.as_str() {
+            "default" | "arrow" | "left_ptr" | "0" => Self::Default,
+            "pointer" | "hand" | "hand2" | "pointing-hand" | "1" => Self::Pointer,
+            "text" | "xterm" | "ibeam" | "i-beam" | "2" => Self::Text,
+            "crosshair" | "cross" | "3" => Self::Crosshair,
+            "wait" | "watch" | "wrist" | "4" => Self::Wait,
+            "not-allowed" | "no-drop" | "forbidden" | "5" => Self::NotAllowed,
+            "grab" | "open-hand" | "6" => Self::Grab,
+            "ew-resize" | "e-resize" | "w-resize" | "col-resize" | "h-resize" | "7" => {
+                Self::ResizeHorizontal
+            }
+            "ns-resize" | "n-resize" | "s-resize" | "row-resize" | "v-resize" | "8" => {
+                Self::ResizeVertical
+            }
+            "hidden" | "none" | "blank" | "9" => Self::Hidden,
+            _ => return None,
+        };
+        Some(shape)
+    }
+
+    /// Numeric id passed to `DarkyActivity.setPointerIcon(int)`.
+    pub fn android_icon(self) -> i32 {
+        match self {
+            Self::Default => 0,
+            Self::Pointer => 1,
+            Self::Text => 2,
+            Self::Crosshair => 3,
+            Self::Wait => 4,
+            Self::NotAllowed => 5,
+            Self::Grab => 6,
+            Self::ResizeHorizontal => 7,
+            Self::ResizeVertical => 8,
+            Self::Hidden => 9,
+        }
+    }
+}
+
 /// Window operation requested by `CSI 10 ; Ps t`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowOp {
@@ -237,6 +293,8 @@ pub struct Terminal {
     notification_events: Vec<NotificationEvent>,
     osc99_pending: Vec<PendingNotification>,
     pub bell_pending: bool,
+    /// Konsole OSC 50 requests (`profile=<name>` or `colors=<theme>`).
+    profile_changes: Vec<String>,
     pub dirty: bool,
     pub dirty_rows: Vec<bool>,
     pub synchronized_output: bool,
@@ -296,18 +354,29 @@ pub struct Terminal {
     /// OSC 133 markers as absolute lines (scrollback + screen).
     pub prompt_markers: Vec<u64>,
     /// All OSC 133 marks (A prompt, B command, C output, D finished) with
-    /// their absolute line, used for prompt navigation and output selection.
-    shell_marks: Vec<(char, u64)>,
+    /// their absolute line and optional exit code (D marks), used for prompt
+    /// navigation, gutter status and output selection.
+    shell_marks: Vec<ShellMark>,
     pub key_stack: Vec<Vec<u8>>,
     /// DECSLRM state: left margin (inclusive) and right margin (exclusive).
     slrm_enabled: bool,
     left_margin: usize,
     right_margin: usize,
+    pointer_shape: PointerShape,
 }
 
 const DEFAULT_FG: Rgb = [243, 247, 253];
 const DEFAULT_BG: Rgb = [21, 28, 36];
 const DEFAULT_CURSOR: Rgb = [148, 185, 248];
+
+/// One OSC 133 shell integration marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShellMark {
+    pub kind: char,
+    pub abs_row: u64,
+    /// Exit status carried by `D;<exit_code>` (or the legacy `D` form).
+    pub exit_code: Option<i32>,
+}
 
 impl Terminal {
     pub fn new(cols: usize, rows: usize, scrollback_limit: usize) -> Self {
@@ -342,6 +411,7 @@ impl Terminal {
             notification_events: Vec::new(),
             osc99_pending: Vec::new(),
             bell_pending: false,
+            profile_changes: Vec::new(),
             dirty: true,
             dirty_rows: vec![true; rows],
             synchronized_output: false,
@@ -400,6 +470,7 @@ impl Terminal {
             slrm_enabled: false,
             left_margin: 0,
             right_margin: cols,
+            pointer_shape: PointerShape::Default,
         }
     }
 
@@ -453,8 +524,13 @@ impl Terminal {
                 .collect();
             self.shell_marks = std::mem::take(&mut self.shell_marks)
                 .into_iter()
-                .filter_map(|(kind, m)| outcome.row_map.get(&m).map(|&n| (kind, n)))
-                .filter(|(_, m)| *m >= new_oldest)
+                .filter_map(|mut mark| {
+                    outcome.row_map.get(&mark.abs_row).copied().map(|n| {
+                        mark.abs_row = n;
+                        mark
+                    })
+                })
+                .filter(|mark| mark.abs_row >= new_oldest)
                 .collect();
             let delta = self.scrolled_lines as i64 - old_scrolled as i64;
             let placements = std::mem::take(&mut self.graphics.placements);
@@ -533,6 +609,12 @@ impl Terminal {
         self.scrollback.len()
     }
 
+    /// Change the history limit live (`0` = unlimited up to the memory budget).
+    pub fn set_scrollback_limit(&mut self, limit: usize) {
+        self.scrollback.set_limit(limit);
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+    }
+
     /// All lines with their absolute numbering, oldest first.
     pub fn searchable_lines(&self) -> Vec<(u64, &Line)> {
         if self.alt_active {
@@ -557,8 +639,8 @@ impl Terminal {
         out
     }
 
-    /// Shell integration marks as `(kind, absolute_line)` ordered by line.
-    pub fn shell_marks(&self) -> &[(char, u64)] {
+    /// Shell integration marks ordered by arrival/line.
+    pub fn shell_marks(&self) -> &[ShellMark] {
         &self.shell_marks
     }
 
@@ -725,8 +807,18 @@ impl Terminal {
         std::mem::take(&mut self.bell_pending)
     }
 
+    /// Drain Konsole OSC 50 profile/colour-change requests.
+    pub fn take_profile_changes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.profile_changes)
+    }
+
     pub fn take_window_ops(&mut self) -> Vec<WindowOp> {
         std::mem::take(&mut self.window_ops)
+    }
+
+    /// Current OSC 22 pointer shape requested by the application.
+    pub fn pointer_shape(&self) -> PointerShape {
+        self.pointer_shape
     }
 
     pub fn clear_dirty(&mut self) {
@@ -1380,9 +1472,9 @@ impl Terminal {
                 for marker in &mut self.prompt_markers {
                     *marker -= removed;
                 }
-                self.shell_marks.retain(|(_, m)| *m >= removed);
-                for (_, marker) in &mut self.shell_marks {
-                    *marker -= removed;
+                self.shell_marks.retain(|mark| mark.abs_row >= removed);
+                for mark in &mut self.shell_marks {
+                    mark.abs_row -= removed;
                 }
                 self.scrollback.lines.clear();
                 self.scrolled_lines = 0;
@@ -3101,7 +3193,10 @@ impl Terminal {
             "112" => self.cursor_color = self.base_cursor,
             "133" => {
                 // Shell integration markers: mark prompt rows for the UI.
-                let marker = rest.chars().next().unwrap_or(' ');
+                // Forms: `A`, `B`, `C`, `D`, `D;<exit_code>` (optionally with
+                // extra `;aid=...` parameters after the exit code).
+                let mut parts = rest.split(';');
+                let marker = parts.next().and_then(|p| p.chars().next()).unwrap_or(' ');
                 if matches!(marker, 'A' | 'B' | 'C' | 'D') {
                     let y = self.cursor_position().1;
                     let absolute = self.scrolled_lines + y as u64;
@@ -3115,8 +3210,20 @@ impl Terminal {
                             self.prompt_markers.remove(0);
                         }
                     }
-                    self.shell_marks.push((marker, absolute));
-                    self.shell_marks.retain(|(_, m)| *m >= oldest);
+                    let exit_code = if marker == 'D' {
+                        parts
+                            .next()
+                            .and_then(|p| p.split(':').next())
+                            .and_then(|p| p.trim().parse::<i32>().ok())
+                    } else {
+                        None
+                    };
+                    self.shell_marks.push(ShellMark {
+                        kind: marker,
+                        abs_row: absolute,
+                        exit_code,
+                    });
+                    self.shell_marks.retain(|m| m.abs_row >= oldest);
                     while self.shell_marks.len() > 512 {
                         self.shell_marks.remove(0);
                     }
@@ -3137,7 +3244,34 @@ impl Terminal {
                     }
                 }
             }
-            "633" | "22" => {}
+            "22" => {
+                let name = rest.split(';').next().unwrap_or("").trim();
+                if name.is_empty() || name.eq_ignore_ascii_case("default") {
+                    self.pointer_shape = PointerShape::Default;
+                } else if let Some(shape) = PointerShape::from_name(name) {
+                    self.pointer_shape = shape;
+                }
+            }
+            "50" => {
+                for part in rest.split(';') {
+                    let part = part.trim();
+                    if let Some(name) = part
+                        .strip_prefix("Profile=")
+                        .or_else(|| part.strip_prefix("SetProfile="))
+                    {
+                        let name = name.trim();
+                        if !name.is_empty() {
+                            self.profile_changes.push(format!("profile={name}"));
+                        }
+                    } else if let Some(theme) = part.strip_prefix("colors=") {
+                        let theme = theme.trim();
+                        if !theme.is_empty() {
+                            self.profile_changes.push(format!("colors={theme}"));
+                        }
+                    }
+                }
+            }
+            "633" => {}
             _ => {}
         }
     }

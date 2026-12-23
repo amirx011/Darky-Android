@@ -7,6 +7,7 @@
 //! helper socket protocol for app-level commands, and provides Android-specific
 //! storage, clipboard and lifecycle integration.
 
+use crate::helper_proto::{self, expand_guest_path, parse_shell_words, safe_share_file_name};
 use crate::{App, ControlFlow, EventLoop};
 use jni::objects::{JObject, JString, JValue};
 use jni::vm::JavaVM;
@@ -30,12 +31,14 @@ static APP: RwLock<Option<AndroidApp>> = RwLock::new(None);
 static ANDROID_GUEST_PATHS: RwLock<Option<AndroidGuestPaths>> = RwLock::new(None);
 static NOTIFICATION_PROXY: RwLock<Option<winit::event_loop::EventLoopProxy>> = RwLock::new(None);
 static NOTIFICATION_CLICKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PICK_RESULT: Mutex<Option<mpsc::Sender<Option<String>>>> = Mutex::new(None);
 static STORAGE_ACCESS_REQUESTED: AtomicBool = AtomicBool::new(false);
 static ATOMIC_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const SHARE_DIR_NAME: &str = "shared";
+const PICKED_DIR_NAME: &str = "picked";
+const PICK_TIMEOUT: Duration = Duration::from_secs(300);
 const HELPER_SOCKET_DIR: &str = "run";
 const HELPER_SOCKET_FILE: &str = "am.sock";
-const HELPER_MAGIC: &[u8; 4] = b"DKY1";
-const HELPER_MAX_FRAME: usize = 1024 * 1024;
 const HELPER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const HELPER_WORKERS: usize = 8;
 const HELPER_QUEUE: usize = 32;
@@ -46,13 +49,16 @@ fn legacy_agent_name() -> String {
     encoded.iter().map(|byte| (byte ^ key) as char).collect()
 }
 const DEFAULT_DNS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
-const HELPER_SYMLINKS: [&str; 6] = [
+const HELPER_SYMLINKS: [&str; 9] = [
     "darky-open-url",
     "darky-clipboard-get",
     "darky-clipboard-set",
     "darky-setup-storage",
     "darky-wake-lock",
     "darky-wake-unlock",
+    "darky-rc",
+    "darky-share",
+    "darky-pick-file",
 ];
 
 #[derive(Clone, Debug)]
@@ -198,43 +204,224 @@ pub fn hide_soft_keyboard() {
 }
 
 /// Toggle immersive fullscreen (hide status/navigation bars) without recreating
-/// the Activity or requiring an extra EventLoop.
+/// the Activity or requiring an extra EventLoop. The Java side picks
+/// `WindowInsetsController` on API 30+ and the legacy flags below that.
 pub fn set_immersive(enabled: bool) {
-    let flags: i32 = if enabled {
-        // STABLE | LAYOUT_FULLSCREEN | LAYOUT_HIDE_NAVIGATION | FULLSCREEN |
-        // HIDE_NAVIGATION | IMMERSIVE_STICKY
-        0x00000100 | 0x00000400 | 0x00000200 | 0x00000004 | 0x00000002 | 0x00001000
-    } else {
-        0x00000000
-    };
-    let result = with_activity(|env, activity| {
-        let window = env
-            .call_method(
-                activity,
-                jni_str!("getWindow"),
-                jni_sig!("()Landroid/view/Window;"),
-                &[],
-            )?
-            .l()?;
-        let decor = env
-            .call_method(
-                &window,
-                jni_str!("getDecorView"),
-                jni_sig!("()Landroid/view/View;"),
-                &[],
-            )?
-            .l()?;
+    let result = with_activity_checked(|env, activity| {
         env.call_method(
-            &decor,
-            jni_str!("setSystemUiVisibility"),
-            jni_sig!("(I)V"),
-            &[JValue::Int(flags)],
+            activity,
+            jni_str!("setImmersiveFullscreen"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(enabled)],
         )?;
         Ok(())
     });
-    if result.is_none() {
-        log::warn!("could not toggle Android immersive mode");
+    match result {
+        Some(Ok(())) => {}
+        Some(Err(err)) => log::warn!("could not toggle Android immersive mode: {err:?}"),
+        None => log::warn!("could not toggle Android immersive mode: Activity unavailable"),
     }
+}
+
+/// Apply an OSC 22 pointer icon id (see `PointerShape::android_icon`).
+pub fn set_pointer_icon(icon: i32) {
+    let result = with_activity_checked(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("setPointerIcon"),
+            jni_sig!("(I)V"),
+            &[JValue::Int(icon)],
+        )?;
+        Ok(())
+    });
+    if let Some(Err(err)) = result {
+        log::warn!("could not set Android pointer icon: {err:?}");
+    }
+}
+
+/// Share plain text through the Android share sheet.
+pub fn share_text(text: &str) -> bool {
+    let result = with_activity_checked(|env, activity| {
+        let value = env.new_string(text)?;
+        env.call_method(
+            activity,
+            jni_str!("shareText"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(value.as_ref())],
+        )?;
+        Ok(())
+    });
+    match result {
+        Some(Ok(())) => true,
+        Some(Err(err)) => {
+            log::warn!("could not share Android text: {err:?}");
+            false
+        }
+        None => {
+            log::warn!("could not share Android text: Activity unavailable");
+            false
+        }
+    }
+}
+
+fn safe_share_name(path: &Path) -> String {
+    safe_share_file_name(path)
+}
+
+/// Copy a host file into `cacheDir/shared/` and open the Android share sheet.
+pub fn share_file(path: &Path) -> bool {
+    if !path.is_file() {
+        log::warn!("could not share {}: not a file", path.display());
+        return false;
+    }
+    let host_cache = ANDROID_GUEST_PATHS
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|paths| paths.host_cache.clone()))
+        .or_else(|| {
+            // Fall back to $DARKY_ANDROID_GUEST_CACHE / cache sibling of data.
+            std::env::var_os("DARKY_ANDROID_GUEST_CACHE").map(PathBuf::from)
+        });
+    let Some(host_cache) = host_cache else {
+        log::warn!("could not share {}: Android cache directory unavailable", path.display());
+        return false;
+    };
+    let shared = host_cache.join(SHARE_DIR_NAME);
+    if let Err(err) = fs::create_dir_all(&shared) {
+        log::warn!("could not create shared cache directory: {err}");
+        return false;
+    }
+    let name = safe_share_name(path);
+    let destination = shared.join(&name);
+    if fs::copy(path, &destination).is_err() {
+        // Retry once after removing a read-only/stale destination.
+        let _ = fs::remove_file(&destination);
+        if fs::copy(path, &destination).is_err() {
+            log::warn!("could not copy {} for sharing", path.display());
+            return false;
+        }
+    }
+    let result = with_activity_checked(|env, activity| {
+        let name_obj = env.new_string(&name)?;
+        env.call_method(
+            activity,
+            jni_str!("shareFile"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(name_obj.as_ref())],
+        )?;
+        Ok(())
+    });
+    match result {
+        Some(Ok(())) => true,
+        Some(Err(err)) => {
+            log::warn!("could not share Android file: {err:?}");
+            false
+        }
+        None => {
+            log::warn!("could not share Android file: Activity unavailable");
+            false
+        }
+    }
+}
+
+fn deliver_pick_result(result: Option<String>) {
+    let sender = PICK_RESULT.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(sender) = sender {
+        let _ = sender.send(result);
+    }
+}
+
+/// Prompt the user to pick a file with `ACTION_OPEN_DOCUMENT`. The Java side
+/// copies the chosen stream into `$HOST_TMP/picked/` and replies through the
+/// `nativeOnFilePicked` callback with the sanitized file name. Returns the
+/// guest-visible path (`/tmp/picked/<name>`).
+pub fn pick_file() -> Option<String> {
+    let host_tmp = ANDROID_GUEST_PATHS
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|paths| paths.base.join("tmp")));
+    let Some(host_tmp) = host_tmp else {
+        log::warn!("could not pick a file: Android paths unavailable");
+        return None;
+    };
+    let picked = host_tmp.join(PICKED_DIR_NAME);
+    if let Err(err) = fs::create_dir_all(&picked) {
+        log::warn!("could not create picked directory: {err}");
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    if let Ok(mut slot) = PICK_RESULT.lock() {
+        *slot = Some(tx);
+    } else {
+        return None;
+    }
+    let dest = picked.to_string_lossy().to_string();
+    let result = with_activity_checked(|env, activity| {
+        let dir = env.new_string(&dest)?;
+        env.call_method(
+            activity,
+            jni_str!("pickFile"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(dir.as_ref())],
+        )?;
+        Ok(())
+    });
+    match result {
+        Some(Ok(())) => {}
+        Some(Err(err)) => {
+            log::warn!("could not start Android file picker: {err:?}");
+            deliver_pick_result(None);
+            return None;
+        }
+        None => {
+            log::warn!("could not start Android file picker: Activity unavailable");
+            deliver_pick_result(None);
+            return None;
+        }
+    }
+    match rx.recv_timeout(PICK_TIMEOUT) {
+        Ok(Some(name)) => {
+            let name = safe_share_name(Path::new(&name));
+            let host_path = picked.join(&name);
+            if !host_path.is_file() {
+                log::warn!("picked file is missing on host: {}", host_path.display());
+                return None;
+            }
+            Some(format!("/tmp/{PICKED_DIR_NAME}/{name}"))
+        }
+        Ok(None) => None,
+        Err(_) => {
+            if let Ok(mut slot) = PICK_RESULT.lock() {
+                *slot = None;
+            }
+            log::warn!("timed out waiting for Android file picker");
+            None
+        }
+    }
+}
+
+/// Opt the Activity's remote-control Intent bridge in or out. The token is
+/// required on every `RUN_COMMAND` Intent when enabled.
+pub fn configure_rc_intent(enabled: bool, token: Option<&str>) -> bool {
+    let result = with_activity_checked(|env, activity| {
+        let token_obj = match token {
+            Some(token) => Some(env.new_string(token)?),
+            None => None,
+        };
+        let null = JObject::null();
+        let token_arg = match &token_obj {
+            Some(token) => JValue::Object(token.as_ref()),
+            None => JValue::Object(null.as_ref()),
+        };
+        env.call_method(
+            activity,
+            jni_str!("configureRcIntent"),
+            jni_sig!("(ZLjava/lang/String;)V"),
+            &[JValue::Bool(enabled), token_arg],
+        )?;
+        Ok(())
+    });
+    matches!(result, Some(Ok(())))
 }
 
 /// Send the task to the background instead of finishing the Activity.
@@ -518,12 +705,15 @@ fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
         &host_shm,
         &host_apps,
         &host_cache,
+        &host_tmp.join(PICKED_DIR_NAME),
+        &host_cache.join(SHARE_DIR_NAME),
     ] {
         let _ = fs::create_dir_all(dir);
     }
     let _ = fs::set_permissions(&host_home, fs::Permissions::from_mode(0o700));
     let _ = fs::set_permissions(&host_tmp, fs::Permissions::from_mode(0o700));
     let _ = fs::set_permissions(&host_shm, fs::Permissions::from_mode(0o700));
+    let _ = fs::set_permissions(&host_tmp.join(PICKED_DIR_NAME), fs::Permissions::from_mode(0o700));
     let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
 
     let paths = AndroidGuestPaths {
@@ -865,37 +1055,79 @@ if [ -f "$zshrc" ] && ! grep -q 'Darky shell integration' "$zshrc"; then
 fi
 if [ -d "$hook_dir" ] && [ ! -e "$hook" ]; then
   cat >"$hook" <<'ZSH'
-# Darky: report the guest working directory via OSC 7.
-__darky_osc7() {
+# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_precmd() {
+  local __darky_status=$?
+  printf '\033]133;D;%s\033\\' "$__darky_status"
   printf '\033]7;file://%s\033\\' "$PWD"
+  printf '\033]133;A\033\\'
 }
-autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd __darky_osc7
+__darky_preexec() {
+  printf '\033]133;B\033\\\033]133;C\033\\'
+}
+if [ -z "${__darky_zsh_hooked-}" ]; then
+  __darky_zsh_hooked=1
+  autoload -Uz add-zsh-hook 2>/dev/null
+  add-zsh-hook precmd __darky_precmd
+  add-zsh-hook preexec __darky_preexec
+fi
 ZSH
 fi
 exit 0
 "#;
-const OSC7_SH: &str = r#"# Darky: report the guest working directory via OSC 7.
-__darky_osc7() {
+const OSC7_SH: &str = r#"# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_precmd() {
+  local __darky_status=$?
+  printf '\033]133;D;%s\033\\' "$__darky_status"
   printf '\033]7;file://%s\033\\' "$PWD"
+  printf '\033]133;A\033\\\033]133;B\033\\'
+  __darky_need_c=1
+}
+__darky_preexec() {
+  if [ "${__darky_need_c-0}" = 1 ]; then
+    __darky_need_c=0
+    printf '\033]133;C\033\\'
+  fi
 }
 if [ -n "${BASH_VERSION-}" ]; then
   case ";${PROMPT_COMMAND-};" in
-    *";__darky_osc7;"*) ;;
-    *) PROMPT_COMMAND="__darky_osc7${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+    *";__darky_precmd;"*) ;;
+    *) PROMPT_COMMAND="__darky_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
   esac
-elif [ -n "${ZSH_VERSION-}" ]; then
-  autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd __darky_osc7
+  trap '__darky_preexec' DEBUG
+elif [ -n "${ZSH_VERSION-}" ] && [ -z "${__darky_zsh_hooked-}" ]; then
+  __darky_zsh_hooked=1
+  autoload -Uz add-zsh-hook 2>/dev/null
+  add-zsh-hook precmd __darky_precmd
+  add-zsh-hook preexec __darky_preexec
 fi
 "#;
-const OSC7_ZSH: &str = r#"# Darky: report the guest working directory via OSC 7.
-__darky_osc7() {
+const OSC7_ZSH: &str = r#"# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_precmd() {
+  local __darky_status=$?
+  printf '\033]133;D;%s\033\\' "$__darky_status"
   printf '\033]7;file://%s\033\\' "$PWD"
+  printf '\033]133;A\033\\'
 }
-autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd __darky_osc7
+__darky_preexec() {
+  printf '\033]133;B\033\\\033]133;C\033\\'
+}
+if [ -z "${__darky_zsh_hooked-}" ]; then
+  __darky_zsh_hooked=1
+  autoload -Uz add-zsh-hook 2>/dev/null
+  add-zsh-hook precmd __darky_precmd
+  add-zsh-hook preexec __darky_preexec
+fi
 "#;
-const OSC7_FISH: &str = r#"# Darky: report the guest working directory via OSC 7.
-function __darky_osc7 --on-event fish_prompt
+const OSC7_FISH: &str = r#"# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+function __darky_precmd --on-event fish_prompt
+    set -l __darky_status $status
+    printf '\e]133;D;%s\e\\' $__darky_status
     printf '\e]7;file://%s\e\\' $PWD
+    printf '\e]133;A\e\\'
+end
+function __darky_preexec --on-event fish_preexec
+    printf '\e]133;B\e\\\e]133;C\e\\'
 end
 "#;
 
@@ -1697,6 +1929,15 @@ pub fn set_event_proxy(proxy: winit::event_loop::EventLoopProxy) {
     }
 }
 
+/// Wake the winit event loop from a helper worker thread.
+pub fn wake_event_loop() {
+    if let Ok(slot) = NOTIFICATION_PROXY.read() {
+        if let Some(proxy) = slot.as_ref() {
+            proxy.wake_up();
+        }
+    }
+}
+
 /// Drain notification ids clicked while the Java UI was active.
 pub fn take_notification_clicks() -> Vec<String> {
     NOTIFICATION_CLICKS
@@ -1739,6 +1980,101 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnNotificationCl
             Ok(())
         })
         .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// JNI entry point called by `DarkyActivity.nativeOnFilePicked`. A null or
+/// empty name means the picker was cancelled or failed.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnFilePicked<'local>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    name: JString<'local>,
+) {
+    let _ = unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            let raw = name.as_raw();
+            let result = if raw.is_null() {
+                None
+            } else {
+                let text = java_string(env, &name)?;
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text)
+                }
+            };
+            deliver_pick_result(result);
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// JNI entry point called by `DarkyActivity.nativeOnRcIntent` after the
+/// Activity validated the opt-in flag and token.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnRcIntent<'local>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    command: JString<'local>,
+) {
+    let _ = unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            let raw = command.as_raw();
+            if raw.is_null() {
+                return Ok(());
+            }
+            let text = java_string(env, &command)?;
+            let trimmed = text.trim();
+            let parsed = if trimmed.starts_with('{') {
+                crate::rc::parse_command_json(trimmed)
+            } else {
+                parse_shell_words(trimmed)
+                    .and_then(|words| crate::rc::command_from_args(&words))
+            };
+            match parsed {
+                Ok(cmd) => crate::rc::submit_command_async(cmd),
+                Err(err) => log::warn!("ignoring invalid RUN_COMMAND intent: {err}"),
+            }
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Vibrate for `ms` milliseconds (remote-control `vibrate` command).
+pub fn vibrate(ms: u64) {
+    let result = with_activity_checked(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("vibrate"),
+            jni_sig!("(J)V"),
+            &[JValue::Long(ms.clamp(1, 5000) as i64)],
+        )?;
+        Ok(())
+    });
+    if let Some(Err(err)) = result {
+        log::warn!("could not trigger Android vibration: {err:?}");
+    }
+}
+
+/// Ring the terminal bell on Android: haptic short vibration or beep tone.
+pub fn trigger_bell(mode: darky_core::profiles::BellMode) {
+    let code: i32 = match mode {
+        darky_core::profiles::BellMode::Haptic => 1,
+        darky_core::profiles::BellMode::Audible => 2,
+        _ => return,
+    };
+    let result = with_activity_checked(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("triggerBell"),
+            jni_sig!("(I)V"),
+            &[JValue::Int(code)],
+        )?;
+        Ok(())
+    });
+    if let Some(Err(err)) = result {
+        log::warn!("could not trigger Android bell: {err:?}");
+    }
 }
 
 /// Post a notification from OSC 9 / 99 / 777 through NotificationManager.
@@ -1878,127 +2214,6 @@ fn setup_android_storage_links_current() -> Result<(), String> {
     setup_android_storage_links(&paths)
 }
 
-fn parse_shell_words(input: &str) -> Result<Vec<String>, String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            c if c.is_whitespace() => {
-                if in_token {
-                    args.push(std::mem::take(&mut current));
-                    in_token = false;
-                }
-            }
-            '\'' => {
-                in_token = true;
-                loop {
-                    match chars.next() {
-                        Some('\'') => break,
-                        Some(c) => current.push(c),
-                        None => return Err("unterminated single quote".to_string()),
-                    }
-                }
-            }
-            '"' => {
-                in_token = true;
-                loop {
-                    match chars.next() {
-                        Some('"') => break,
-                        Some('\\') => match chars.next() {
-                            Some(c @ ('$' | '`' | '"' | '\\')) => current.push(c),
-                            Some('\n') => {}
-                            Some(c) => {
-                                current.push('\\');
-                                current.push(c);
-                            }
-                            None => return Err("unterminated escape in double quote".to_string()),
-                        },
-                        Some(c) => current.push(c),
-                        None => return Err("unterminated double quote".to_string()),
-                    }
-                }
-            }
-            '\\' => {
-                in_token = true;
-                match chars.next() {
-                    Some('\n') => {}
-                    Some(c) => current.push(c),
-                    None => return Err("trailing escape".to_string()),
-                }
-            }
-            '$' if chars.peek() == Some(&'\'') => {
-                chars.next();
-                in_token = true;
-                loop {
-                    match chars.next() {
-                        Some('\'') => break,
-                        Some('\\') => match chars.next() {
-                            Some('n') => current.push('\n'),
-                            Some('r') => current.push('\r'),
-                            Some('t') => current.push('\t'),
-                            Some('a') => current.push('\x07'),
-                            Some('b') => current.push('\x08'),
-                            Some('f') => current.push('\x0c'),
-                            Some('v') => current.push('\x0b'),
-                            Some('e') | Some('E') => current.push('\x1b'),
-                            Some('\\') => current.push('\\'),
-                            Some('\'') => current.push('\''),
-                            Some('"') => current.push('"'),
-                            Some('?') => current.push('?'),
-                            Some('x') => {
-                                let mut hex = String::new();
-                                for _ in 0..2 {
-                                    if let Some(c) = chars.peek().copied() {
-                                        if c.is_ascii_hexdigit() {
-                                            hex.push(c);
-                                            chars.next();
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                }
-                                if let Ok(value) = u8::from_str_radix(&hex, 16) {
-                                    current.push(value as char);
-                                }
-                            }
-                            Some(c) if ('0'..='7').contains(&c) => {
-                                let mut oct = String::from(c);
-                                for _ in 0..2 {
-                                    if let Some(c) = chars.peek().copied() {
-                                        if ('0'..='7').contains(&c) {
-                                            oct.push(c);
-                                            chars.next();
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                }
-                                if let Ok(value) = u8::from_str_radix(&oct, 8) {
-                                    current.push(value as char);
-                                }
-                            }
-                            Some(c) => current.push(c),
-                            None => return Err("unterminated ANSI-C quote".to_string()),
-                        },
-                        Some(c) => current.push(c),
-                        None => return Err("unterminated ANSI-C quote".to_string()),
-                    }
-                }
-            }
-            c => {
-                in_token = true;
-                current.push(c);
-            }
-        }
-    }
-    if in_token {
-        args.push(current);
-    }
-    Ok(args)
-}
-
 fn url_allowed(url: &str) -> bool {
     if url.is_empty() || url.chars().any(|c| c.is_control()) {
         return false;
@@ -2075,10 +2290,96 @@ fn dispatch_android_helper(args: &[String]) -> (i32, String, String) {
             set_wake_lock(false);
             (0, String::new(), String::new())
         }
+        "rc" => match crate::rc::command_from_args(&args[1..]) {
+            Ok(command) => {
+                let reply = crate::rc::submit_command(command, Duration::from_secs(10));
+                let body = serde_json::to_string(&reply)
+                    .map(|json| format!("{json}\n"))
+                    .unwrap_or_else(|_| "{}\n".to_string());
+                if reply.ok {
+                    (0, body, String::new())
+                } else {
+                    let message = reply.error.unwrap_or_else(|| "remote command failed".to_string());
+                    (1, body, format!("Darky helper: {message}\n"))
+                }
+            }
+            Err(err) => (
+                1,
+                String::new(),
+                format!("Darky helper: invalid rc command: {err}\n"),
+            ),
+        },
+        "share" => {
+            let raw = args[1..].join(" ");
+            let guest = raw.trim();
+            if guest.is_empty() {
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: share needs a file path\n".to_string(),
+                );
+            }
+            let expanded = expand_guest_path(guest);
+            let host = darky_core::pty::guest_to_host(&expanded);
+            if !host.is_file() {
+                return (
+                    1,
+                    String::new(),
+                    format!("Darky helper: file not found: {guest}\n"),
+                );
+            }
+            if share_file(&host) {
+                (0, String::new(), String::new())
+            } else {
+                (
+                    1,
+                    String::new(),
+                    format!("Darky helper: could not share {guest}\n"),
+                )
+            }
+        }
+        "pick-file" => match pick_file() {
+            Some(path) => (0, format!("{path}\n"), String::new()),
+            None => (
+                1,
+                String::new(),
+                "Darky helper: no file picked\n".to_string(),
+            ),
+        },
+        "rc-intent-enable" => {
+            let token = args.get(1).map(String::as_str).unwrap_or("").trim();
+            if token.is_empty() {
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: rc-intent-enable needs a token\n".to_string(),
+                );
+            }
+            if configure_rc_intent(true, Some(token)) {
+                (0, String::new(), String::new())
+            } else {
+                (
+                    1,
+                    String::new(),
+                    "Darky helper: could not enable rc intent bridge\n".to_string(),
+                )
+            }
+        }
+        "rc-intent-disable" => {
+            if configure_rc_intent(false, None) {
+                (0, String::new(), String::new())
+            } else {
+                (
+                    1,
+                    String::new(),
+                    "Darky helper: could not disable rc intent bridge\n".to_string(),
+                )
+            }
+        }
         "version" => (0, format!("{}\n", env!("CARGO_PKG_VERSION")), String::new()),
         "help" | "--help" | "-h" => (
             0,
-            "Darky helper commands: open-url <url>, clipboard-get, clipboard-set <text>, setup-storage, wake-lock, wake-unlock, version, help\n"
+            "Darky helper commands: open-url <url>, clipboard-get, clipboard-set <text>, setup-storage, wake-lock, wake-unlock, rc <subcommand>, share <file>, pick-file, rc-intent-enable <token>, rc-intent-disable, version, help\n"
                 .to_string(),
             String::new(),
         ),
@@ -2121,20 +2422,28 @@ fn read_helper_command(stream: &mut UnixStream) -> Result<(String, bool), (bool,
             Err(err) => return Err((false, format!("read error: {err}"))),
         }
     }
-    if &prefix == HELPER_MAGIC {
+    if &prefix == helper_proto::HELPER_MAGIC {
         let mut len_bytes = [0u8; 4];
         if let Err(err) = stream.read_exact(&mut len_bytes) {
             return Err((true, format!("read error: {err}")));
         }
         let len = u32::from_be_bytes(len_bytes) as usize;
-        if len > HELPER_MAX_FRAME {
+        if len > helper_proto::HELPER_MAX_FRAME {
             return Err((true, "helper command too large".to_string()));
         }
+        let mut frame = Vec::with_capacity(8 + len);
+        frame.extend_from_slice(&prefix);
+        frame.extend_from_slice(&len_bytes);
         let mut payload = vec![0u8; len];
         if let Err(err) = stream.read_exact(&mut payload) {
             return Err((true, format!("read error: {err}")));
         }
-        return Ok((String::from_utf8_lossy(&payload).into_owned(), true));
+        frame.extend_from_slice(&payload);
+        return match helper_proto::decode_request(&frame) {
+            Ok(Some((command, _))) => Ok((command, true)),
+            Ok(None) => Err((true, "incomplete helper command".to_string())),
+            Err(err) => Err((true, err)),
+        };
     }
     // Legacy NUL-terminated command from an older guest helper.
     let mut buffer = Vec::new();
@@ -2153,7 +2462,7 @@ fn read_helper_command(stream: &mut UnixStream) -> Result<(String, bool), (bool,
                     break;
                 }
                 buffer.extend_from_slice(&chunk[..n]);
-                if buffer.len() > HELPER_MAX_FRAME {
+                if buffer.len() > helper_proto::HELPER_MAX_FRAME {
                     return Err((false, "helper command too large".to_string()));
                 }
             }
@@ -2172,14 +2481,7 @@ fn write_helper_response(
     stderr: &str,
 ) {
     if framed {
-        let mut payload = Vec::with_capacity(16 + stdout.len() + stderr.len());
-        payload.extend_from_slice(HELPER_MAGIC);
-        let code = code.clamp(0, 255) as u32;
-        payload.extend_from_slice(&code.to_be_bytes());
-        payload.extend_from_slice(&(stdout.len() as u32).to_be_bytes());
-        payload.extend_from_slice(&(stderr.len() as u32).to_be_bytes());
-        payload.extend_from_slice(stdout.as_bytes());
-        payload.extend_from_slice(stderr.as_bytes());
+        let payload = helper_proto::encode_response(code, stdout, stderr);
         let _ = stream.write_all(&payload);
     } else {
         let payload = format!("{code}\0{stdout}\0{stderr}");

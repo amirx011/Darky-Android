@@ -47,7 +47,7 @@ BASE_IMAGE = (
 )
 ROOTFS_FORMAT_REVISION = 2
 RUNTIME_REVISION = 5
-HELPER_REVISION = 1
+HELPER_REVISION = 2
 # The host-side proot used to prepare a freshly exported Debian base is built
 # from the same pinned sources as the Android runtime. Ubuntu 24.04's proot
 # 5.1.0 does not translate faccessat2(2), which dpkg and newer glibc call on
@@ -68,6 +68,7 @@ BASE_PACKAGES = (
     "curl",
     "git",
     "less",
+    "lrzsz",
     "nano",
     "procps",
 )
@@ -157,6 +158,9 @@ HELPER_SYMLINKS = (
     "darky-setup-storage",
     "darky-wake-lock",
     "darky-wake-unlock",
+    "darky-rc",
+    "darky-share",
+    "darky-pick-file",
 )
 
 RUNTIME_FILES = (

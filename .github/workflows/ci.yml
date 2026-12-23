@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: darky-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    name: Host tests and script checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: host-tests
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Check scripts and helper syntax
+        run: |
+          set -euo pipefail
+          bash -n scripts/*.sh
+          python3 -m py_compile scripts/android-rootfs.py
+          cc -std=c11 -Wall -Wextra -Werror -fsyntax-only packaging/android-helper/darky.c
+
+  android-checks:
+    name: Android target checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-checks
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358'
+
+      - name: Check Rust library for both Android ABIs
+        run: |
+          set -euo pipefail
+          cargo check --locked -p darky --lib --target aarch64-linux-android
+          cargo check --locked -p darky --lib --target x86_64-linux-android
+
+      - name: Compile Android Java layer
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-$HOME/Android/Sdk}"
+          platform="$(find "$sdk/platforms" -mindepth 1 -maxdepth 1 -type d -name 'android-*' | sort -V | tail -n1)"
+          mkdir -p build/java-check
+          mapfile -t sources < <(find packaging/android/src -type f -name '*.java' | sort)
+          javac -source 8 -target 8 -Xlint:-options \
+            -bootclasspath "$platform/android.jar" \
+            -classpath "$platform/android.jar" \
+            -d build/java-check \
+            "${sources[@]}"

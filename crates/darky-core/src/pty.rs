@@ -372,6 +372,18 @@ pub fn android_guest_launch_parts(
     shell: &str,
     guest_argv: &[String],
 ) -> Result<AndroidGuestLaunch, String> {
+    android_guest_launch_parts_env(cwd_guest, term, colorfgbg, shell, guest_argv, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn android_guest_launch_parts_env(
+    cwd_guest: Option<&str>,
+    term: &str,
+    colorfgbg: &str,
+    shell: &str,
+    guest_argv: &[String],
+    extra_env: &[(String, String)],
+) -> Result<AndroidGuestLaunch, String> {
     let runtime = android_guest_host_prefix()
         .ok_or_else(|| "Android guest runtime is not configured".to_string())?;
     let home = android_guest_host_home()
@@ -402,6 +414,11 @@ pub fn android_guest_launch_parts(
     argv.push(OsString::from("-i"));
     for (key, value) in android_guest_env(term, colorfgbg, shell) {
         argv.push(OsString::from(format!("{key}={value}")));
+    }
+    for (key, value) in extra_env {
+        if !key.contains('=') && !key.contains('\0') && !value.contains('\0') {
+            argv.push(OsString::from(format!("{key}={value}")));
+        }
     }
     for arg in guest_argv {
         argv.push(OsString::from(arg));
@@ -577,6 +594,8 @@ impl PtyManager {
         &self,
         shell: Option<String>,
         cwd: Option<String>,
+        command: Option<Vec<String>>,
+        env: Vec<(String, String)>,
         cols: u16,
         rows: u16,
         pixel_width: u16,
@@ -601,6 +620,13 @@ impl PtyManager {
         let shell = Self::resolve_shell(shell.as_deref());
         let colorfgbg = if light_theme { "0;15" } else { "15;0" };
         let resolved_cwd = Self::resolve_cwd(cwd.as_deref());
+        let profile_command: Option<Vec<String>> = command
+            .map(|cmd| cmd.into_iter().filter(|a| !a.contains('\0')).collect::<Vec<_>>())
+            .filter(|cmd| !cmd.is_empty());
+        let extra_env = env
+            .into_iter()
+            .filter(|(k, v)| !k.is_empty() && !k.contains('=') && !v.contains('\0'))
+            .collect::<Vec<_>>();
         let cmd = if android_guest_active() {
             if shell_option
                 .as_deref()
@@ -609,12 +635,16 @@ impl PtyManager {
             {
                 set_android_guest_shell(Some(&shell));
             }
-            let (argv, env, host_cwd) = android_guest_launch_parts(
+            let guest_argv = profile_command
+                .clone()
+                .unwrap_or_else(|| vec![shell.clone(), "-l".to_string()]);
+            let (argv, env, host_cwd) = android_guest_launch_parts_env(
                 Some(&resolved_cwd.to_string_lossy()),
                 "xterm-256color",
                 colorfgbg,
                 &shell,
-                &[shell.clone(), "-l".to_string()],
+                &guest_argv,
+                &extra_env,
             )?;
             let mut builder = CommandBuilder::from_argv(argv);
             builder.env_clear();
@@ -624,12 +654,24 @@ impl PtyManager {
             builder.cwd(host_cwd);
             builder
         } else {
-            let mut cmd = CommandBuilder::new(shell);
+            let mut cmd = match &profile_command {
+                Some(argv) => {
+                    let mut builder = CommandBuilder::new(&argv[0]);
+                    for arg in &argv[1..] {
+                        builder.arg(arg);
+                    }
+                    builder
+                }
+                None => CommandBuilder::new(&shell),
+            };
             cmd.env("TERM", "xterm-256color");
             cmd.env("COLORTERM", "truecolor");
             cmd.env("TERM_PROGRAM", "darky");
             cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
             cmd.env("COLORFGBG", colorfgbg);
+            for (key, value) in &extra_env {
+                cmd.env(key, value);
+            }
             cmd.cwd(&resolved_cwd);
             cmd
         };
@@ -744,6 +786,31 @@ impl PtyManager {
         Ok(session.last_cwd.to_string_lossy().into_owned())
     }
 
+    /// Whether the PTY line discipline currently has IXON enabled (Ctrl+S
+    /// pauses output, Ctrl+Q resumes it).
+    #[cfg(unix)]
+    pub fn flow_control_enabled(&self, id: u32) -> bool {
+        let Ok(sessions) = self.sessions.lock() else {
+            return false;
+        };
+        let Some(session) = sessions.get(&id) else {
+            return false;
+        };
+        let Some(fd) = session.master.as_raw_fd() else {
+            return false;
+        };
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
+            return false;
+        }
+        (termios.c_iflag & libc::IXON) != 0
+    }
+
+    #[cfg(not(unix))]
+    pub fn flow_control_enabled(&self, _id: u32) -> bool {
+        false
+    }
+
     pub fn write(&self, id: u32, data: &str) -> Result<(), String> {
         self.write_bytes(id, data.as_bytes())
     }
@@ -757,6 +824,19 @@ impl PtyManager {
         session
             .writer
             .try_send(data.to_vec())
+            .map_err(|err| format!("could not write to terminal: {err}"))
+    }
+
+    /// Blocking variant for background relays (ZModem protocol stream) that
+    /// must not drop bytes when the writer queue is full.
+    pub fn write_bytes_blocking(&self, id: u32, data: &[u8]) -> Result<(), String> {
+        let writer = {
+            let sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
+            let session = sessions.get(&id).ok_or("unknown terminal session")?;
+            session.writer.clone()
+        };
+        writer
+            .send(data.to_vec())
             .map_err(|err| format!("could not write to terminal: {err}"))
     }
 
@@ -975,6 +1055,8 @@ mod tests {
             .spawn(
                 Some("/bin/sh".to_string()),
                 None,
+                None,
+                Vec::new(),
                 80,
                 24,
                 640,
@@ -1016,6 +1098,8 @@ mod tests {
             .spawn(
                 Some("/bin/sh".to_string()),
                 Some(dir.to_string_lossy().into_owned()),
+                None,
+                Vec::new(),
                 80,
                 24,
                 0,
@@ -1052,6 +1136,8 @@ mod tests {
             .spawn(
                 Some("/bin/sh".to_string()),
                 None,
+                None,
+                Vec::new(),
                 80,
                 24,
                 0,
@@ -1085,6 +1171,8 @@ mod tests {
             .spawn(
                 Some("/bin/sh".to_string()),
                 None,
+                None,
+                Vec::new(),
                 80,
                 24,
                 0,
@@ -1126,6 +1214,8 @@ mod tests {
             .spawn(
                 Some("/bin/sh".to_string()),
                 Some(gone.to_string_lossy().into_owned()),
+                None,
+                Vec::new(),
                 80,
                 24,
                 0,
@@ -1153,6 +1243,8 @@ mod tests {
                 .spawn(
                     Some("/bin/sh".to_string()),
                     None,
+                    None,
+                    Vec::new(),
                     80,
                     24,
                     0,

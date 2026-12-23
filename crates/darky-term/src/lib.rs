@@ -22,5 +22,5 @@ pub use parser::Parser;
 pub use terminal::{
     ClipboardRequest, CursorShape, KeyEventType, KeyInput, MimeClipboardRequest, MouseEncoding,
     MouseMode, Notification, NotificationAction, NotificationEvent, NotificationOccasion,
-    Terminal, TerminalEvent, WindowOp,
+    PointerShape, ShellMark, Terminal, TerminalEvent, WindowOp,
 };

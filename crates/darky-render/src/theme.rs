@@ -124,6 +124,10 @@ pub struct Config {
     pub background_image: String,
     /// Dual-Kawase blur strength for the background image (`0.0..=1.0`).
     pub background_blur: f32,
+    /// Extra word characters used for double-click/long-press selection.
+    pub word_chars: String,
+    /// Scrollback line limit (`0` = unlimited, capped by the memory budget).
+    pub scrollback_lines: usize,
 }
 
 pub const OSC52_READ_POLICIES: [&str; 3] = ["off", "ask", "on"];
@@ -206,7 +210,7 @@ pub fn resolve_theme<'a>(
     theme_for_color(presets, color, light).or_else(|| presets.themes.get(&presets.defaults.theme))
 }
 
-pub const KEYBINDING_ACTIONS: [&str; 19] = [
+pub const KEYBINDING_ACTIONS: [&str; 28] = [
     "copy",
     "paste",
     "new_tab",
@@ -226,6 +230,15 @@ pub const KEYBINDING_ACTIONS: [&str; 19] = [
     "focus_down",
     "prompt_prev",
     "prompt_next",
+    "copy_last_output",
+    "jump_prev_error",
+    "jump_next_error",
+    "open_last_output_pager",
+    "toggle_pane_zoom",
+    "equalize_splits",
+    "rotate_split",
+    "swap_pane_next",
+    "hints",
 ];
 
 pub fn default_keybindings() -> std::collections::BTreeMap<String, String> {
@@ -249,6 +262,15 @@ pub fn default_keybindings() -> std::collections::BTreeMap<String, String> {
         ("focus_down", "Ctrl+Alt+Down"),
         ("prompt_prev", "Ctrl+Shift+Up"),
         ("prompt_next", "Ctrl+Shift+Down"),
+        ("copy_last_output", "Ctrl+Shift+A"),
+        ("jump_prev_error", "Ctrl+Shift+PageUp"),
+        ("jump_next_error", "Ctrl+Shift+PageDown"),
+        ("open_last_output_pager", "Ctrl+Shift+L"),
+        ("toggle_pane_zoom", "Ctrl+Shift+Z"),
+        ("equalize_splits", "Ctrl+Shift+Q"),
+        ("rotate_split", "Ctrl+Shift+R"),
+        ("swap_pane_next", "Ctrl+Shift+S"),
+        ("hints", "Ctrl+Shift+H"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -283,6 +305,8 @@ impl Config {
             osc52_read_policy: "off".to_string(),
             background_image: String::new(),
             background_blur: 0.0,
+            word_chars: "_-./\\:@~".to_string(),
+            scrollback_lines: 10_000,
         }
     }
 
@@ -396,6 +420,13 @@ impl Config {
                 cfg.background_blur = (v as f32).clamp(0.0, 1.0);
             }
         }
+        if let Some(v) = obj.get("wordChars").and_then(|v| v.as_str()) {
+            let cleaned: String = v.chars().filter(|c| !c.is_control() && !c.is_whitespace()).take(32).collect();
+            cfg.word_chars = cleaned;
+        }
+        if let Some(v) = obj.get("scrollbackLines").and_then(|v| v.as_u64()) {
+            cfg.scrollback_lines = (v as usize).min(1_000_000);
+        }
         if let Some(map) = obj.get("keybindings").and_then(|v| v.as_object()) {
             for (action, value) in map {
                 if let Some(shortcut) = value.as_str() {
@@ -442,6 +473,8 @@ impl Config {
             "osc52ReadPolicy": self.osc52_read_policy,
             "backgroundImage": self.background_image,
             "backgroundBlur": round(self.background_blur, 2),
+            "wordChars": self.word_chars,
+            "scrollbackLines": self.scrollback_lines,
             "keybindings": serde_json::Value::Object(
                 self.keybindings
                     .iter()
@@ -541,11 +574,17 @@ mod tests {
         cfg.mode = "light".into();
         cfg.opacity = 0.75;
         cfg.font_size = 16.0;
+        cfg.word_chars = "_-@".into();
+        cfg.scrollback_lines = 42_000;
         let parsed = Config::from_json(&cfg.to_json(), &p);
         assert_eq!(parsed.theme, "purple");
         assert_eq!(parsed.mode, "light");
         assert!((parsed.opacity - 0.75).abs() < 1e-6);
         assert_eq!(parsed.font_size, 16.0);
+        assert_eq!(parsed.word_chars, "_-@");
+        assert_eq!(parsed.scrollback_lines, 42_000);
+        let scrollback_capped = Config::from_json(r#"{"scrollbackLines":9999999}"#, &p);
+        assert_eq!(scrollback_capped.scrollback_lines, 1_000_000);
         let clamped = Config::from_json(r#"{"opacity":9,"fontSize":99,"theme":"nope"}"#, &p);
         assert_eq!(clamped.opacity, 1.0);
         assert_eq!(clamped.font_size, 22.0);
@@ -647,9 +686,10 @@ mod tests {
         assert!(raw.contains("\"lineHeight\":1.2"), "{raw}");
         assert!(raw.contains("\"opacity\":0.88"), "{raw}");
         assert!(raw.contains("\"fontSize\":13"), "{raw}");
+        assert!(!raw.contains("13.0"), "{raw}");
+        assert!(!raw.contains("1.2000"), "{raw}");
         assert!(raw.contains("\"starshipTheme\":\"darky-blue\""), "{raw}");
         assert!(raw.contains("\"mode\":\"system\""), "{raw}");
-        assert!(!raw.contains("0000"), "{raw}");
         let bad = Config::from_json(r#"{"starshipTheme":"nope"}"#, &p);
         assert_eq!(bad.starship_theme, "darky-blue");
     }

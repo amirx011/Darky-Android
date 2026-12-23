@@ -5,7 +5,7 @@ use darky_term::terminal::{
 use darky_term::{
     ClipboardRequest, Color, CursorShape, KeyEventType, KeyInput, MimeClipboardRequest,
     MouseEncoding, MouseMode, Notification, NotificationAction, NotificationEvent,
-    NotificationOccasion, Terminal, UnderlineStyle,
+    NotificationOccasion, PointerShape, Terminal, UnderlineStyle,
 };
 
 fn row_text(term: &Terminal, row: usize) -> String {
@@ -867,15 +867,33 @@ fn prompt_markers_are_absolute_lines() {
 fn shell_integration_marks_track_prompt_command_and_output() {
     let mut t = Terminal::new(20, 4, 10);
     t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;0\x07");
-    let kinds: Vec<char> = t.shell_marks().iter().map(|(kind, _)| *kind).collect();
+    let kinds: Vec<char> = t.shell_marks().iter().map(|m| m.kind).collect();
     assert_eq!(kinds, vec!['A', 'B', 'C', 'D']);
-    let c_line = t.shell_marks().iter().find(|(k, _)| *k == 'C').unwrap().1;
-    let d_line = t.shell_marks().iter().find(|(k, _)| *k == 'D').unwrap().1;
+    let c_line = t.shell_marks().iter().find(|m| m.kind == 'C').unwrap().abs_row;
+    let d_mark = t.shell_marks().iter().find(|m| m.kind == 'D').unwrap();
+    let d_line = d_mark.abs_row;
     assert!(d_line > c_line);
+    assert_eq!(d_mark.exit_code, Some(0));
     assert!(!t.prompt_markers.contains(&c_line));
     assert!(t.prompt_markers.contains(&0));
     // Only prompt start marks are tracked for prompt navigation (not D/B/C).
     assert_eq!(t.prompt_markers, vec![0]);
+}
+
+#[test]
+fn shell_integration_keeps_nonzero_exit_code() {
+    let mut t = Terminal::new(20, 4, 10);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;127\x07");
+    let d = t.shell_marks().iter().rev().find(|m| m.kind == 'D').unwrap();
+    assert_eq!(d.exit_code, Some(127));
+    // Legacy `D` with no parameter keeps the mark with no exit code.
+    t.feed(b"\x1b]133;D\x07");
+    let last = t.shell_marks().last().unwrap();
+    assert_eq!(last.kind, 'D');
+    assert_eq!(last.exit_code, None);
+    // Extra parameters after the exit code are tolerated.
+    t.feed(b"\x1b]133;D;2;aid=42\x07");
+    assert_eq!(t.shell_marks().last().unwrap().exit_code, Some(2));
 }
 
 #[test]
@@ -1682,7 +1700,7 @@ fn reflow_maps_prompt_marks_and_kitty_placements() {
     // The original row still holds the placement, now shifted in history.
     let placement = &t.graphics.placements[0];
     assert!(placement.abs_row <= old_abs || placement.abs_row == t.scrolled_lines + row as u64);
-    let mark_row = t.shell_marks()[0].1;
+    let mark_row = t.shell_marks()[0].abs_row;
     assert!(t.absolute_line(mark_row as usize).is_some());
 }
 
@@ -2440,4 +2458,55 @@ fn kitty_osc99_decodes_base64_metadata_and_queries() {
     // Alive queries do not create notifications.
     t.feed(b"\x1b]99;i=c1:p=alive\x1b\\");
     assert!(t.take_notification_events().is_empty());
+}
+
+#[test]
+fn osc50_profile_and_color_requests_are_queued() {
+    let mut t = Terminal::new(20, 3, 10);
+    t.feed(b"before\x1b]50;Profile=Work\x07after");
+    assert_eq!(t.take_profile_changes(), vec!["profile=Work".to_string()]);
+    t.feed(b"\x1b]50;SetProfile=Play\x1b\\\x1b]50;colors=rose-light\x07");
+    assert_eq!(
+        t.take_profile_changes(),
+        vec!["profile=Play".to_string(), "colors=rose-light".to_string()]
+    );
+    // Empty values and malformed parts are ignored; the screen still updates.
+    t.feed(b"\x1b]50;Profile=\x07\x1b]50;colors=\x07\x1b]50;bogus=1\x07");
+    assert!(t.take_profile_changes().is_empty());
+    let line: String = t.lines()[0]
+        .cells
+        .iter()
+        .filter(|c| !c.is_spacer())
+        .map(|c| c.ch)
+        .collect();
+    assert!(line.contains("beforeafter"), "{line:?}");
+}
+
+#[test]
+fn osc22_pointer_shapes_update_terminal_state() {
+    let mut t = Terminal::new(20, 3, 10);
+    assert_eq!(t.pointer_shape(), PointerShape::Default);
+    t.feed(b"\x1b]22;pointer\x1b\\");
+    assert_eq!(t.pointer_shape(), PointerShape::Pointer);
+    t.feed(b"\x1b]22;text\x07");
+    assert_eq!(t.pointer_shape(), PointerShape::Text);
+    t.feed(b"\x1b]22;crosshair\x1b\\");
+    assert_eq!(t.pointer_shape(), PointerShape::Crosshair);
+    t.feed(b"\x1b]22;wait\x1b\\");
+    assert_eq!(t.pointer_shape(), PointerShape::Wait);
+    t.feed(b"\x1b]22;not-allowed\x1b\\");
+    assert_eq!(t.pointer_shape(), PointerShape::NotAllowed);
+    t.feed(b"\x1b]22;grab\x1b\\");
+    assert_eq!(t.pointer_shape(), PointerShape::Grab);
+    t.feed(b"\x1b]22;ew-resize\x1b\\");
+    assert_eq!(t.pointer_shape(), PointerShape::ResizeHorizontal);
+    t.feed(b"\x1b]22;ns-resize\x1b\\");
+    assert_eq!(t.pointer_shape(), PointerShape::ResizeVertical);
+    t.feed(b"\x1b]22;default\x1b\\");
+    assert_eq!(t.pointer_shape(), PointerShape::Default);
+    // Unknown names are ignored instead of resetting the current shape.
+    t.feed(b"\x1b]22;pointer\x1b\\");
+    t.feed(b"\x1b]22;bogus\x1b\\");
+    assert_eq!(t.pointer_shape(), PointerShape::Pointer);
+    assert_eq!(PointerShape::from_name("xterm"), Some(PointerShape::Text));
 }

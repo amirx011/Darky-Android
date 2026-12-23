@@ -79,7 +79,8 @@ This project is maintained separately from the Linux desktop edition at
 - Host `proot` and (for `arm64`) `qemu-user-static` to install base Debian
   packages when the cache is cold, or a prepared `$DARKY_ANDROID_CACHE`
   (default `~/.cache/darky/android`); `make`, `curl` and `tar` are used when
-  the pinned proot/talloc runtime sources must be built.
+  the pinned proot/talloc runtime sources must be built. `podman` is required
+  only when the cached Debian base image is missing.
 
 ## Build and install
 
@@ -105,10 +106,15 @@ runtime can also be rebuilt directly with `scripts/build-android-runtime.sh`
 (proot, talloc, libandroid-shmem) and `scripts/build-android-helper.sh`
 (static guest helper). For a release keystore set `DARKY_ANDROID_KEYSTORE`,
 `DARKY_ANDROID_KEY_ALIAS`, `DARKY_ANDROID_KEYSTORE_PASS` and optionally
-`DARKY_ANDROID_KEY_PASS`. Tagged releases publish signed APKs for `arm64-v8a`
-and `x86_64` (`darky-android-<version>-<abi>.apk`); the workflow can decode an
-optional `DARKY_ANDROID_KEYSTORE_BASE64` repository secret and otherwise falls
-back to the debug keystore.
+`DARKY_ANDROID_KEY_PASS`. `--release` fails when the keystore is missing unless
+`--allow-debug-sign` is passed explicitly for a local test build. Tagged
+releases publish signed APKs for `arm64-v8a` and `x86_64`
+(`darky-android-<version>-<abi>.apk`); the workflow decodes the
+`DARKY_ANDROID_KEYSTORE_BASE64` repository secret and refuses tagged releases
+without it. Manual `workflow_dispatch` runs can set `allow_debug_sign` for
+debug-signed test builds without creating a release. The `CI` workflow runs
+workspace tests, clippy, script/helper syntax checks, Android target checks and
+Java compilation on pushes and pull requests.
 
 The APK targets API 28 with `requestLegacyExternalStorage` for legacy storage
 and W^X compatibility.

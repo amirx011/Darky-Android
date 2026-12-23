@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build, package and sign the Android APK without Gradle.
 #
-# Usage: scripts/build-android.sh [--release] [--target TRIPLE]... [--out FILE]
+# Usage: scripts/build-android.sh [--release] [--allow-debug-sign]
+#        [--target TRIPLE]... [--out FILE]
 #
 # Requires the Android SDK (platform-tools, build-tools, one platform jar and
 # an NDK) plus the Rust Android target for each ABI. The NDK's clang wrappers
@@ -70,12 +71,14 @@ MIN_SDK=26
 # manifest permissions declared in packaging/android/AndroidManifest.xml.
 TARGET_SDK=28
 RELEASE=0
+ALLOW_DEBUG_SIGN=0
 OUT=""
 TARGETS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --release) RELEASE=1 ;;
+        --allow-debug-sign) ALLOW_DEBUG_SIGN=1 ;;
         --target)
             [ $# -ge 2 ] || { echo "build-android: --target needs a triple" >&2; exit 2; }
             TARGETS+=("$2")
@@ -136,6 +139,20 @@ clang_prefix_for() {
 env_key_for() {
     echo "$1" | tr '[:lower:]-' '[:upper:]_'
 }
+
+if [ "$RELEASE" -eq 1 ]; then
+    if [ -n "${DARKY_ANDROID_KEYSTORE:-}" ]; then
+        : "${DARKY_ANDROID_KEY_ALIAS:?set DARKY_ANDROID_KEY_ALIAS for release signing}"
+        : "${DARKY_ANDROID_KEYSTORE_PASS:?set DARKY_ANDROID_KEYSTORE_PASS for release signing}"
+        if [ ! -f "$DARKY_ANDROID_KEYSTORE" ]; then
+            echo "build-android: release keystore not found: $DARKY_ANDROID_KEYSTORE" >&2
+            exit 1
+        fi
+    elif [ "$ALLOW_DEBUG_SIGN" -ne 1 ]; then
+        echo "build-android: --release requires DARKY_ANDROID_KEYSTORE (with alias/passwords) or explicit --allow-debug-sign" >&2
+        exit 1
+    fi
+fi
 
 if [ -z "${CARGO:-}" ]; then
     # Prefer the rustup shim: distro cargo often has no Android std targets.
@@ -294,11 +311,9 @@ with zipfile.ZipFile(apk, "a") as zf:
 PY
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$STAGE/base.apk" "$STAGE/aligned.apk"
 
-# Signing: debug keystore by default. Release signing reads the keystore and
-# passwords from DARKY_ANDROID_KEYSTORE / _KEY_ALIAS / _KEYSTORE_PASS / _KEY_PASS.
+# Signing: release builds require an explicit keystore or --allow-debug-sign;
+# debug builds use the debug keystore by default.
 if [ "$RELEASE" -eq 1 ] && [ -n "${DARKY_ANDROID_KEYSTORE:-}" ]; then
-    : "${DARKY_ANDROID_KEY_ALIAS:?set DARKY_ANDROID_KEY_ALIAS for release signing}"
-    : "${DARKY_ANDROID_KEYSTORE_PASS:?set DARKY_ANDROID_KEYSTORE_PASS for release signing}"
     KEY_PASS="${DARKY_ANDROID_KEY_PASS:-$DARKY_ANDROID_KEYSTORE_PASS}"
     "$BUILD_TOOLS/apksigner" sign \
         --ks "$DARKY_ANDROID_KEYSTORE" \
@@ -308,6 +323,9 @@ if [ "$RELEASE" -eq 1 ] && [ -n "${DARKY_ANDROID_KEYSTORE:-}" ]; then
         --out "$STAGE/signed.apk" \
         "$STAGE/aligned.apk"
 else
+    if [ "$RELEASE" -eq 1 ]; then
+        echo "build-android: WARNING: release build signed with debug keystore (--allow-debug-sign)" >&2
+    fi
     KEYSTORE="${ANDROID_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}"
     if [ ! -f "$KEYSTORE" ]; then
         mkdir -p "$(dirname "$KEYSTORE")"

@@ -1,0 +1,490 @@
+//! Unified remote control protocol (kitty `@` equivalent) used by the
+//! `darky rc` helper subcommand and the Android Intent bridge.
+
+use serde::{Deserialize, Serialize};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+fn default_kind() -> String {
+    "tab".to_string()
+}
+
+fn default_extent() -> String {
+    "screen".to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "cmd", rename_all = "kebab-case")]
+pub enum RcCommand {
+    Ls,
+    Launch {
+        #[serde(default = "default_kind")]
+        kind: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        argv: Vec<String>,
+    },
+    SendText {
+        #[serde(default, alias = "tabId")]
+        tab_id: Option<usize>,
+        #[serde(default, alias = "match")]
+        match_spec: Option<String>,
+        text: String,
+    },
+    GetText {
+        #[serde(default, alias = "tabId")]
+        tab_id: Option<usize>,
+        #[serde(default, alias = "match")]
+        match_spec: Option<String>,
+        #[serde(default = "default_extent")]
+        extent: String,
+    },
+    FocusWindow {
+        #[serde(default, alias = "tabId")]
+        tab_id: Option<usize>,
+        #[serde(default, alias = "match")]
+        match_spec: Option<String>,
+    },
+    CloseWindow {
+        #[serde(default, alias = "tabId")]
+        tab_id: Option<usize>,
+        #[serde(default, alias = "match")]
+        match_spec: Option<String>,
+    },
+    SetTabTitle {
+        #[serde(default, alias = "tabId")]
+        tab_id: Option<usize>,
+        #[serde(default, alias = "match")]
+        match_spec: Option<String>,
+        title: String,
+    },
+    SetFontSize {
+        #[serde(default)]
+        size: f32,
+        #[serde(default)]
+        relative: Option<f32>,
+    },
+    SetColors {
+        #[serde(default)]
+        pairs: Vec<(String, String)>,
+    },
+    Notify {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        urgency: Option<u8>,
+    },
+    Toast {
+        #[serde(default)]
+        message: String,
+    },
+    Vibrate {
+        #[serde(default)]
+        ms: Option<u64>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RcReply {
+    pub ok: bool,
+    pub data: serde_json::Value,
+    pub error: Option<String>,
+}
+
+impl RcReply {
+    pub fn ok(data: serde_json::Value) -> Self {
+        Self {
+            ok: true,
+            data,
+            error: None,
+        }
+    }
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            data: serde_json::Value::Null,
+            error: Some(message.into()),
+        }
+    }
+}
+
+pub struct RcEnvelope {
+    pub cmd: RcCommand,
+    pub reply_tx: Sender<RcReply>,
+}
+
+type Queue = (Sender<RcEnvelope>, Mutex<Receiver<RcEnvelope>>);
+
+fn queue() -> &'static Queue {
+    static QUEUE: OnceLock<Queue> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<RcEnvelope>();
+        (tx, Mutex::new(rx))
+    })
+}
+
+/// Queue a command for the app event loop. Blocks until the app replies or
+/// the timeout expires (helper worker threads call this).
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+pub fn submit_command(cmd: RcCommand, timeout: Duration) -> RcReply {
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if queue().0.send(RcEnvelope { cmd, reply_tx }).is_err() {
+        return RcReply::error("remote control queue unavailable");
+    }
+    crate::wake_event_loop();
+    match reply_rx.recv_timeout(timeout) {
+        Ok(reply) => reply,
+        Err(_) => RcReply::error("timed out waiting for Darky"),
+    }
+}
+
+/// Queue a command without waiting for a reply (used by the Android Intent
+/// bridge and other fire-and-forget callers).
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+pub fn submit_command_async(cmd: RcCommand) {
+    let (reply_tx, _reply_rx) = mpsc::channel();
+    if queue().0.send(RcEnvelope { cmd, reply_tx }).is_ok() {
+        crate::wake_event_loop();
+    }
+}
+
+/// Drain commands queued by helper workers; called from `proxy_wake_up`.
+pub fn take_requests() -> Vec<RcEnvelope> {
+    let mut out = Vec::new();
+    if let Ok(rx) = queue().1.lock() {
+        while let Ok(envelope) = rx.try_recv() {
+            out.push(envelope);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub fn submit_raw_for_test(cmd: RcCommand) -> RcReply {
+    let (tx, rx) = mpsc::channel();
+    let _ = tx.send(cmd);
+    let cmd = rx.recv().unwrap();
+    RcReply::ok(serde_json::to_value(cmd).unwrap())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn command_json(cmd: &RcCommand) -> Result<String, String> {
+    serde_json::to_string(cmd).map_err(|err| err.to_string())
+}
+
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+pub fn parse_command_json(raw: &str) -> Result<RcCommand, String> {
+    serde_json::from_str(raw).map_err(|err| err.to_string())
+}
+
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+fn take_option(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut options = Vec::new();
+    let mut positional = Vec::new();
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if let Some(rest) = arg.strip_prefix("--") {
+            if rest.contains('=') {
+                options.push(arg.clone());
+            } else if rest == "title"
+                || rest == "body"
+                || rest == "cwd"
+                || rest == "profile"
+                || rest == "match"
+                || rest == "tab"
+                || rest == "urgency"
+                || rest == "extent"
+                || rest == "latch"
+            {
+                let value = iter.next().cloned().unwrap_or_default();
+                options.push(format!("--{rest}={value}"));
+            } else if rest == "block" || rest == "wait" || rest == "hold" || rest == "yolo" {
+                options.push(arg.clone());
+            } else {
+                options.push(arg.clone());
+            }
+        } else {
+            positional.push(arg.clone());
+        }
+    }
+    (options, positional)
+}
+
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+fn opt_value(options: &[String], key: &str) -> Option<String> {
+    let prefix = format!("--{key}=");
+    options
+        .iter()
+        .find_map(|opt| opt.strip_prefix(&prefix).map(str::to_string))
+}
+
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+fn opt_tab(options: &[String], match_spec: &mut Option<String>) -> Option<usize> {
+    if let Some(value) = opt_value(options, "match") {
+        *match_spec = Some(value);
+    }
+    if let Some(value) = opt_value(options, "tab") {
+        if let Ok(id) = value.parse::<usize>() {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Parse `darky rc ...` arguments (words after `rc`) into an `RcCommand`.
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+pub fn command_from_args(args: &[String]) -> Result<RcCommand, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("missing rc subcommand".to_string());
+    };
+    let rest = &args[1..];
+    let (options, positional) = take_option(rest);
+    let mut match_spec = None;
+    match sub {
+        "ls" => Ok(RcCommand::Ls),
+        "launch" => {
+            let kind = opt_value(&options, "type")
+                .or_else(|| opt_value(&options, "kind"))
+                .unwrap_or_else(|| "tab".to_string());
+            let kind = match kind.as_str() {
+                "tab" | "split-right" | "split-down" => kind,
+                other => return Err(format!("unsupported launch type: {other}")),
+            };
+            Ok(RcCommand::Launch {
+                kind,
+                cwd: opt_value(&options, "cwd"),
+                title: opt_value(&options, "title"),
+                profile: opt_value(&options, "profile"),
+                argv: positional,
+            })
+        }
+        "send-text" => {
+            let tab_id = opt_tab(&options, &mut match_spec);
+            let text = positional.join(" ");
+            if text.is_empty() {
+                return Err("send-text needs text".to_string());
+            }
+            Ok(RcCommand::SendText {
+                tab_id,
+                match_spec,
+                text,
+            })
+        }
+        "get-text" => Ok(RcCommand::GetText {
+            tab_id: opt_tab(&options, &mut match_spec),
+            match_spec,
+            extent: opt_value(&options, "extent").unwrap_or_else(|| "screen".to_string()),
+        }),
+        "focus-window" => Ok(RcCommand::FocusWindow {
+            tab_id: opt_tab(&options, &mut match_spec),
+            match_spec,
+        }),
+        "close-window" => Ok(RcCommand::CloseWindow {
+            tab_id: opt_tab(&options, &mut match_spec),
+            match_spec,
+        }),
+        "set-tab-title" => {
+            let tab_id = opt_tab(&options, &mut match_spec);
+            let title = positional.join(" ");
+            if title.is_empty() {
+                return Err("set-tab-title needs a title".to_string());
+            }
+            Ok(RcCommand::SetTabTitle {
+                tab_id,
+                match_spec,
+                title,
+            })
+        }
+        "set-font-size" => {
+            let raw = positional
+                .first()
+                .ok_or_else(|| "set-font-size needs a size".to_string())?;
+            if let Some(delta) = raw.strip_prefix('+').or_else(|| raw.strip_prefix('-')) {
+                let sign = if raw.starts_with('-') { -1.0 } else { 1.0 };
+                let value: f32 = delta
+                    .parse()
+                    .map_err(|_| format!("invalid font size delta: {raw}"))?;
+                Ok(RcCommand::SetFontSize {
+                    size: 0.0,
+                    relative: Some(sign * value),
+                })
+            } else {
+                let size: f32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid font size: {raw}"))?;
+                Ok(RcCommand::SetFontSize {
+                    size,
+                    relative: None,
+                })
+            }
+        }
+        "set-colors" => {
+            let mut pairs = Vec::new();
+            for item in positional {
+                let Some((key, value)) = item.split_once('=') else {
+                    return Err(format!("set-colors expects key=value, got: {item}"));
+                };
+                pairs.push((key.to_string(), value.to_string()));
+            }
+            Ok(RcCommand::SetColors { pairs })
+        }
+        "notify" => Ok(RcCommand::Notify {
+            title: opt_value(&options, "title"),
+            body: opt_value(&options, "body").or_else(|| {
+                if positional.is_empty() {
+                    None
+                } else {
+                    Some(positional.join(" "))
+                }
+            }),
+            urgency: opt_value(&options, "urgency").and_then(|v| v.parse().ok()),
+        }),
+        "toast" => Ok(RcCommand::Toast {
+            message: positional.join(" "),
+        }),
+        "vibrate" => Ok(RcCommand::Vibrate {
+            ms: positional.first().and_then(|v| v.parse().ok()),
+        }),
+        other => Err(format!("unsupported rc subcommand: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn words(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn json_command_roundtrip_for_core_commands() {
+        for raw in [
+            r#"{"cmd":"ls"}"#,
+            r#"{"cmd":"launch","kind":"split-right","cwd":"/tmp","title":"Build","profile":"work","argv":["bash","-lc","echo hi"]}"#,
+            r#"{"cmd":"send-text","tab_id":3,"text":"echo hello\n"}"#,
+            r#"{"cmd":"get-text","tab_id":2,"extent":"all"}"#,
+            r#"{"cmd":"focus-window","tab_id":1}"#,
+            r#"{"cmd":"close-window","match":"title:build"}"#,
+            r#"{"cmd":"set-tab-title","tab_id":1,"title":"New title"}"#,
+            r#"{"cmd":"set-font-size","size":16.0}"#,
+            r#"{"cmd":"set-colors","pairs":[["theme","blue"]]}"#,
+            r#"{"cmd":"notify","title":"Hi","body":"There","urgency":2}"#,
+            r#"{"cmd":"toast","message":"done"}"#,
+            r#"{"cmd":"vibrate","ms":50}"#,
+        ] {
+            let parsed = parse_command_json(raw).unwrap();
+            let encoded = command_json(&parsed).unwrap();
+            let again = parse_command_json(&encoded).unwrap();
+            assert_eq!(parsed, again, "raw: {raw} encoded: {encoded}");
+        }
+        // Unknown/short aliases.
+        let command = parse_command_json(r#"{"cmd":"send-text","tabId":7,"text":"x"}"#).unwrap();
+        assert_eq!(
+            command,
+            RcCommand::SendText {
+                tab_id: Some(7),
+                match_spec: None,
+                text: "x".into()
+            }
+        );
+    }
+
+    #[test]
+    fn cli_arguments_parse_into_commands() {
+        assert_eq!(command_from_args(&words("ls")).unwrap(), RcCommand::Ls);
+        let launch = command_from_args(&words(
+            "launch --type=split-down --cwd=/srv --title Dev --profile work bash -lc 'echo hi'",
+        ))
+        .unwrap();
+        assert_eq!(
+            launch,
+            RcCommand::Launch {
+                kind: "split-down".into(),
+                cwd: Some("/srv".into()),
+                title: Some("Dev".into()),
+                profile: Some("work".into()),
+                argv: vec!["bash".into(), "-lc".into(), "'echo".into(), "hi'".into()],
+            }
+        );
+        let send = command_from_args(&words("send-text --match=title:build echo hi")).unwrap();
+        assert_eq!(
+            send,
+            RcCommand::SendText {
+                tab_id: None,
+                match_spec: Some("title:build".into()),
+                text: "echo hi".into(),
+            }
+        );
+        let get = command_from_args(&words("get-text --tab=4 --extent=last_cmd_output")).unwrap();
+        assert_eq!(
+            get,
+            RcCommand::GetText {
+                tab_id: Some(4),
+                match_spec: None,
+                extent: "last_cmd_output".into(),
+            }
+        );
+        assert_eq!(
+            command_from_args(&words("set-font-size +2")).unwrap(),
+            RcCommand::SetFontSize {
+                size: 0.0,
+                relative: Some(2.0)
+            }
+        );
+        assert_eq!(
+            command_from_args(&words("set-font-size 15")).unwrap(),
+            RcCommand::SetFontSize {
+                size: 15.0,
+                relative: None
+            }
+        );
+        assert!(command_from_args(&words("nope")).is_err());
+        assert!(command_from_args(&[]).is_err());
+    }
+
+    #[test]
+    fn replies_serialize_ok_and_error() {
+        let ok = RcReply::ok(serde_json::json!({"tabs": []}));
+        let raw = serde_json::to_string(&ok).unwrap();
+        let back: RcReply = serde_json::from_str(&raw).unwrap();
+        assert!(back.ok);
+        assert_eq!(back.data["tabs"], serde_json::json!([]));
+        let err = RcReply::error("bad match");
+        assert!(!err.ok);
+        assert_eq!(err.error.as_deref(), Some("bad match"));
+    }
+
+    #[test]
+    fn submit_command_times_out_without_app() {
+        let reply = submit_command(RcCommand::Ls, Duration::from_millis(5));
+        assert!(!reply.ok);
+        let _ = take_requests();
+    }
+
+    #[test]
+    fn async_submission_drains_into_requests() {
+        let _ = take_requests();
+        submit_command_async(RcCommand::Toast {
+            message: "hello".into(),
+        });
+        let requests = take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].cmd,
+            RcCommand::Toast {
+                message: "hello".into()
+            }
+        );
+        assert!(take_requests().is_empty());
+    }
+}

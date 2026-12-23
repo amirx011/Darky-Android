@@ -1,21 +1,56 @@
 package dev.darky.darky;
 
 import android.app.NativeActivity;
+import android.content.ClipData;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
+import android.view.PointerIcon;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 /** Thin native-activity shell that hosts the Rust app and bridges to the service. */
 public class DarkyActivity extends NativeActivity {
+    static {
+        // NativeActivity loads the library through the framework without
+        // registering it with this class loader, so Java -> native callbacks
+        // (notification clicks, pick-file results, RUN_COMMAND Intents) need
+        // System.loadLibrary to resolve their JNI symbols.
+        System.loadLibrary("darky_app");
+    }
+
     static final String ACTION_EXIT = "dev.darky.darky.action.EXIT";
     static final String ACTION_NOTIFICATION_CLICK = "dev.darky.darky.action.NOTIFICATION_CLICK";
+    static final String ACTION_RUN_COMMAND = "dev.darky.darky.action.RUN_COMMAND";
     static final String EXTRA_NOTIFICATION_ID = "dev.darky.darky.extra.NOTIFICATION_ID";
+    static final String EXTRA_COMMAND = "dev.darky.darky.extra.COMMAND";
+    static final String EXTRA_TOKEN = "dev.darky.darky.extra.TOKEN";
     private static final String POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
     private static final int REQUEST_NOTIFICATIONS = 5102;
+    private static final int REQUEST_PICK_FILE = 5103;
+    private static final String PREFS = "darky";
+    private static final String PREF_RC_ENABLED = "rc_intent_enabled";
+    private static final String PREF_RC_TOKEN = "rc_intent_token";
     private boolean notificationPermissionRequested;
+    private String pickDestinationDir;
 
     private native void nativeOnNotificationClicked(String id);
+    private native void nativeOnFilePicked(String name);
+    private native void nativeOnRcIntent(String command);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -27,6 +62,7 @@ public class DarkyActivity extends NativeActivity {
         super.onCreate(savedInstanceState);
         requestNotificationPermissionIfNeeded();
         handleNotificationIntent(intent);
+        handleRcIntent(intent);
     }
 
     @Override
@@ -38,6 +74,7 @@ public class DarkyActivity extends NativeActivity {
             return;
         }
         handleNotificationIntent(intent);
+        handleRcIntent(intent);
     }
 
     private void handleNotificationIntent(Intent intent) {
@@ -53,6 +90,47 @@ public class DarkyActivity extends NativeActivity {
             nativeOnNotificationClicked(id);
         } catch (UnsatisfiedLinkError ignored) {
             // Native library is not loaded yet; nothing to focus.
+        }
+    }
+
+    private static boolean tokensEqual(String expected, String provided) {
+        if (expected == null || provided == null) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                provided.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void handleRcIntent(Intent intent) {
+        if (intent == null || !ACTION_RUN_COMMAND.equals(intent.getAction())) {
+            return;
+        }
+        String command = intent.getStringExtra(EXTRA_COMMAND);
+        if (command == null) {
+            command = intent.getStringExtra("command");
+        }
+        String token = intent.getStringExtra(EXTRA_TOKEN);
+        if (token == null) {
+            token = intent.getStringExtra("token");
+        }
+        intent.removeExtra(EXTRA_COMMAND);
+        intent.removeExtra(EXTRA_TOKEN);
+        if (command == null || command.trim().isEmpty()) {
+            return;
+        }
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (!prefs.getBoolean(PREF_RC_ENABLED, false)) {
+            return;
+        }
+        String expected = prefs.getString(PREF_RC_TOKEN, "");
+        if (expected == null || expected.isEmpty() || !tokensEqual(expected, token)) {
+            return;
+        }
+        try {
+            nativeOnRcIntent(command);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library is not loaded yet.
         }
     }
 
@@ -103,6 +181,336 @@ public class DarkyActivity extends NativeActivity {
     public void postSessionNotificationRich(
             String title, String body, String notificationId, int urgency) {
         DarkyNotifications.postMessage(this, title, body, notificationId, urgency);
+    }
+
+    /** Called from Rust through JNI for the remote-control vibrate command. */
+    public void vibrate(long ms) {
+        final long duration = Math.max(1L, Math.min(ms, 5000L));
+        try {
+            android.os.Vibrator vibrator;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                android.os.VibratorManager manager =
+                        (android.os.VibratorManager) getSystemService(VIBRATOR_MANAGER_SERVICE);
+                vibrator = manager != null ? manager.getDefaultVibrator() : null;
+            } else {
+                vibrator = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            }
+            if (vibrator != null && vibrator.hasVibrator()) {
+                vibrator.vibrate(android.os.VibrationEffect.createOneShot(
+                        duration, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+            }
+        } catch (RuntimeException ignored) {
+            // No vibrator or the system denied haptics.
+        }
+    }
+
+    /** Called from Rust through JNI for terminal bell (1 = haptic, 2 = audible). */
+    public void triggerBell(int mode) {
+        if (mode == 1) {
+            try {
+                android.os.Vibrator vibrator;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    android.os.VibratorManager manager =
+                            (android.os.VibratorManager) getSystemService(VIBRATOR_MANAGER_SERVICE);
+                    vibrator = manager != null ? manager.getDefaultVibrator() : null;
+                } else {
+                    vibrator = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+                }
+                if (vibrator != null && vibrator.hasVibrator()) {
+                    vibrator.vibrate(android.os.VibrationEffect.createOneShot(
+                            25, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+                }
+            } catch (RuntimeException ignored) {
+                // No vibrator or the system denied haptics.
+            }
+        } else if (mode == 2) {
+            try {
+                final android.media.ToneGenerator tone = new android.media.ToneGenerator(
+                        android.media.AudioManager.STREAM_NOTIFICATION, 60);
+                tone.startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 80);
+                new android.os.Handler(android.os.Looper.getMainLooper())
+                        .postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                tone.release();
+                            }
+                        }, 140);
+            } catch (RuntimeException ignored) {
+                // Audio focus or ToneGenerator unavailable.
+            }
+        }
+    }
+
+    private static int pointerIconType(int icon) {
+        switch (icon) {
+            case 1: return PointerIcon.TYPE_HAND;
+            case 2: return PointerIcon.TYPE_TEXT;
+            case 3: return PointerIcon.TYPE_CROSSHAIR;
+            case 4: return PointerIcon.TYPE_WAIT;
+            case 5: return PointerIcon.TYPE_NO_DROP;
+            case 6: return PointerIcon.TYPE_GRAB;
+            case 7: return PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW;
+            case 8: return PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW;
+            case 9: return PointerIcon.TYPE_NULL;
+            default: return PointerIcon.TYPE_DEFAULT;
+        }
+    }
+
+    /** Called from Rust through JNI for OSC 22 pointer shapes. */
+    public void setPointerIcon(final int icon) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Window window = getWindow();
+                if (window == null) {
+                    return;
+                }
+                try {
+                    PointerIcon pointer = PointerIcon.getSystemIcon(
+                            DarkyActivity.this, pointerIconType(icon));
+                    window.getDecorView().setPointerIcon(pointer);
+                } catch (RuntimeException ignored) {
+                    // Pointer icons are only meaningful for mouse/DeX pointers.
+                }
+            }
+        });
+    }
+
+    /**
+     * Called from Rust through JNI for XTWINOPS 10t fullscreen. Uses
+     * WindowInsetsController on API 30+ and legacy system UI flags otherwise.
+     */
+    public void setImmersiveFullscreen(final boolean enabled) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Window window = getWindow();
+                if (window == null) {
+                    return;
+                }
+                View decor = window.getDecorView();
+                if (Build.VERSION.SDK_INT >= 30) {
+                    WindowInsetsController controller = window.getInsetsController();
+                    if (controller != null) {
+                        if (enabled) {
+                            window.setDecorFitsSystemWindows(false);
+                            controller.hide(WindowInsets.Type.statusBars()
+                                    | WindowInsets.Type.navigationBars());
+                            controller.setSystemBarsBehavior(
+                                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                        } else {
+                            window.setDecorFitsSystemWindows(true);
+                            controller.show(WindowInsets.Type.statusBars()
+                                    | WindowInsets.Type.navigationBars());
+                        }
+                    }
+                }
+                int flags = enabled
+                        ? (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
+                        : 0;
+                decor.setSystemUiVisibility(flags);
+            }
+        });
+    }
+
+    /** Called from Rust through JNI to share plain text via ACTION_SEND. */
+    public void shareText(final String text) {
+        if (text == null) {
+            return;
+        }
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent intent = new Intent(Intent.ACTION_SEND);
+                intent.setType("text/plain");
+                intent.putExtra(Intent.EXTRA_TEXT, text);
+                try {
+                    startActivity(Intent.createChooser(intent, "Share"));
+                } catch (RuntimeException ignored) {
+                    // No activity can handle the share intent.
+                }
+            }
+        });
+    }
+
+    private static Uri sharedUri(String name) {
+        return new Uri.Builder()
+                .scheme("content")
+                .authority(DarkyClipboardProvider.AUTHORITY)
+                .appendPath(DarkyClipboardProvider.SHARED_DIR)
+                .appendPath(name)
+                .build();
+    }
+
+    /** Called from Rust through JNI to share a file copied into cache/shared. */
+    public void shareFile(final String name) {
+        if (name == null
+                || name.isEmpty()
+                || name.equals(".")
+                || name.equals("..")
+                || name.indexOf('/') >= 0
+                || name.indexOf('\\') >= 0) {
+            return;
+        }
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Uri uri = sharedUri(name);
+                Intent intent = new Intent(Intent.ACTION_SEND);
+                intent.setType(DarkyClipboardProvider.mimeForName(name));
+                intent.putExtra(Intent.EXTRA_STREAM, uri);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                intent.setClipData(ClipData.newUri(getContentResolver(), name, uri));
+                try {
+                    startActivity(Intent.createChooser(intent, "Share"));
+                } catch (RuntimeException ignored) {
+                    // No activity can handle the share intent.
+                }
+            }
+        });
+    }
+
+    private static String sanitizeFileName(String input) {
+        if (input == null) {
+            return "picked-file";
+        }
+        int slash = Math.max(input.lastIndexOf('/'), input.lastIndexOf('\\'));
+        if (slash >= 0) {
+            input = input.substring(slash + 1);
+        }
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < input.length(); i++) {
+            char c = input.charAt(i);
+            if (c < 32 || c == ':' || c == '*' || c == '?' || c == '"'
+                    || c == '<' || c == '>' || c == '|' || c == '/' || c == '\\') {
+                out.append('_');
+            } else {
+                out.append(c);
+            }
+        }
+        String cleaned = out.toString().trim();
+        while (cleaned.startsWith(".")) {
+            cleaned = cleaned.substring(1);
+        }
+        return cleaned.isEmpty() ? "picked-file" : cleaned;
+    }
+
+    private String displayNameFor(Uri uri) {
+        String name = null;
+        try (Cursor cursor = getContentResolver().query(
+                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (index >= 0) {
+                    name = cursor.getString(index);
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Provider may not expose a display name.
+        }
+        if (name == null || name.trim().isEmpty()) {
+            name = uri.getLastPathSegment();
+        }
+        return sanitizeFileName(name);
+    }
+
+    /** Called from Rust through JNI to pick a file via ACTION_OPEN_DOCUMENT. */
+    public void pickFile(final String destinationDir) {
+        pickDestinationDir = destinationDir;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                try {
+                    startActivityForResult(intent, REQUEST_PICK_FILE);
+                } catch (RuntimeException err) {
+                    pickDestinationDir = null;
+                    notifyPickResult(null);
+                }
+            }
+        });
+    }
+
+    private void notifyPickResult(String name) {
+        try {
+            nativeOnFilePicked(name);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library not loaded.
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_PICK_FILE) {
+            return;
+        }
+        String destination = pickDestinationDir;
+        pickDestinationDir = null;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            notifyPickResult(null);
+            return;
+        }
+        Uri uri = data.getData();
+        File dir = destination != null && !destination.isEmpty()
+                ? new File(destination)
+                : new File(getFilesDir(), "tmp/picked");
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            notifyPickResult(null);
+            return;
+        }
+        String baseName = displayNameFor(uri);
+        File target = new File(dir, baseName);
+        int counter = 1;
+        while (target.exists()) {
+            target = new File(dir, counter + "-" + baseName);
+            counter++;
+        }
+        File temp = new File(dir, "." + target.getName() + ".part");
+        try (InputStream in = getContentResolver().openInputStream(uri);
+                FileOutputStream out = new FileOutputStream(temp)) {
+            if (in == null) {
+                throw new IOException("input stream unavailable");
+            }
+            byte[] buffer = new byte[65536];
+            int read;
+            while ((read = in.read(buffer)) >= 0) {
+                if (read > 0) {
+                    out.write(buffer, 0, read);
+                }
+            }
+            out.getFD().sync();
+        } catch (IOException | RuntimeException err) {
+            temp.delete();
+            notifyPickResult(null);
+            return;
+        }
+        if (!temp.renameTo(target)) {
+            temp.delete();
+            notifyPickResult(null);
+            return;
+        }
+        notifyPickResult(target.getName());
+    }
+
+    /** Called from Rust through JNI to opt the RUN_COMMAND bridge in or out. */
+    public void configureRcIntent(boolean enabled, String token) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        SharedPreferences.Editor editor = prefs.edit();
+        editor.putBoolean(PREF_RC_ENABLED, enabled);
+        if (enabled && token != null && !token.isEmpty()) {
+            editor.putString(PREF_RC_TOKEN, token);
+        } else if (!enabled) {
+            editor.remove(PREF_RC_TOKEN);
+        }
+        editor.apply();
     }
 
     /** Called from Rust through JNI for Kitty OSC 5522 image/png writes. */

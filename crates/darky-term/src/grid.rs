@@ -139,23 +139,38 @@ impl Screen {
     }
 }
 
+/// Hard memory-budget cap used when the configured limit is `0` ("unlimited").
+pub const UNLIMITED_SCROLLBACK_LINES: usize = 200_000;
+
 pub struct Scrollback {
     pub lines: VecDeque<Line>,
     pub limit: usize,
 }
 
 impl Scrollback {
+    pub fn effective_limit(limit: usize) -> usize {
+        if limit == 0 {
+            UNLIMITED_SCROLLBACK_LINES
+        } else {
+            limit
+        }
+    }
+
     pub fn new(limit: usize) -> Self {
         Self {
             lines: VecDeque::new(),
-            limit,
+            limit: Self::effective_limit(limit),
+        }
+    }
+
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = Self::effective_limit(limit);
+        while self.lines.len() > self.limit {
+            self.lines.pop_front();
         }
     }
 
     pub fn push(&mut self, mut line: Line) {
-        if self.limit == 0 {
-            return;
-        }
         // Trailing default blanks carry no information on hard-wrapped lines,
         // but soft-wrapped lines need every cell so reflow can re-join them.
         if !line.wrapped {
