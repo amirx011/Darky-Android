@@ -50,7 +50,7 @@ impl Default for Parser {
 }
 
 const MAX_OSC: usize = 1024 * 1024; // OSC 52 payloads
-const MAX_DCS: usize = 64 * 1024;
+const MAX_DCS: usize = 8 * 1024 * 1024; // Sixel, DECRQSS and large DCS payloads
 const MAX_APC: usize = 8 * 1024 * 1024; // one kitty-graphics chunk
 const MAX_CSI_PARAMS: usize = 256;
 const MAX_CSI_PREFIX: usize = 8;
@@ -227,7 +227,7 @@ impl Parser {
                 _ => {}
             },
             State::Osc => match byte {
-                0x07 => {
+                0x07 | 0x9c => {
                     if !self.string_overflow {
                         term.osc_dispatch(&self.string);
                     }
@@ -263,6 +263,13 @@ impl Parser {
                 }
             },
             State::Apc => match byte {
+                0x9c => {
+                    if !self.string_overflow {
+                        term.apc_dispatch(&self.string);
+                    }
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
                 0x1b => self.state = State::ApcEsc,
                 0x18 | 0x1a => {
                     self.clear_sequence();
@@ -291,6 +298,13 @@ impl Parser {
                 }
             },
             State::Dcs => match byte {
+                0x9c => {
+                    if !self.string_overflow {
+                        term.dcs_dispatch(&self.string);
+                    }
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
                 0x1b => self.state = State::DcsEsc,
                 0x18 | 0x1a => {
                     self.clear_sequence();
@@ -320,6 +334,10 @@ impl Parser {
             },
             State::IgnoreString => match byte {
                 0x1b => self.state = State::IgnoreStringEsc,
+                0x9c => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
                 0x18 | 0x1a => {
                     self.clear_sequence();
                     self.state = State::Ground;
@@ -340,6 +358,45 @@ impl Parser {
     }
 
     fn ground(&mut self, term: &mut Terminal, byte: u8) {
+        // 8-bit C1 controls can never begin a valid UTF-8 sequence, so
+        // decoding them here keeps UTF-8 (including split sequences) intact.
+        if self.utf8_need == 0 && (0x84..=0x9f).contains(&byte) {
+            match byte {
+                0x84 => term.execute_byte(0x0a),
+                0x85 => {
+                    term.execute_byte(0x0d);
+                    term.execute_byte(0x0a);
+                }
+                0x88 => term.esc_dispatch(&[], b'H'),
+                0x8d => term.esc_dispatch(&[], b'M'),
+                0x90 => {
+                    self.clear_sequence();
+                    self.state = State::Dcs;
+                }
+                0x98 | 0x9e => {
+                    self.clear_sequence();
+                    self.state = State::IgnoreString;
+                }
+                0x9b => {
+                    self.clear_sequence();
+                    self.state = State::CsiEntry;
+                }
+                0x9c => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x9d => {
+                    self.clear_sequence();
+                    self.state = State::Osc;
+                }
+                0x9f => {
+                    self.clear_sequence();
+                    self.state = State::Apc;
+                }
+                _ => term.print_char('\u{fffd}'),
+            }
+            return;
+        }
         match byte {
             0x1b => {
                 self.flush_utf8(term);

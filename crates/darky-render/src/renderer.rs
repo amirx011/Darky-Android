@@ -3,7 +3,9 @@
 //! corners. Terminal text is drawn from a GPU glyph atlas, never a browser.
 
 use crate::scene::{FontFamily, Quad, Scene, TextItem};
-use crate::shaders::{COMPOSITE_WGSL, IMAGE_WGSL, QUAD_WGSL};
+use crate::shaders::{
+    BACKGROUND_WGSL, COMPOSITE_WGSL, IMAGE_WGSL, KAWASE_WGSL, QUAD_WGSL,
+};
 use darky_term::Image;
 use glyphon::{
     cosmic_text::Hinting, Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution,
@@ -37,6 +39,9 @@ pub struct Renderer {
     quad_pipeline: RenderPipeline,
     image_pipeline: RenderPipeline,
     composite_pipeline: RenderPipeline,
+    background_pipeline: RenderPipeline,
+    kawase_down_pipeline: RenderPipeline,
+    kawase_up_pipeline: RenderPipeline,
     sampler: Sampler,
 
     surface_is_srgb: bool,
@@ -53,6 +58,9 @@ pub struct Renderer {
 
     offscreen: Option<Offscreen>,
     images: HashMap<u64, GpuImage>,
+    image_tick: u64,
+    background: Option<GpuBackground>,
+    blur_chain: Option<BlurChain>,
     pub mono_family: String,
     pub ui_family: String,
     installed_cache: HashMap<String, bool>,
@@ -158,6 +166,63 @@ struct GpuImage {
     _texture: Texture,
     bind_group: BindGroup,
     generation: u64,
+    bytes: usize,
+    last_used: u64,
+}
+
+struct GpuBackground {
+    _texture: Texture,
+    bind_group: BindGroup,
+    generation: u64,
+    width: u32,
+    height: u32,
+}
+
+struct BlurTarget {
+    _texture: Texture,
+    view: TextureView,
+    bind_group: BindGroup,
+}
+
+struct BlurChain {
+    width: u32,
+    height: u32,
+    levels: Vec<BlurTarget>,
+}
+
+/// Upper bound for cached Kitty GPU textures across all tabs. Inactive tab
+/// textures stay resident until this budget is exceeded, then the least
+/// recently used ones are evicted.
+const MAX_IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
+
+/// Maximum number of dual-Kawase downsample/upsample pairs. Six pairs give a
+/// wide, smooth blur while staying cheap on mobile GPUs.
+const MAX_KAWASE_LEVELS: usize = 6;
+
+fn max_kawase_levels(width: u32, height: u32) -> usize {
+    let mut levels = 0;
+    let mut w = width.max(1);
+    let mut h = height.max(1);
+    while levels < MAX_KAWASE_LEVELS && (w > 1 || h > 1) {
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+        levels += 1;
+    }
+    levels
+}
+
+/// Map the normalized blur strength (0..=1) to an effective Kawase level count.
+fn kawase_levels(blur: f32, width: u32, height: u32) -> usize {
+    if !blur.is_finite() || blur <= 0.0 {
+        return 0;
+    }
+    let desired = ((blur.clamp(0.0, 1.0) * MAX_KAWASE_LEVELS as f32).round() as usize).max(1);
+    desired.min(max_kawase_levels(width, height))
+}
+
+fn blur_level_size(width: u32, height: u32, level: usize) -> (u32, u32) {
+    let shift = (level + 1) as u32;
+    ((width >> shift).max(1), (height >> shift).max(1))
 }
 
 #[repr(C)]
@@ -169,6 +234,7 @@ struct QuadInstance {
     params: [f32; 4],
     border_color: [f32; 4],
     clip: [f32; 4],
+    pattern: [f32; 4],
 }
 
 #[repr(C)]
@@ -218,9 +284,15 @@ fn quad_instance(quad: Quad) -> QuadInstance {
         pos: [x, y],
         size: [w, h],
         color: linear_color(quad.color),
-        params: [quad.radius, quad.border, quad.rotation, 0.0],
+        params: [
+            quad.radius,
+            quad.border,
+            quad.rotation,
+            quad.procedural as u32 as f32,
+        ],
         border_color: linear_color(quad.border_color),
         clip: quad.clip,
+        pattern: quad.pattern,
     }
 }
 
@@ -253,15 +325,18 @@ const UI_FONT_CANDIDATES: &[&str] = &[
 ];
 
 /// Android has no fontconfig and `fontdb` does not scan `/system/fonts`, so
-/// the app carries its terminal, UI and Persian fallback faces in the APK.
-#[cfg(target_os = "android")]
-const ANDROID_FONTS: &[&[u8]] = &[
-    include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.otf"),
-    include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.otf"),
-    include_bytes!("../../../assets/fonts/JetBrainsMono-Bold.otf"),
-    include_bytes!("../../../assets/fonts/JetBrainsMono-Italic.otf"),
-    include_bytes!("../../../assets/fonts/Vazirmatn.ttf"),
-];
+/// the app carries its terminal, UI and Persian faces in the APK and loads
+/// bounded system fallbacks (emoji, CJK, symbols/Nerd, Arabic) at startup.
+fn create_font_system() -> FontSystem {
+    #[cfg(target_os = "android")]
+    {
+        crate::fonts::android_font_system()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        FontSystem::new()
+    }
+}
 
 fn pick_installed_ui_font(font_system: &FontSystem) -> String {
     #[cfg(target_os = "android")]
@@ -477,6 +552,11 @@ impl Renderer {
             bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout)],
             immediate_size: 0,
         });
+        let kawase_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("darky kawase pipeline layout"),
+            bind_group_layouts: &[Some(&texture_layout)],
+            immediate_size: 0,
+        });
 
         let quad_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("darky quad shader"),
@@ -489,6 +569,14 @@ impl Renderer {
         let composite_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("darky composite shader"),
             source: ShaderSource::Wgsl(COMPOSITE_WGSL.into()),
+        });
+        let background_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("darky background shader"),
+            source: ShaderSource::Wgsl(BACKGROUND_WGSL.into()),
+        });
+        let kawase_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("darky kawase shader"),
+            source: ShaderSource::Wgsl(KAWASE_WGSL.into()),
         });
 
         let premultiplied = BlendState {
@@ -544,6 +632,11 @@ impl Renderer {
                             format: VertexFormat::Float32x4,
                             offset: 64,
                             shader_location: 5,
+                        },
+                        VertexAttribute {
+                            format: VertexFormat::Float32x4,
+                            offset: 80,
+                            shader_location: 6,
                         },
                     ],
                 })],
@@ -656,6 +749,93 @@ impl Renderer {
             cache: None,
         });
 
+        let background_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("darky background pipeline"),
+            layout: Some(&image_pipeline_layout),
+            vertex: VertexState {
+                module: &background_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &background_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: PipelineCompilationOptions::default(),
+                targets: &[Some(ColorTargetState {
+                    format: OFFSCREEN_FORMAT,
+                    blend: Some(premultiplied),
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let kawase_down_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("darky kawase down pipeline"),
+            layout: Some(&kawase_pipeline_layout),
+            vertex: VertexState {
+                module: &kawase_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &kawase_shader,
+                entry_point: Some("fs_down"),
+                compilation_options: PipelineCompilationOptions::default(),
+                targets: &[Some(ColorTargetState {
+                    format: OFFSCREEN_FORMAT,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let kawase_up_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("darky kawase up pipeline"),
+            layout: Some(&kawase_pipeline_layout),
+            vertex: VertexState {
+                module: &kawase_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &kawase_shader,
+                entry_point: Some("fs_up"),
+                compilation_options: PipelineCompilationOptions::default(),
+                targets: &[Some(ColorTargetState {
+                    format: OFFSCREEN_FORMAT,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let sampler = device.create_sampler(&SamplerDescriptor {
             label: Some("darky sampler"),
             address_mode_u: AddressMode::ClampToEdge,
@@ -667,16 +847,7 @@ impl Renderer {
             ..Default::default()
         });
 
-        #[cfg(not(target_os = "android"))]
-        let font_system = FontSystem::new();
-        #[cfg(target_os = "android")]
-        let font_system = {
-            let mut font_system = FontSystem::new();
-            for data in ANDROID_FONTS {
-                font_system.db_mut().load_font_data(data.to_vec());
-            }
-            font_system
-        };
+        let font_system = create_font_system();
         let ui_family = pick_installed_ui_font(&font_system);
         let swash_cache = SwashCache::new();
         let cache = Cache::new(device);
@@ -699,6 +870,9 @@ impl Renderer {
             quad_pipeline,
             image_pipeline,
             composite_pipeline,
+            background_pipeline,
+            kawase_down_pipeline,
+            kawase_up_pipeline,
             sampler,
             font_system,
             swash_cache,
@@ -710,6 +884,9 @@ impl Renderer {
             overlay_text_renderer,
             offscreen: None,
             images: HashMap::new(),
+            image_tick: 0,
+            background: None,
+            blur_chain: None,
             mono_family: "JetBrains Mono".to_string(),
             ui_family,
             installed_cache: HashMap::new(),
@@ -795,11 +972,176 @@ impl Renderer {
         });
     }
 
+    /// Upload a decoded RGBA background image. The caller owns decoding and
+    /// passes a monotonically increasing `generation` so unchanged images are
+    /// not re-uploaded every frame.
+    pub fn upload_background(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        generation: u64,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> bool {
+        if let Some(existing) = &self.background {
+            if existing.generation == generation
+                && existing.width == width
+                && existing.height == height
+            {
+                return true;
+            }
+        }
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return false;
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(4));
+        if expected != Some(pixels.len()) {
+            return false;
+        }
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("darky background image"),
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("darky background bind group"),
+            layout: &self.image_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        self.background = Some(GpuBackground {
+            _texture: texture,
+            bind_group,
+            generation,
+            width,
+            height,
+        });
+        true
+    }
+
+    pub fn clear_background(&mut self) {
+        self.background = None;
+        self.blur_chain = None;
+    }
+
+    pub fn background_generation(&self) -> Option<u64> {
+        self.background.as_ref().map(|bg| bg.generation)
+    }
+
+    fn ensure_blur_chain(&mut self, device: &Device, width: u32, height: u32) {
+        let max_levels = max_kawase_levels(width, height);
+        if max_levels == 0 {
+            self.blur_chain = None;
+            return;
+        }
+        if let Some(chain) = &self.blur_chain {
+            if chain.width == width
+                && chain.height == height
+                && chain.levels.len() == max_levels
+            {
+                return;
+            }
+        }
+        let mut levels = Vec::with_capacity(max_levels);
+        for level in 0..max_levels {
+            let (lw, lh) = blur_level_size(width, height, level);
+            let texture = device.create_texture(&TextureDescriptor {
+                label: Some("darky blur target"),
+                size: Extent3d {
+                    width: lw,
+                    height: lh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: OFFSCREEN_FORMAT,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&TextureViewDescriptor::default());
+            let bind_group = device.create_bind_group(&BindGroupDescriptor {
+                label: Some("darky blur source bind group"),
+                layout: &self.image_layout,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(&view),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            levels.push(BlurTarget {
+                _texture: texture,
+                view,
+                bind_group,
+            });
+        }
+        self.blur_chain = Some(BlurChain {
+            width,
+            height,
+            levels,
+        });
+    }
+
     pub fn upload_images(&mut self, device: &Device, queue: &Queue, images: &[(u64, &Image)]) {
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        self.image_tick = self.image_tick.wrapping_add(1);
+        let tick = self.image_tick;
         for (id, image) in images {
-            let needs_upload = match self.images.get(id) {
-                Some(existing) => existing.generation != image.generation,
+            let needs_upload = match self.images.get_mut(id) {
+                Some(existing) => {
+                    if existing.generation == image.generation {
+                        existing.last_used = tick;
+                        false
+                    } else {
+                        true
+                    }
+                }
                 None => true,
             };
             if !needs_upload || image.width == 0 || image.height == 0 {
@@ -868,11 +1210,29 @@ impl Renderer {
                     _texture: texture,
                     bind_group,
                     generation: image.generation,
+                    bytes: image.pixels.len(),
+                    last_used: tick,
                 },
             );
         }
-        self.images
-            .retain(|id, _| images.iter().any(|(other, _)| other == id));
+        let mut total: usize = self.images.values().map(|img| img.bytes).sum();
+        if total > MAX_IMAGE_CACHE_BYTES {
+            let mut inactive: Vec<(u64, u64)> = self
+                .images
+                .iter()
+                .filter(|(id, _)| !images.iter().any(|(other, _)| other == *id))
+                .map(|(id, img)| (*id, img.last_used))
+                .collect();
+            inactive.sort_by_key(|(_, used)| *used);
+            for (id, _) in inactive {
+                if total <= MAX_IMAGE_CACHE_BYTES {
+                    break;
+                }
+                if let Some(old) = self.images.remove(&id) {
+                    total = total.saturating_sub(old.bytes);
+                }
+            }
+        }
     }
 
     /// Measure the advance width of a single-line string in physical pixels.
@@ -945,11 +1305,20 @@ impl Renderer {
         opacity: f32,
         corner_radius: f32,
         transparent: bool,
+        background_blur: f32,
     ) {
         let width = width.max(1);
         let height = height.max(1);
         self.ensure_offscreen(device, width, height);
         self.upload_images(device, queue, images);
+        let blur_levels = if self.background.is_some() {
+            kawase_levels(background_blur, width, height)
+        } else {
+            0
+        };
+        if blur_levels > 0 {
+            self.ensure_blur_chain(device, width, height);
+        }
 
         let effective_opacity = if transparent {
             opacity.clamp(0.6, 1.0)
@@ -1171,6 +1540,70 @@ impl Renderer {
             label: Some("darky frame"),
         });
 
+        let active_blur_levels =
+            blur_levels.min(self.blur_chain.as_ref().map_or(0, |chain| chain.levels.len()));
+        if active_blur_levels > 0 {
+            if let (Some(background), Some(chain)) =
+                (self.background.as_ref(), self.blur_chain.as_ref())
+            {
+                for level in 0..active_blur_levels {
+                    let source = if level == 0 {
+                        &background.bind_group
+                    } else {
+                        &chain.levels[level - 1].bind_group
+                    };
+                    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                        label: Some("darky blur down pass"),
+                        color_attachments: &[Some(RenderPassColorAttachment {
+                            view: &chain.levels[level].view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: Operations {
+                                load: LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&self.kawase_down_pipeline);
+                    pass.set_bind_group(0, source, &[]);
+                    pass.draw(0..6, 0..1);
+                }
+                for level in (1..active_blur_levels).rev() {
+                    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                        label: Some("darky blur up pass"),
+                        color_attachments: &[Some(RenderPassColorAttachment {
+                            view: &chain.levels[level - 1].view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: Operations {
+                                load: LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&self.kawase_up_pipeline);
+                    pass.set_bind_group(0, &chain.levels[level].bind_group, &[]);
+                    pass.draw(0..6, 0..1);
+                }
+            }
+        }
+        let background_bind_group = if active_blur_levels > 0 {
+            self.blur_chain
+                .as_ref()
+                .and_then(|chain| chain.levels.first())
+                .map(|level| &level.bind_group)
+        } else {
+            self.background.as_ref().map(|background| &background.bind_group)
+        };
+
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("darky offscreen pass"),
@@ -1191,6 +1624,13 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+
+            if let Some(background_bind) = background_bind_group {
+                pass.set_pipeline(&self.background_pipeline);
+                pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                pass.set_bind_group(1, background_bind, &[]);
+                pass.draw(0..6, 0..1);
+            }
 
             if quad_count > 0 {
                 pass.set_pipeline(&self.quad_pipeline);
@@ -1442,5 +1882,33 @@ mod tests {
         assert_eq!(instance.pos, [1.2, 2.3]);
         assert_eq!(instance.size, [10.0, 1.5]);
         assert_eq!(instance.params[2], angle);
+    }
+
+    #[test]
+    fn procedural_quad_passes_kind_and_pattern() {
+        use crate::procedural::ProceduralKind;
+        assert_eq!(std::mem::size_of::<QuadInstance>(), 96);
+        let quad = Quad::rect(0.0, 0.0, 8.0, 16.0, [1.0; 4])
+            .procedural(ProceduralKind::BoxDrawing, [0x055 as f32, 1.5, 0x253C as f32, 0.0]);
+        let instance = quad_instance(quad);
+        assert_eq!(instance.params[3], 1.0);
+        assert_eq!(instance.pattern, [0x055 as f32, 1.5, 0x253C as f32, 0.0]);
+        let curl = Quad::rect(0.0, 0.0, 8.0, 4.0, [1.0; 4])
+            .procedural(ProceduralKind::Undercurl, [1.2, 1.0, 1.0, 0.0]);
+        assert_eq!(quad_instance(curl).params[3], 5.0);
+    }
+
+    #[test]
+    fn kawase_blur_levels_scale_and_respect_screen_size() {
+        assert_eq!(kawase_levels(0.0, 1920, 1080), 0);
+        assert_eq!(kawase_levels(f32::NAN, 1920, 1080), 0);
+        assert_eq!(kawase_levels(0.01, 1920, 1080), 1);
+        assert_eq!(kawase_levels(0.5, 1920, 1080), 3);
+        assert_eq!(kawase_levels(1.0, 1920, 1080), 6);
+        assert_eq!(kawase_levels(1.0, 2, 2), 1);
+        assert_eq!(kawase_levels(1.0, 1, 1), 0);
+        assert_eq!(blur_level_size(1920, 1080, 0), (960, 540));
+        assert_eq!(blur_level_size(1920, 1080, 5), (30, 16));
+        assert_eq!(blur_level_size(2, 2, 0), (1, 1));
     }
 }

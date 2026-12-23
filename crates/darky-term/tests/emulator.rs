@@ -3,7 +3,9 @@ use darky_term::terminal::{
     KITTY_KEY_TAB, KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT,
 };
 use darky_term::{
-    Color, CursorShape, KeyEventType, KeyInput, MouseEncoding, MouseMode, Terminal, UnderlineStyle,
+    ClipboardRequest, Color, CursorShape, KeyEventType, KeyInput, MimeClipboardRequest,
+    MouseEncoding, MouseMode, Notification, NotificationAction, NotificationEvent,
+    NotificationOccasion, Terminal, UnderlineStyle,
 };
 
 fn row_text(term: &Terminal, row: usize) -> String {
@@ -230,7 +232,13 @@ fn osc_title_cwd_hyperlinks_clipboard_and_shell_markers() {
     );
     assert_eq!(t.lines()[0].cells[5].hyperlink, None);
     t.feed(b"\x1b]52;c;aGVsbG8=\x07");
-    assert_eq!(t.take_clipboard_requests(), vec![b"hello".to_vec()]);
+    assert_eq!(
+        t.take_clipboard_requests(),
+        vec![ClipboardRequest::Write {
+            targets: "c".to_string(),
+            data: b"hello".to_vec(),
+        }]
+    );
     assert!(t.take_clipboard_requests().is_empty());
     t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\x1b]133;D;0\x07");
     assert!(!t.prompt_markers.is_empty());
@@ -242,6 +250,51 @@ fn osc_title_cwd_hyperlinks_clipboard_and_shell_markers() {
     assert_eq!(t.title, "hello title");
     let grid: String = (0..t.rows).map(|r| row_text(&t, r)).collect();
     assert!(grid.contains("red"), "{grid:?}");
+}
+
+#[test]
+fn osc_notifications_cover_9_99_and_777() {
+    let mut t = Terminal::new(20, 3, 10);
+    t.feed(b"\x1b]9;Build finished\x07");
+    assert_eq!(
+        t.take_notifications(),
+        vec![Notification {
+            title: String::new(),
+            body: "Build finished".into(),
+        }]
+    );
+    t.feed(b"\x1b]777;notify;Deploy;Staging is live\x1b\\");
+    assert_eq!(
+        t.take_notifications(),
+        vec![Notification {
+            title: "Deploy".into(),
+            body: "Staging is live".into(),
+        }]
+    );
+    // OSC 99 chunks with d=0 accumulate until d=1 (or omitted).
+    t.feed(b"\x1b]99;i=job1:d=0:p=title;Nightly\x1b\\");
+    t.feed(b"\x1b]99;i=job1:d=0:p=body;step \x1b\\");
+    assert!(t.take_notifications().is_empty());
+    t.feed(b"\x1b]99;i=job1:p=body;done\x1b\\");
+    assert_eq!(
+        t.take_notifications(),
+        vec![Notification {
+            title: "Nightly".into(),
+            body: "step done".into(),
+        }]
+    );
+    // Control characters are stripped from untrusted payloads.
+    t.feed(b"\x1b]9;hello\x01world\x1b\\");
+    assert_eq!(
+        t.take_notifications(),
+        vec![Notification {
+            title: String::new(),
+            body: "helloworld".into(),
+        }]
+    );
+    // Unrelated OSC 777 commands are ignored.
+    t.feed(b"\x1b]777;notify-only;foo\x1b\\");
+    assert!(t.take_notifications().is_empty());
 }
 
 #[test]
@@ -260,6 +313,9 @@ fn private_modes_and_terminal_state() {
     t.feed(b"\x1b[?1005h");
     assert_eq!(t.mouse_encoding, MouseEncoding::Utf8);
     t.feed(b"\x1b[?1000l\x1b[?1006h");
+    // Disabling 1000 leaves 1003 (move tracking) active.
+    assert_eq!(t.mouse_mode, MouseMode::Move);
+    t.feed(b"\x1b[?1003l");
     assert_eq!(t.mouse_mode, MouseMode::Off);
     t.feed(b"\x1b[?2026h");
     assert!(t.synchronized_output);
@@ -428,7 +484,7 @@ fn responses_queries_and_dcs() {
     assert_eq!(t.take_responses(), b"\x1bP0+r58595A\x1b\\");
     t.set_theme_colors([1, 2, 3], [4, 5, 6], [7, 8, 9], [[0u8; 3]; 16], true);
     t.feed(b"\x1b[?996n");
-    assert_eq!(t.take_responses(), b"\x1b[?996;2n");
+    assert_eq!(t.take_responses(), b"\x1b[?997;2n");
 }
 
 #[test]
@@ -460,7 +516,7 @@ fn kitty_graphics_transfer_placement_and_delete() {
     let img = t.graphics.images.get(&42).expect("png image stored");
     assert_eq!((img.width, img.height), (1, 1));
     assert_eq!(img.pixels, vec![10, 20, 30, 255]);
-    t.feed(b"\x1b_Ga=p,i=42,c=2,r=1,x=1,y=2,z=-1;\x1b\\");
+    t.feed(b"\x1b_Ga=p,i=42,c=2,r=1,X=1,Y=2,z=-1;\x1b\\");
     assert_eq!(t.graphics.placements.len(), 2);
     let p = t.graphics.placements.last().unwrap();
     assert_eq!(p.image_id, 42);
@@ -508,13 +564,18 @@ fn resize_preserves_content_and_tracks_dirty_state() {
     assert_eq!(t.cols, 4);
     assert_eq!(t.rows, 3);
     assert!(t.dirty);
+    // Width changes reflow soft lines (and overlong hard lines) instead of
+    // truncating them.
     assert_eq!(row_text(&t, 0), "hell");
-    assert_eq!(row_text(&t, 1), "wor!");
-    assert_eq!(row_text(&t, 2), "");
+    assert_eq!(row_text(&t, 1), "o");
+    assert_eq!(row_text(&t, 2), "wor!");
+    assert!(t.lines()[0].wrapped);
+    assert!(!t.lines()[1].wrapped);
     t.resize(2, 2);
     assert_eq!(t.cols, 2);
     assert_eq!(t.rows, 2);
-    assert_eq!(row_text(&t, 0), "he");
+    assert_eq!(row_text(&t, 0), "wo");
+    assert_eq!(row_text(&t, 1), "r!");
     // Alternate character set maps ASCII to DEC line-drawing glyphs.
     t.feed(b"\x1b[1;1H\x1b(0q\x1b(Bq");
     assert_eq!(t.lines()[0].cells[0].ch, '─');
@@ -854,6 +915,58 @@ fn xtgettcap_reports_implemented_capabilities() {
 }
 
 #[test]
+fn xtgettcap_names_are_case_sensitive_and_cover_kitty_caps() {
+    let mut t = Terminal::new(10, 3, 10);
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02X}")).collect::<String>();
+    let query = |t: &mut Terminal, name: &[u8]| {
+        let encoded = hex(name);
+        t.feed(format!("\x1bP+q{encoded}\x1b\\").as_bytes());
+        String::from_utf8_lossy(&t.take_responses()).into_owned()
+    };
+    for name in [b"Tc".as_slice(), b"Su".as_slice()] {
+        assert_eq!(query(&mut t, name), format!("\x1bP1+r{}\x1b\\", hex(name)));
+    }
+    for (name, value) in [
+        (b"TN".as_slice(), b"darky".as_slice()),
+        (b"RGB".as_slice(), b"8/8/8".as_slice()),
+        (b"Co".as_slice(), b"256".as_slice()),
+        (b"Ms".as_slice(), b"\x1b]52;%p1%s;%p2%s\x1b\\".as_slice()),
+        (b"Ss".as_slice(), b"\x1b[%p1%d q".as_slice()),
+        (b"Se".as_slice(), b"\x1b[0 q".as_slice()),
+        (b"Smulx".as_slice(), b"\x1b[4:%p1%dm".as_slice()),
+        (
+            b"Setulc".as_slice(),
+            b"\x1b[58:2:%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m".as_slice(),
+        ),
+        (b"Sync".as_slice(), b"\x1bP=%p1%ds\x1b\\".as_slice()),
+    ] {
+        assert_eq!(
+            query(&mut t, name),
+            format!("\x1bP1+r{}={}\x1b\\", hex(name), hex(value)),
+            "{}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    for name in [b"CY".as_slice(), b"tn".as_slice(), b"sync".as_slice()] {
+        assert_eq!(
+            query(&mut t, name),
+            format!("\x1bP0+r{}\x1b\\", hex(name)),
+            "{}",
+            String::from_utf8_lossy(name)
+        );
+    }
+}
+
+#[test]
+fn dcs_sync_toggles_synchronized_output() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"\x1bP=1s\x1b\\");
+    assert!(t.synchronized_output);
+    t.feed(b"\x1bP=0s\x1b\\");
+    assert!(!t.synchronized_output);
+}
+
+#[test]
 fn decslrm_margins_bound_editing_and_cursor() {
     let mut t = Terminal::new(10, 2, 10);
     t.feed(b"\x1b[1;1H0123456789");
@@ -1141,7 +1254,7 @@ fn kitty_quiet_mode_2_and_delete_variants() {
     assert_eq!(t.graphics.placements.len(), 1);
     assert_eq!(t.graphics.placements[0].image_id, 20);
     // src_w/src_h clamp to the remaining image.
-    t.feed(b"\x1b_Ga=p,i=20,p=6,X=1,Y=0,w=99,h=99,c=1,r=1\x1b\\");
+    t.feed(b"\x1b_Ga=p,i=20,p=6,x=1,y=0,w=99,h=99,c=1,r=1\x1b\\");
     let p = t.graphics.placements.last().unwrap();
     assert_eq!((p.src_w, p.src_h), (1, 1));
     // d=I frees image data and its placements.
@@ -1319,4 +1432,1012 @@ fn insert_delete_lines_with_oversized_count_respect_horizontal_margins() {
     assert_eq!(row_text(&t, 0), "abcdef");
     assert_eq!(row_text(&t, 1), "g    l");
     assert_eq!(row_text(&t, 2), "m    r");
+}
+
+#[test]
+fn color_scheme_query_and_updates() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(b"\x1b[?996n");
+    assert_eq!(t.take_responses(), b"\x1b[?997;1n");
+    // 2031 off by default: theme changes do not emit update reports.
+    t.set_theme_colors([1, 2, 3], [4, 5, 6], [7, 8, 9], [[0u8; 3]; 16], true);
+    assert!(t.take_responses().is_empty());
+    t.feed(b"\x1b[?2031h\x1b[?2031$p");
+    assert_eq!(t.take_responses(), b"\x1b[?2031;1$y");
+    t.set_theme_colors([1, 2, 3], [4, 5, 6], [7, 8, 9], [[0u8; 3]; 16], true);
+    assert!(t.take_responses().is_empty(), "no report when unchanged");
+    t.set_theme_colors([1, 2, 3], [4, 5, 6], [7, 8, 9], [[0u8; 3]; 16], false);
+    assert_eq!(t.take_responses(), b"\x1b[?997;1n");
+    t.feed(b"\x1b[?2031l\x1b[?2031$p");
+    assert_eq!(t.take_responses(), b"\x1b[?2031;2$y");
+}
+
+#[test]
+fn kitty_keyboard_stacks_are_per_screen() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(b"\x1b[>1u");
+    assert_eq!(t.kitty_keyboard_flags(), 1);
+    t.feed(b"\x1b[?1049h");
+    assert_eq!(t.kitty_keyboard_flags(), 0);
+    t.feed(b"\x1b[>5u");
+    assert_eq!(t.kitty_keyboard_flags(), 5);
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.kitty_keyboard_flags(), 1);
+    t.feed(b"\x1b[?1049h");
+    assert_eq!(t.kitty_keyboard_flags(), 5);
+    t.feed(b"\x1b[<u");
+    assert_eq!(t.kitty_keyboard_flags(), 0);
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.kitty_keyboard_flags(), 1);
+}
+
+#[test]
+fn mouse_modes_and_decrqm_coverage() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h");
+    assert_eq!(t.mouse_mode, MouseMode::Move);
+    t.feed(b"\x1b[?1003l");
+    assert_eq!(t.mouse_mode, MouseMode::Drag);
+    t.feed(b"\x1b[?1002l");
+    assert_eq!(t.mouse_mode, MouseMode::Click);
+    t.feed(b"\x1b[?1000l");
+    assert_eq!(t.mouse_mode, MouseMode::Off);
+    t.feed(b"\x1b[?1005h\x1b[?1006h\x1b[?1015h\x1b[?2027h\x1b[?2031h\x1b[?8452h");
+    for (mode, expected) in [
+        (1000, 2),
+        (1002, 2),
+        (1003, 2),
+        (1005, 2),
+        (1006, 2),
+        (1015, 1),
+        (2027, 1),
+        (2031, 1),
+        (8452, 1),
+    ] {
+        t.feed(format!("\x1b[?{mode}$p").as_bytes());
+        assert_eq!(
+            t.take_responses(),
+            format!("\x1b[?{mode};{expected}$y").as_bytes(),
+            "mode {mode}"
+        );
+    }
+}
+
+#[test]
+fn kitty_placements_are_scoped_to_alt_screen() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert!(!t.graphics.placements[0].alt_screen);
+    t.feed(b"\x1b[?1049h");
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=2,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 2);
+    assert!(t.graphics.placements[1].alt_screen);
+    // Clearing the alt screen removes only alt-screen placements.
+    t.feed(b"\x1b[2J");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert!(!t.graphics.placements[0].alt_screen);
+    // Leaving and re-entering does not show primary placements on alt.
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=3,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.graphics.placements.len(), 2);
+    t.feed(b"\x1b[?1049h");
+    // Fresh alt entry with clear wipes alt placements.
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert!(!t.graphics.placements[0].alt_screen);
+}
+
+#[test]
+fn kitty_crop_and_offset_parameters_follow_spec() {
+    use base64::Engine as _;
+    let mut t = Terminal::new(20, 5, 10);
+    let raw = vec![0u8; 64 * 64 * 4];
+    let payload = base64::engine::general_purpose::STANDARD.encode(raw);
+    t.feed(format!("\x1b_Ga=t,f=32,s=64,v=64,i=7;{payload}\x1b\\").as_bytes());
+    let _ = t.take_responses();
+    t.feed(b"\x1b_Ga=p,i=7,x=10,y=20,w=30,h=40,X=3,Y=5,c=2,r=2\x1b\\");
+    let p = t.graphics.placements.last().expect("placement");
+    assert_eq!((p.src_x, p.src_y, p.src_w, p.src_h), (10, 20, 30, 40));
+    assert_eq!((p.x_offset, p.y_offset), (3, 5));
+    assert_eq!((p.cols, p.rows), (2, 2));
+}
+
+#[test]
+fn parser_decodes_8bit_c1_controls_and_large_dcs() {
+    let mut t = Terminal::new(10, 3, 10);
+    // CSI 2;3 H via 8-bit C1 (0x9b) bytes.
+    t.feed(b"\x9b2;3H");
+    assert_eq!(t.cursor_position(), (2, 1));
+    // OSC title with 8-bit ST terminator (0x9c).
+    t.feed(b"\x9d2;c1-title\x9c");
+    assert_eq!(t.title, "c1-title");
+    // IND (0x84) advances one line, NEL (0x85) carriage-returns too.
+    t.feed(b"\x9b1;1H\x84x");
+    assert_eq!(t.cursor_position().1, 1);
+    assert_eq!(t.lines()[0].cells[0].ch, ' ');
+    t.feed(b"\x9b1;1H\x85y");
+    assert_eq!(t.cursor_position(), (1, 1));
+    // A DCS payload well above the old 64 KiB cap is delivered intact.
+    let mut dcs = b"\x1bP+q".to_vec();
+    dcs.extend(std::iter::repeat_n(b'4', 200_000));
+    dcs.extend_from_slice(b"\x1b\\");
+    t.feed(&dcs);
+    assert!(!t.take_responses().is_empty());
+}
+
+#[test]
+fn soft_wrap_reflow_shrink_expand_roundtrips_cursor() {
+    let mut t = Terminal::new(80, 5, 100);
+    let text: String = (0..100).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    t.feed(text.as_bytes());
+    assert_eq!(t.cursor_position(), (20, 1));
+    assert!(t.lines()[0].wrapped);
+    assert!(!t.lines()[1].wrapped);
+
+    t.resize(40, 5);
+    assert_eq!(t.cursor_position(), (20, 2));
+    assert_eq!(row_text(&t, 0).len(), 40);
+    assert_eq!(row_text(&t, 1).len(), 40);
+    assert_eq!(row_text(&t, 2).len(), 20);
+    assert!(t.lines()[0].wrapped);
+    assert!(t.lines()[1].wrapped);
+    assert!(!t.lines()[2].wrapped);
+
+    t.resize(80, 5);
+    assert_eq!(t.cursor_position(), (20, 1));
+    assert_eq!(row_text(&t, 0).len(), 80);
+    assert_eq!(row_text(&t, 1).len(), 20);
+    assert!(t.lines()[0].wrapped);
+    assert!(!t.lines()[1].wrapped);
+    let joined: String = [row_text(&t, 0), row_text(&t, 1)].concat();
+    assert_eq!(joined, text);
+}
+
+#[test]
+fn reflow_never_splits_wide_cells_and_preserves_scrollback() {
+    let mut t = Terminal::new(40, 4, 100);
+    let wide = "中".repeat(60);
+    t.feed(wide.as_bytes());
+    let (cols_before, rows_before) = t.cursor_position();
+    assert_eq!((cols_before, rows_before), (39, 2));
+    assert_eq!(t.scrolled_lines, 0);
+
+    t.resize(30, 4);
+    for row in 0..t.rows {
+        let line = &t.lines()[row];
+        for (i, cell) in line.cells.iter().enumerate() {
+            if cell.width == 2 {
+                assert!(
+                    line.cells.get(i + 1).is_some_and(|c| c.is_spacer()),
+                    "wide head at ({row},{i}) lost its spacer"
+                );
+            }
+            if cell.is_spacer() {
+                assert!(i > 0 && line.cells[i - 1].width == 2);
+            }
+        }
+    }
+    // Collect every logical line from scrollback + screen and confirm text.
+    let mut joined = String::new();
+    let mut prev_wrapped = false;
+    let mut parts = Vec::new();
+    parts.extend(t.scrollback_lines_for_test());
+    parts.extend((0..t.rows).map(|r| t.lines()[r].clone()));
+    for line in parts {
+        for c in &line.cells {
+            if !c.is_spacer() && c.ch != ' ' {
+                joined.push(c.ch);
+            }
+        }
+        if !line.wrapped && prev_wrapped {
+            joined.push('\n');
+        }
+        prev_wrapped = line.wrapped;
+    }
+    let joined: String = joined.chars().filter(|c| *c != '\n').collect();
+    assert_eq!(joined, wide);
+
+    t.resize(40, 4);
+    let visible: String = (0..t.rows)
+        .flat_map(|r| t.lines()[r].cells.iter().filter(|c| !c.is_spacer()).map(|c| c.ch).collect::<Vec<_>>())
+        .collect();
+    let _ = visible;
+    let mut all_chars = String::new();
+    for line in t.scrollback_lines_for_test().iter().chain((0..t.rows).map(|r| &t.lines()[r]).collect::<Vec<_>>().into_iter()) {
+        for c in &line.cells {
+            if !c.is_spacer() && c.ch != ' ' {
+                all_chars.push(c.ch);
+            }
+        }
+    }
+    assert_eq!(all_chars, wide);
+}
+
+trait ScrollbackTestExt {
+    fn scrollback_lines_for_test(&self) -> Vec<darky_term::Line>;
+}
+impl ScrollbackTestExt for Terminal {
+    fn scrollback_lines_for_test(&self) -> Vec<darky_term::Line> {
+        // Use the public searchable view and keep only absolute rows below
+        // the visible viewport start.
+        let top = self.scrolled_lines as usize;
+        self.searchable_lines()
+            .into_iter()
+            .filter(|(abs, _)| (*abs as usize) < top)
+            .map(|(_, line)| line.clone())
+            .collect()
+    }
+}
+
+#[test]
+fn reflow_maps_prompt_marks_and_kitty_placements() {
+    let mut t = Terminal::new(20, 4, 100);
+    t.feed(b"\x1b]133;A\x07");
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    let row = t.cursor_position().1;
+    t.feed(b"0123456789abcdefghijk");
+    assert!(t.lines()[0].wrapped);
+    let old_abs = t.graphics.placements[0].abs_row;
+    t.resize(10, 4);
+    // The original row still holds the placement, now shifted in history.
+    let placement = &t.graphics.placements[0];
+    assert!(placement.abs_row <= old_abs || placement.abs_row == t.scrolled_lines + row as u64);
+    let mark_row = t.shell_marks()[0].1;
+    assert!(t.absolute_line(mark_row as usize).is_some());
+}
+
+#[test]
+fn modify_other_keys_xterm_modes_and_privacy() {
+    use darky_term::LineSize;
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(b"\x1b[>4;2m");
+    assert_eq!(t.modify_other_keys, 2);
+    t.feed(b"\x1b[?4m");
+    assert_eq!(t.take_responses(), b"\x1b[>4;2m");
+
+    let ctrl_enter = KeyInput {
+        code: KITTY_KEY_ENTER,
+        mods: KITTY_MOD_CTRL,
+        ..Default::default()
+    };
+    assert_eq!(t.encode_key(&ctrl_enter), b"\x1b[27;5;13~");
+    let shift_enter = KeyInput {
+        code: KITTY_KEY_ENTER,
+        mods: KITTY_MOD_SHIFT,
+        ..Default::default()
+    };
+    assert_eq!(t.encode_key(&shift_enter), b"\x1b[27;2;13~");
+    let ctrl_i = KeyInput {
+        code: 'i' as u32,
+        text: Some("i".to_string()),
+        mods: KITTY_MOD_CTRL,
+        ..Default::default()
+    };
+    assert_eq!(t.encode_key(&ctrl_i), b"\x1b[27;5;105~");
+    t.feed(b"\x1b[>4m");
+    assert_eq!(t.modify_other_keys, 0);
+    let plain_enter = KeyInput {
+        code: KITTY_KEY_ENTER,
+        text: Some("\r".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(t.encode_key(&plain_enter), b"\r");
+
+    // DECRQM answered for XTerm private modes.
+    for (mode, expected) in [
+        (45, 2),
+        (67, 2),
+        (1007, 1),
+        (1016, 2),
+        (1036, 1),
+        (1039, 1),
+    ] {
+        t.feed(format!("\x1b[?{mode}$p").as_bytes());
+        assert_eq!(
+            t.take_responses(),
+            format!("\x1b[?{mode};{expected}$y").as_bytes()
+        );
+    }
+    t.feed(b"\x1b[?45;67;1007;1016;1036;1039h");
+    assert!(t.reverse_wraparound && t.backarrow_bs);
+    assert!(t.alternate_scroll && t.sgr_pixel_mouse && t.meta_sends_escape && t.alt_sends_escape);
+    assert_eq!(t.mouse_encoding, MouseEncoding::SgrPixel);
+    t.feed(b"\x1b[?1007;1036;1039l");
+    assert!(!t.alternate_scroll && !t.meta_sends_escape && !t.alt_sends_escape);
+
+    // Reverse wraparound BS crosses a soft-wrap boundary.
+    let mut r = Terminal::new(4, 2, 10);
+    r.feed(b"abcdef");
+    assert_eq!(r.cursor_position(), (2, 1));
+    assert!(r.lines()[0].wrapped);
+    r.feed(b"\x1b[?45h\x1b[2;1H\x08");
+    assert_eq!(r.cursor_position(), (3, 0));
+    r.feed(b"\x1b[?45l\x1b[2;1H\x08");
+    assert_eq!(r.cursor_position(), (0, 1));
+
+    // XTSAVE/XTRESTORE round-trips private mode states.
+    t.feed(b"\x1b[?1006h\x1b[?7;1006s");
+    t.feed(b"\x1b[?7l\x1b[?1006l\x1b[?1016h");
+    assert!(!t.auto_wrap);
+    assert_eq!(t.mouse_encoding, MouseEncoding::SgrPixel);
+    assert!(t.sgr_pixel_mouse);
+    t.feed(b"\x1b[?7;1006r");
+    assert!(t.auto_wrap);
+    assert_eq!(t.mouse_encoding, MouseEncoding::Sgr);
+    assert!(!t.sgr_pixel_mouse);
+    // Restoring an unsaved mode leaves it unchanged.
+    t.feed(b"\x1b[?45r");
+    assert!(t.reverse_wraparound);
+
+    // XTPUSHSGR/XTPOPSGR stack the active pen.
+    t.feed(b"\x1b[31m\x1b[#{\x1b[32m\x1b[#}X");
+    assert_eq!(t.lines()[0].cells[0].fg, Color::Indexed(1));
+    t.feed(b"\x1b[32m\x1b[#{\x1b[39m\x1b[#}Y");
+    assert_eq!(t.lines()[0].cells[1].fg, Color::Indexed(2));
+
+    // Charset designations G0-G3, locking/single shifts.
+    let mut c = Terminal::new(16, 2, 10);
+    c.feed(b"\x1b(0qx\x1b(B");
+    assert_eq!(row_text(&c, 0), "─│");
+    c.feed(b"\x1b)A\x0e#\x0f#");
+    assert_eq!(row_text(&c, 0), "─│£#");
+    c.feed(b"\x1b*0\x1bNq\x1b+A\x1bO#");
+    assert_eq!(row_text(&c, 0), "─│£#─£");
+    c.feed(b"\x1b+0\x1boq\x1bnq");
+    assert_eq!(row_text(&c, 0), "─│£#─£──");
+    c.feed(b"\x1b(B\x0f#");
+    assert_eq!(row_text(&c, 0), "─│£#─£──#");
+
+    // Double-size line attributes.
+    let mut d = Terminal::new(8, 3, 10);
+    d.feed(b"\x1b#3");
+    assert_eq!(d.lines()[0].size_attr, LineSize::DoubleHeightTop);
+    d.feed(b"\x1b#4");
+    assert_eq!(d.lines()[0].size_attr, LineSize::DoubleHeightBottom);
+    d.feed(b"\x1b#5");
+    assert_eq!(d.lines()[0].size_attr, LineSize::DoubleWidth);
+    d.feed(b"\x1b#6");
+    assert_eq!(d.lines()[0].size_attr, LineSize::Normal);
+    d.feed(b"\x1b#5\x1b#8");
+    assert!(d.lines().iter().all(|l| l.size_attr == LineSize::Normal));
+}
+
+#[test]
+fn decsca_selective_erase_and_rectangle_operations() {
+    let mut t = Terminal::new(8, 4, 10);
+    t.feed(b"ABCDE");
+    t.feed(b"\x1b[1;2H\x1b[1\"qBC\x1b[0\"q");
+    t.feed(b"\x1b[1;1H\x1b[?2J");
+    assert_eq!(row_text(&t, 0), " BC");
+    assert!(t.lines()[0].cells[1].attrs.protected);
+    assert!(t.lines()[0].cells[2].attrs.protected);
+
+    t.feed(b"\x1b[2;1HHELLO\x1b[2;2H\x1b[1\"qEL\x1b[0\"q\x1b[2;1H\x1b[?0K");
+    assert_eq!(row_text(&t, 1), " EL");
+
+    // DECFRA fills a rectangle with one character.
+    let mut r = Terminal::new(6, 4, 10);
+    r.feed(b"\x1b[65;2;2;3;4$x");
+    assert_eq!(row_text(&r, 1), " AAA");
+    assert_eq!(row_text(&r, 2), " AAA");
+
+    // DECERA/DECSERA erase a rectangle, optionally selective.
+    r.feed(b"\x1b[1;1HABCD\x1b[1;2;1;3$z");
+    assert_eq!(row_text(&r, 0), "A  D");
+    r.feed(b"\x1b[4;1H\x1b[1\"qA\x1b[0\"qBC\x1b[4;1;4;3${");
+    assert_eq!(row_text(&r, 3), "A");
+
+    // DECCRA copies a source rectangle to a destination.
+    let mut c = Terminal::new(6, 4, 10);
+    c.feed(b"AB\r\nCD");
+    c.feed(b"\x1b[1;1;2;2;0;3;4;0$v");
+    assert_eq!(&row_text(&c, 2)[3..5], "AB");
+    assert_eq!(&row_text(&c, 3)[3..5], "CD");
+
+    // DECCARA applies attributes; DECRARA toggles them.
+    let mut a = Terminal::new(6, 2, 10);
+    a.feed(b"AB\x1b[1;1;1;2;1;7$r");
+    assert!(a.lines()[0].cells[0].attrs.bold && a.lines()[0].cells[0].attrs.reverse);
+    assert!(a.lines()[0].cells[1].attrs.bold && a.lines()[0].cells[1].attrs.reverse);
+    a.feed(b"\x1b[1;1;1;2;1;7$t");
+    assert!(!a.lines()[0].cells[0].attrs.bold && !a.lines()[0].cells[0].attrs.reverse);
+
+    // DECRQCRA checksum reply.
+    let mut q = Terminal::new(6, 2, 10);
+    q.feed(b"AB\x1b[1;0;1;1;1;2*y");
+    assert_eq!(q.take_responses(), b"\x1bP1!~0083\x1b\\");
+
+    // DECIC/DECDC and DECBI/DECFI horizontal edits.
+    let mut e = Terminal::new(6, 2, 10);
+    e.feed(b"ABCD\x1b[1;2H\x1b[1'}");
+    assert_eq!(row_text(&e, 0), "A BCD");
+    e.feed(b"\x1b[1;2H\x1b[1'~");
+    assert_eq!(row_text(&e, 0), "ABCD");
+    e.feed(b"\x1b[1;1H\x1b6");
+    assert_eq!(row_text(&e, 0), " ABCD");
+    e.feed(b"\x1b[1;6H\x1b9");
+    assert_eq!(row_text(&e, 0), "ABCD");
+}
+
+#[test]
+fn decrqss_reports_state() {
+    let mut t = Terminal::new(10, 6, 10);
+    t.feed(b"\x1b[1;31m\x1bP$qm\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1bP1$r0;1;31m\x1b\\");
+    t.feed(b"\x1b[2;5r\x1bP$qr\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1bP1$r2;5r\x1b\\");
+    t.feed(b"\x1b[?69h\x1b[2;6s\x1bP$qs\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1bP1$r2;6s\x1b\\");
+    t.feed(b"\x1b[1\"q\x1bP$q\"q\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1bP1$r1\"q\x1b\\");
+    t.feed(b"\x1b[5 q\x1bP$qq\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1bP1$r5 q\x1b\\");
+    t.feed(b"\x1bP$qZ\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1bP0$r\x1b\\");
+}
+
+#[test]
+fn title_stack_dynamic_colors_and_window_ops() {
+    use darky_term::WindowOp;
+    let mut t = Terminal::new(8, 3, 10);
+    t.feed(b"\x1b]0;Base\x07");
+    assert_eq!(t.title, "Base");
+    assert_eq!(t.icon_title, "Base");
+    t.feed(b"\x1b]1;Icon\x07\x1b]2;Title\x07");
+    assert_eq!(t.icon_title, "Icon");
+    assert_eq!(t.title, "Title");
+    t.feed(b"\x1b[22;0t\x1b]1;NewIcon\x07\x1b]2;NewTitle\x07\x1b[23;0t");
+    assert_eq!(t.icon_title, "Icon");
+    assert_eq!(t.title, "Title");
+    t.feed(b"\x1b[19t\x1b[11t\x1b[13t");
+    assert_eq!(t.take_responses(), b"\x1b[9;3;8t\x1b[1t\x1b[3;0;0t");
+
+    t.feed(b"\x1b[10;0t\x1b[10;1t\x1b[10;2t");
+    assert_eq!(
+        t.take_window_ops(),
+        vec![
+            WindowOp::Fullscreen(false),
+            WindowOp::Fullscreen(true),
+            WindowOp::Toggle
+        ]
+    );
+
+    // OSC 17/19 dynamic selection colours and reset.
+    t.feed(b"\x1b]17;#102030\x1b\\\x1b]19;#405060\x1b\\");
+    assert_eq!(t.selection_bg, Some([0x10, 0x20, 0x30]));
+    assert_eq!(t.selection_fg, Some([0x40, 0x50, 0x60]));
+    t.feed(b"\x1b]17;?\x1b\\\x1b]19;?\x1b\\");
+    assert_eq!(
+        t.take_responses(),
+        b"\x1b]17;rgb:1010/2020/3030\x1b\\\x1b]19;rgb:4040/5050/6060\x1b\\"
+    );
+    t.feed(b"\x1b]117\x1b\\\x1b]119\x1b\\");
+    assert_eq!(t.selection_bg, None);
+    assert_eq!(t.selection_fg, None);
+
+    // Kitty color stack push/pop restores palette and dynamic colours.
+    t.feed(b"\x1b]10;#112233\x07\x1b]12;#445566\x07\x1b]4;1;#010203\x07\x1b]17;#0a0b0c\x07");
+    t.feed(b"\x1b]30001\x1b\\");
+    t.feed(b"\x1b]10;#aabbcc\x07\x1b]12;#ddeeff\x07\x1b]4;1;#a1a2a3\x07\x1b]17;#b1b2b3\x07");
+    assert_eq!(t.default_fg, [0xaa, 0xbb, 0xcc]);
+    assert_eq!(t.cursor_color, [0xdd, 0xee, 0xff]);
+    assert_eq!(t.palette_color(1), [0xa1, 0xa2, 0xa3]);
+    assert_eq!(t.selection_bg, Some([0xb1, 0xb2, 0xb3]));
+    t.feed(b"\x1b]30101\x1b\\");
+    assert_eq!(t.default_fg, [0x11, 0x22, 0x33]);
+    assert_eq!(t.cursor_color, [0x44, 0x55, 0x66]);
+    assert_eq!(t.palette_color(1), [0x01, 0x02, 0x03]);
+    assert_eq!(t.selection_bg, Some([0x0a, 0x0b, 0x0c]));
+}
+
+fn b64_std(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn unique_temp_path(tag: &str) -> std::path::PathBuf {
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "darky-term-test-{}-{}-{}-{}.bin",
+        tag,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        std::thread::current().name().unwrap_or("t").replace("::", "-")
+    ));
+    path
+}
+
+#[test]
+fn sixel_decodes_to_placement_and_reports_xtsmgraphics() {
+    let mut t = Terminal::new(10, 4, 10);
+    t.cell_px = (10, 20);
+    t.screen_px = (100, 80);
+    t.feed(b"\x1bP0;1q#0;2;100;0;0#0!2~\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+    let placement = &t.graphics.placements[0];
+    assert_eq!((placement.cell_x, placement.cell_y), (0, 0));
+    assert_eq!((placement.cols, placement.rows), (0, 0));
+    let image = t
+        .graphics
+        .images
+        .get(&placement.image_id)
+        .expect("sixel image");
+    assert_eq!((image.width, image.height), (2, 6));
+    assert_eq!(image.pixels.len(), 2 * 6 * 4);
+    assert!(image
+        .pixels
+        .chunks_exact(4)
+        .all(|px| px == [255, 0, 0, 255]));
+    // ?8452 is off by default: the cursor lands below the image.
+    assert_eq!(t.cursor_position(), (0, 1));
+
+    // Sixel scrolling places the cursor to the right on the last image row.
+    let mut scrolling = Terminal::new(10, 4, 10);
+    scrolling.cell_px = (10, 20);
+    scrolling.feed(b"\x1b[?8452h\x1bP0;1q#0;2;100;0;0#0!2~\x1b\\");
+    assert_eq!(scrolling.cursor_position(), (1, 0));
+
+    // XTSMGRAPHICS reports color-register count and geometry.
+    t.feed(b"\x1b[?1;0S\x1b[?2;0S");
+    assert_eq!(
+        t.take_responses(),
+        b"\x1b[?1;0;256S\x1b[?2;0;100;80S"
+    );
+}
+
+#[test]
+fn kitty_external_file_and_shm_transmit_with_mock_resolver() {
+    use std::path::PathBuf;
+    let raw = [10u8, 20, 30, 255, 40, 50, 60, 255];
+
+    // t=f: regular host file, kept after the read.
+    let file = unique_temp_path("kitty-file");
+    std::fs::write(&file, raw).unwrap();
+    let mut t = Terminal::new(10, 4, 10);
+    t.graphics.path_resolver = Some(Box::new(|path| Some(PathBuf::from(path))));
+    t.feed(
+        format!(
+            "\x1b_Ga=t,t=f,f=32,s=2,v=1,i=9;{}\x1b\\",
+            b64_std(file.to_string_lossy().as_bytes())
+        )
+        .as_bytes(),
+    );
+    let responses = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(responses.contains("OK"), "{responses}");
+    assert_eq!(t.graphics.images.get(&9).unwrap().pixels, raw);
+    assert!(file.exists());
+    let _ = std::fs::remove_file(&file);
+
+    // t=t: temporary file whose name contains tty-graphics-protocol is unlinked.
+    let temp = unique_temp_path("tty-graphics-protocol-temp");
+    std::fs::write(&temp, raw).unwrap();
+    let mut t = Terminal::new(10, 4, 10);
+    t.graphics.path_resolver = Some(Box::new(|path| Some(PathBuf::from(path))));
+    t.feed(
+        format!(
+            "\x1b_Ga=t,t=t,f=32,s=2,v=1,i=10;{}\x1b\\",
+            b64_std(temp.to_string_lossy().as_bytes())
+        )
+        .as_bytes(),
+    );
+    let responses = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(responses.contains("OK"), "{responses}");
+    assert_eq!(t.graphics.images.get(&10).unwrap().pixels, raw);
+    assert!(!temp.exists(), "t=t temp file must be unlinked");
+
+    // t=s: guest /dev/shm/<name> is mapped to a host path and unlinked.
+    let host = unique_temp_path("kitty-shm");
+    std::fs::write(&host, raw).unwrap();
+    let host_for_resolver = host.clone();
+    let mut t = Terminal::new(10, 4, 10);
+    t.graphics.path_resolver = Some(Box::new(move |guest: &str| {
+        guest
+            .strip_prefix("/dev/shm/")
+            .filter(|name| *name == "darky-tty-shm-id")
+            .map(|_| host_for_resolver.clone())
+    }));
+    t.feed(
+        format!(
+            "\x1b_Ga=t,t=s,f=32,s=2,v=1,i=11;{}\x1b\\",
+            b64_std(b"darky-tty-shm-id")
+        )
+        .as_bytes(),
+    );
+    let responses = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(responses.contains("OK"), "{responses}");
+    assert_eq!(t.graphics.images.get(&11).unwrap().pixels, raw);
+    assert!(!host.exists(), "t=s shm file must be unlinked after reading");
+
+    // Traversal in an shm name is rejected before touching the resolver.
+    t.feed(
+        format!(
+            "\x1b_Ga=t,t=s,f=32,s=2,v=1,i=12;{}\x1b\\",
+            b64_std(b"../evil")
+        )
+        .as_bytes(),
+    );
+    assert!(!t.graphics.images.contains_key(&12));
+    let responses = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(responses.contains("EINVAL"), "{responses}");
+
+    // Files outside the allowlisted roots are rejected.
+    t.feed(
+        format!(
+            "\x1b_Ga=t,t=f,f=32,s=2,v=1,i=13;{}\x1b\\",
+            b64_std(b"/etc/passwd")
+        )
+        .as_bytes(),
+    );
+    assert!(!t.graphics.images.contains_key(&13));
+    let responses = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(responses.contains("EPERM"), "{responses}");
+
+    // S= limits how many bytes an external read may consume.
+    let file = unique_temp_path("kitty-size-limit");
+    std::fs::write(&file, raw).unwrap();
+    t.feed(
+        format!(
+            "\x1b_Ga=t,t=f,f=32,s=2,v=1,i=14,S=3;{}\x1b\\",
+            b64_std(file.to_string_lossy().as_bytes())
+        )
+        .as_bytes(),
+    );
+    assert!(!t.graphics.images.contains_key(&14));
+    let responses = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(responses.contains("EFBIG"), "{responses}");
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn kitty_zlib_payload_decodes_and_rejects_bad_stream() {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let raw = [1u8, 2, 3, 255, 4, 5, 6, 255];
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&raw).unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(
+        format!(
+            "\x1b_Ga=t,f=32,s=2,v=1,i=21,o=z;{}\x1b\\",
+            b64_std(&compressed)
+        )
+        .as_bytes(),
+    );
+    assert_eq!(t.graphics.images.get(&21).unwrap().pixels, raw);
+    let responses = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(responses.contains("OK"), "{responses}");
+
+    t.feed(
+        format!(
+            "\x1b_Ga=t,f=32,s=2,v=1,i=22,o=z;{}\x1b\\",
+            b64_std(b"not-a-zlib-stream")
+        )
+        .as_bytes(),
+    );
+    assert!(!t.graphics.images.contains_key(&22));
+    let responses = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(responses.contains("EDECODE"), "{responses}");
+}
+
+#[test]
+fn kitty_animation_frames_advance_with_gap() {
+    use std::time::Duration;
+    let red = [255u8, 0, 0, 255, 255, 0, 0, 255];
+    let green = [0u8, 255, 0, 255, 0, 255, 0, 255];
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(
+        format!("\x1b_Ga=t,f=32,s=2,v=1,i=30;{}\x1b\\", b64_std(&red)).as_bytes(),
+    );
+    t.feed(
+        format!(
+            "\x1b_Ga=f,i=30,f=32,s=2,v=1,x=0,y=0,w=2,h=1,z=10;{}\x1b\\",
+            b64_std(&green)
+        )
+        .as_bytes(),
+    );
+    assert_eq!(t.graphics.images.get(&30).unwrap().frames.len(), 1);
+    assert_eq!(t.graphics.images.get(&30).unwrap().pixels, red);
+
+    t.feed(b"\x1b_Ga=a,i=30,s=3\x1b\\");
+    let deadline = t.graphics.next_animation_deadline().expect("deadline");
+    assert!(t
+        .graphics
+        .advance_animations(deadline + Duration::from_millis(1)));
+    assert_eq!(t.graphics.images.get(&30).unwrap().pixels, green);
+    assert_eq!(t.graphics.images.get(&30).unwrap().displayed_frame, 1);
+
+    let deadline = t.graphics.next_animation_deadline().expect("deadline");
+    assert!(t
+        .graphics
+        .advance_animations(deadline + Duration::from_millis(1)));
+    assert_eq!(t.graphics.images.get(&30).unwrap().pixels, red);
+    assert_eq!(t.graphics.images.get(&30).unwrap().displayed_frame, 0);
+}
+
+#[test]
+fn kitty_unicode_placeholders_and_relative_placements() {
+    use darky_term::decode_placeholder_cell;
+    let pixels = vec![0u8; 16]; // 2x2 RGBA
+    let mut t = Terminal::new(8, 4, 10);
+    t.feed(
+        format!("\x1b_Ga=t,f=32,s=2,v=2,i=77;{}\x1b\\", b64_std(&pixels)).as_bytes(),
+    );
+    t.feed(b"\x1b_Ga=p,i=77,p=5,U=1,c=2,r=2,C=1\x1b\\");
+    let virtual_placement = t.graphics.placements.last().expect("placement");
+    assert!(virtual_placement.virtual_placeholder);
+    assert_eq!(virtual_placement.placement_id, 5);
+    let _ = t.take_responses();
+
+    t.feed(b"\x1b[38;5;77;58;5;5m");
+    t.feed("\u{10EEEE}\u{0305}\u{0305}".as_bytes());
+    t.feed(b"\x1b[0m");
+    let cell = t.lines()[0].cells[0].clone();
+    assert_eq!(cell.ch, '\u{10EEEE}');
+    let info = decode_placeholder_cell(&cell).expect("placeholder");
+    assert_eq!(info.image_id, 77);
+    assert_eq!(info.placement_id, 5);
+    assert_eq!((info.row, info.col), (0, 0));
+
+    // Relative child anchored to the virtual placement.
+    t.feed(b"\x1b_Ga=p,i=77,p=6,C=1,P=77,Q=5,H=2,V=1\x1b\\");
+    let child = t.graphics.placements.last().expect("child");
+    assert_eq!(
+        (
+            child.parent_image_id,
+            child.parent_placement_id,
+            child.rel_col_offset,
+            child.rel_row_offset
+        ),
+        (77, 5, 2, 1)
+    );
+
+    // A relative placement may not form a cycle.
+    t.feed(b"\x1b_Ga=p,i=77,p=7,C=1\x1b\\");
+    t.feed(b"\x1b_Ga=p,i=77,p=8,C=1,P=77,Q=7,H=1,V=0\x1b\\");
+    let before = t.graphics.placements.len();
+    t.feed(b"\x1b_Ga=p,i=77,p=8,C=1,P=77,Q=8,H=1,V=0\x1b\\");
+    let responses = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(responses.contains("ECYCLE"), "{responses}");
+    assert_eq!(t.graphics.placements.len(), before);
+}
+
+#[test]
+fn kitty_functional_keys_and_modifier_events_follow_canonical_forms() {
+    use darky_term::terminal::{
+        KITTY_KB_ALL_KEYS, KITTY_KB_DISAMBIGUATE, KITTY_KB_REPORT_EVENTS, KITTY_KEY_DELETE,
+        KITTY_KEY_F1, KITTY_KEY_LEFT_SHIFT,
+    };
+    let mut t = Terminal::new(10, 2, 10);
+    // Disambiguate-only: arrows/function keys with modifiers use canonical forms.
+    t.feed(b"\x1b[>1u");
+    assert_eq!(t.encode_key(&key(KITTY_KEY_UP, 0, None)), b"\x1b[A");
+    assert_eq!(
+        t.encode_key(&key(KITTY_KEY_UP, KITTY_MOD_SHIFT, None)),
+        b"\x1b[1;2A"
+    );
+    assert_eq!(
+        t.encode_key(&key(KITTY_KEY_DELETE, KITTY_MOD_CTRL, None)),
+        b"\x1b[3;5~"
+    );
+    assert_eq!(
+        t.encode_key(&key(KITTY_KEY_F1, KITTY_MOD_ALT, None)),
+        b"\x1b[1;3P"
+    );
+    // F3 avoids CPR ambiguity; tilde-style keys keep their xterm numbers.
+    assert_eq!(t.encode_key(&key(KITTY_KEY_F1 + 2, 0, None)), b"\x1b[13~");
+    assert_eq!(
+        t.encode_key(&key(KITTY_KEY_F1 + 2, KITTY_MOD_SHIFT, None)),
+        b"\x1b[1;2R"
+    );
+    assert_eq!(t.encode_key(&key(KITTY_KEY_F1 + 4, 0, None)), b"\x1b[15~");
+    assert_eq!(
+        t.encode_key(&key(KITTY_KEY_F1 + 4, KITTY_MOD_CTRL, None)),
+        b"\x1b[15;5~"
+    );
+
+    // Report events adds the event type; release of Shift+Up is CSI 1;2:3A.
+    t.feed(b"\x1b[>3u");
+    assert_eq!(
+        t.encode_key(&KeyInput {
+            code: KITTY_KEY_UP,
+            mods: KITTY_MOD_SHIFT,
+            event_type: KeyEventType::Release,
+            ..Default::default()
+        }),
+        b"\x1b[1;2:3A"
+    );
+    assert_eq!(
+        t.encode_key(&KeyInput {
+            code: KITTY_KEY_DELETE,
+            mods: KITTY_MOD_CTRL,
+            event_type: KeyEventType::Repeat,
+            ..Default::default()
+        }),
+        b"\x1b[3;5:2~"
+    );
+
+    // Report-all-keys includes standalone modifier press/release events.
+    t.feed(format!("\x1b[>{}u", KITTY_KB_DISAMBIGUATE | KITTY_KB_REPORT_EVENTS | KITTY_KB_ALL_KEYS).as_bytes());
+    assert_eq!(
+        t.encode_key(&KeyInput {
+            code: KITTY_KEY_LEFT_SHIFT,
+            ..Default::default()
+        }),
+        b"\x1b[57441;1:1u"
+    );
+    assert_eq!(
+        t.encode_key(&KeyInput {
+            code: KITTY_KEY_LEFT_SHIFT,
+            event_type: KeyEventType::Release,
+            ..Default::default()
+        }),
+        b"\x1b[57441;1:3u"
+    );
+}
+
+#[test]
+fn osc52_targets_and_read_queries_are_typed() {
+    let mut t = Terminal::new(20, 3, 10);
+    t.feed(b"\x1b]52;p;aGVsbG8=\x07");
+    t.feed(b"\x1b]52;03;d29ybGQ=\x1b\\");
+    t.feed(b"\x1b]52;c;?\x07");
+    t.feed(b"\x1b]52;bogus;?\x1b\\");
+    assert_eq!(
+        t.take_clipboard_requests(),
+        vec![
+            ClipboardRequest::Write {
+                targets: "p".to_string(),
+                data: b"hello".to_vec(),
+            },
+            ClipboardRequest::Write {
+                targets: "03".to_string(),
+                data: b"world".to_vec(),
+            },
+            ClipboardRequest::Read {
+                targets: "c".to_string(),
+            },
+            ClipboardRequest::Read {
+                targets: "s".to_string(),
+            },
+        ]
+    );
+    // Oversized payloads and invalid base64 are dropped.
+    t.feed(b"\x1b]52;c;not base64!!\x07");
+    assert!(t.take_clipboard_requests().is_empty());
+    // Queue depth is bounded.
+    for _ in 0..8 {
+        t.feed(b"\x1b]52;c;?\x07");
+    }
+    assert_eq!(t.take_clipboard_requests().len(), 4);
+}
+
+#[test]
+fn kitty_osc5522_mime_clipboard_write_read_and_chunks() {
+    let mut t = Terminal::new(20, 3, 10);
+    t.feed(b"\x1b]5522;type=write;mime=text/plain;aGVsbG8=\x1b\\");
+    assert_eq!(
+        t.take_mime_clipboard_requests(),
+        vec![MimeClipboardRequest::Write {
+            mime: "text/plain".to_string(),
+            data: b"hello".to_vec(),
+        }]
+    );
+    t.feed(b"\x1b]5522;type=read;mime=image/png;id=42\x1b\\");
+    assert_eq!(
+        t.take_mime_clipboard_requests(),
+        vec![MimeClipboardRequest::Read {
+            mime: "image/png".to_string(),
+            id: Some("42".to_string()),
+        }]
+    );
+
+    // `wdata` chunks accumulate until the declared length is reached.
+    t.feed(b"\x1b]5522;type=write;mime=image/png;len=6\x1b\\");
+    t.feed(b"\x1b]5522;type=wdata;Zm9v\x1b\\");
+    assert!(t.take_mime_clipboard_requests().is_empty());
+    t.feed(b"\x1b]5522;type=wdata;YmFy\x1b\\");
+    assert_eq!(
+        t.take_mime_clipboard_requests(),
+        vec![MimeClipboardRequest::Write {
+            mime: "image/png".to_string(),
+            data: b"foobar".to_vec(),
+        }]
+    );
+
+    // `data=` metadata form and final-chunk flag also work.
+    t.feed(b"\x1b]5522;type=write;mime=image/png;data=cG5n\x1b\\");
+    assert_eq!(
+        t.take_mime_clipboard_requests(),
+        vec![MimeClipboardRequest::Write {
+            mime: "image/png".to_string(),
+            data: b"png".to_vec(),
+        }]
+    );
+    t.feed(b"\x1b]5522;type=wdata;f=1;aGk=\x1b\\");
+    assert_eq!(
+        t.take_mime_clipboard_requests(),
+        vec![MimeClipboardRequest::Write {
+            mime: "text/plain".to_string(),
+            data: b"hi".to_vec(),
+        }]
+    );
+}
+
+#[test]
+fn kitty_osc66_allocates_scaled_cell_block() {
+    let mut t = Terminal::new(24, 5, 10);
+    t.feed(b"\x1b]66;s=2:w=0:n=1:d=1;Heading\x1b\\");
+    let origin = &t.lines()[0].cells[0];
+    let meta = origin.scale_meta.as_deref().expect("scale metadata");
+    assert!(meta.is_origin);
+    assert_eq!(meta.scale, 2);
+    assert_eq!(meta.width, 0);
+    assert_eq!(meta.num, 1);
+    assert_eq!(meta.den, 1);
+    assert_eq!(meta.span_cols, 14);
+    assert_eq!(meta.span_rows, 2);
+    assert_eq!(meta.text, "Heading");
+    assert_eq!(origin.text(), "Heading");
+    for col in 1..14 {
+        let covered = &t.lines()[0].cells[col];
+        assert_eq!(covered.width, 0);
+        assert!(!covered.scale_meta.as_deref().unwrap().is_origin);
+    }
+    for col in 0..14 {
+        assert_eq!(t.lines()[1].cells[col].width, 0);
+    }
+    assert_eq!(t.cursor_position(), (14, 0));
+    // Fractional scale and explicit alignment/width are preserved.
+    t.feed(b"\x1b]66;s=1:w=6:n=3:d=2:v=1:h=2;Big\x1b\\");
+    let cell = &t.lines()[0].cells[14];
+    let meta = cell.scale_meta.as_deref().expect("fractional metadata");
+    assert_eq!(meta.span_cols, 6);
+    assert_eq!(meta.span_rows, 1);
+    assert_eq!((meta.num, meta.den), (3, 2));
+    assert_eq!((meta.valign, meta.halign), (1, 2));
+}
+
+#[test]
+fn kitty_osc99_decodes_base64_metadata_and_queries() {
+    let mut t = Terminal::new(20, 3, 10);
+    t.feed(b"\x1b]99;i=n1:d=0:u=2:a=report:c=1:o=unfocused:e=1:p=title;SGVsbG8=\x1b\\");
+    t.feed(b"\x1b]99;i=n1:d=1:e=1:p=body;V29ybGQ=\x1b\\");
+    let events = t.take_notification_events();
+    assert_eq!(
+        events,
+        vec![NotificationEvent {
+            title: "Hello".into(),
+            body: "World".into(),
+            id: Some("n1".into()),
+            urgency: 2,
+            action: NotificationAction::Report,
+            close_reporting: true,
+            occasion: NotificationOccasion::Unfocused,
+        }]
+    );
+    assert!(t.take_notification_events().is_empty());
+
+    // Capability query reply.
+    t.feed(b"\x1b]99;i=q1:p=?\x1b\\");
+    assert_eq!(
+        t.take_responses(),
+        b"\x1b]99;i=q1:p=?;a=focus,report:o=always,unfocused:u=0,1,2:p=title,body,close,alive\x1b\\"
+    );
+    // Close cancels a pending chunked notification.
+    t.feed(b"\x1b]99;i=c1:d=0:p=title;Gone\x1b\\");
+    t.feed(b"\x1b]99;i=c1:p=close\x1b\\");
+    t.feed(b"\x1b]99;i=c1:d=1:p=body;Nope\x1b\\");
+    let events = t.take_notification_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].title, "");
+    assert_eq!(events[0].body, "Nope");
+    // Alive queries do not create notifications.
+    t.feed(b"\x1b]99;i=c1:p=alive\x1b\\");
+    assert!(t.take_notification_events().is_empty());
 }

@@ -144,6 +144,11 @@ pub fn guest_to_host(path: &str) -> PathBuf {
     if let Some(host) = guest_path_map(trimmed, android_guest_host_tmp(), "/tmp") {
         return host;
     }
+    if let Some(tmp) = android_guest_host_tmp() {
+        if let Some(host) = guest_path_map(trimmed, Some(tmp.join("shm")), "/dev/shm") {
+            return host;
+        }
+    }
     if trimmed == "/sdcard" || trimmed.starts_with("/sdcard/") {
         return PathBuf::from(trimmed);
     }
@@ -347,6 +352,11 @@ pub fn android_guest_bind_args() -> Vec<OsString> {
         if path.exists() {
             push_bind(&mut args, path, dir);
         }
+    }
+    if let Some(tmp) = android_guest_host_tmp() {
+        let shm = tmp.join("shm");
+        let _ = std::fs::create_dir_all(&shm);
+        push_bind(&mut args, &shm, "/dev/shm");
     }
     args
 }

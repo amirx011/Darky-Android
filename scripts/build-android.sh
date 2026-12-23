@@ -42,10 +42,18 @@ if [ -z "$PLATFORM_JAR" ]; then
     PLATFORM_DIR="$(find_latest "$SDK/platforms" 'android-*' || true)"
     PLATFORM_JAR="$PLATFORM_DIR/android.jar"
 fi
-for required in "$NDK" "$BUILD_TOOLS/aapt2" "$BUILD_TOOLS/zipalign" \
-    "$BUILD_TOOLS/apksigner" "$PLATFORM_JAR"; do
+for required in "$NDK" "$BUILD_TOOLS/aapt2" "$BUILD_TOOLS/d8" \
+    "$BUILD_TOOLS/zipalign" "$BUILD_TOOLS/apksigner" "$PLATFORM_JAR"; do
     if [ ! -e "$required" ]; then
         echo "build-android: missing required tool or file: $required" >&2
+        exit 1
+    fi
+done
+JAVAC="${JAVAC:-javac}"
+JAR="${JAR:-jar}"
+for tool in "$JAVAC" "$JAR"; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "build-android: required JDK tool not found: $tool" >&2
         exit 1
     fi
 done
@@ -152,6 +160,13 @@ STAGE="$ROOT/target/android/stage"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 
+# Align all PT_LOAD segments to 16 KB so Android 15+ 16 KB page-size devices
+# can load libdarky_app.so. Preserve any caller-supplied RUSTFLAGS.
+case " ${RUSTFLAGS:-} " in
+    *"max-page-size=16384"*) ;;
+    *) export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-z,max-page-size=16384" ;;
+esac
+
 libs=()
 for target in "${TARGETS[@]}"; do
     abi="$(abi_for "$target")"
@@ -175,6 +190,22 @@ for target in "${TARGETS[@]}"; do
         echo "build-android: missing built library: $so" >&2
         exit 1
     fi
+    readelf="$TOOLCHAIN/llvm-readelf"
+    if [ ! -x "$readelf" ]; then
+        echo "build-android: missing NDK tool: $readelf" >&2
+        exit 1
+    fi
+    load_aligns="$("$readelf" -l "$so" | awk '$1 == "LOAD" { print $NF }')"
+    if [ -z "$load_aligns" ]; then
+        echo "build-android: no PT_LOAD segments found in $so" >&2
+        exit 1
+    fi
+    while IFS= read -r align; do
+        if [ $((align)) -lt 16384 ]; then
+            echo "build-android: $so has PT_LOAD alignment $align (< 16 KB)" >&2
+            exit 1
+        fi
+    done <<< "$load_aligns"
     mkdir -p "$STAGE/lib/$abi"
     cp "$so" "$STAGE/lib/$abi/libdarky_app.so"
     libs+=("$abi")
@@ -187,6 +218,28 @@ for abi in "${libs[@]}"; do
     GUEST_ABI_ARGS+=(--abi "$(guest_abi_for "$abi")")
 done
 python3 "$ROOT/scripts/android-rootfs.py" "${GUEST_ABI_ARGS[@]}" --out "$ANDROID_STAGE"
+
+echo "==> Compiling Android Java layer"
+JAVA_SRC="$ROOT/packaging/android/src"
+CLASSES_DIR="$STAGE/classes"
+mkdir -p "$CLASSES_DIR"
+mapfile -t JAVA_SOURCES < <(find "$JAVA_SRC" -type f -name '*.java' -print | sort)
+if [ ${#JAVA_SOURCES[@]} -eq 0 ]; then
+    echo "build-android: no Java sources found under $JAVA_SRC" >&2
+    exit 1
+fi
+"$JAVAC" -source 8 -target 8 -Xlint:-options \
+    -bootclasspath "$PLATFORM_JAR" \
+    -classpath "$PLATFORM_JAR" \
+    -d "$CLASSES_DIR" \
+    "${JAVA_SOURCES[@]}"
+"$JAR" --create --file "$STAGE/classes.jar" -C "$CLASSES_DIR" .
+"$BUILD_TOOLS/d8" --lib "$PLATFORM_JAR" --min-api "$MIN_SDK" \
+    --output "$STAGE" "$STAGE/classes.jar"
+if [ ! -s "$STAGE/classes.dex" ]; then
+    echo "build-android: d8 did not produce classes.dex" >&2
+    exit 1
+fi
 
 echo "==> Packaging APK"
 "$BUILD_TOOLS/aapt2" compile --dir "$ROOT/packaging/android/res" \
@@ -222,6 +275,8 @@ guest_abis = {
     "x86_64-linux-android": "x86_64",
 }
 with zipfile.ZipFile(apk, "a") as zf:
+    dex = (stage / "classes.dex").read_bytes()
+    zf.writestr("classes.dex", dex, compress_type=zipfile.ZIP_DEFLATED)
     for target in sys.argv[3:]:
         abi = abis[target]
         guest_abi = guest_abis[target]
@@ -237,7 +292,7 @@ with zipfile.ZipFile(apk, "a") as zf:
                 compress_type=zipfile.ZIP_STORED,
             )
 PY
-"$BUILD_TOOLS/zipalign" -f -p 4 "$STAGE/base.apk" "$STAGE/aligned.apk"
+"$BUILD_TOOLS/zipalign" -f -P 16 4 "$STAGE/base.apk" "$STAGE/aligned.apk"
 
 # Signing: debug keystore by default. Release signing reads the keystore and
 # passwords from DARKY_ANDROID_KEYSTORE / _KEY_ALIAS / _KEYSTORE_PASS / _KEY_PASS.

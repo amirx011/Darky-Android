@@ -9,6 +9,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <paths.h>
@@ -26,6 +28,10 @@
 #define ASHV_KEY_SYMLINK_PATH _PATH_TMP "ashv_key_%d"
 #define ANDROID_SHMEM_SOCKNAME "/dev/shm/%08x"
 #define ROUND_UP(N, S) ((((N) + (S) - 1) / (S)) * (S))
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+#define ASHV_SYMLINK_RETRIES 64
 
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -113,9 +119,11 @@ static int ancil_recv_fd(int sock)
 
 static int ashmem_get_size_region(int fd)
 {
-	//int ret = __ashmem_is_ashmem(fd, 1);
-	//if (ret < 0) return ret;
-	return TEMP_FAILURE_RETRY(ioctl(fd, ASHMEM_GET_SIZE, NULL));
+	int ret = TEMP_FAILURE_RETRY(ioctl(fd, ASHMEM_GET_SIZE, NULL));
+	if (ret >= 0) return ret;
+	struct stat st;
+	if (fstat(fd, &st) == 0) return (int) st.st_size;
+	return -1;
 }
 
 /*
@@ -129,7 +137,19 @@ static int ashmem_get_size_region(int fd)
  */
 static int ashmem_create_region(char const* name, size_t size)
 {
-	int fd = open("/dev/ashmem", O_RDWR);
+	/* Newer Android kernels restrict /dev/ashmem; memfd_create(2) is the
+	 * supported replacement on GKI kernels and works with mmap/memfd. */
+#ifdef __NR_memfd_create
+	int memfd = (int) syscall(__NR_memfd_create, name, MFD_CLOEXEC);
+	if (memfd >= 0) {
+		if (ftruncate(memfd, (off_t) size) == 0) {
+			return memfd;
+		}
+		close(memfd);
+	}
+#endif
+
+	int fd = open("/dev/ashmem", O_RDWR | O_CLOEXEC);
 	if (fd < 0) return fd;
 
 	char name_buffer[ASHMEM_NAME_LEN] = {0};
@@ -271,8 +291,9 @@ static int ashv_read_remote_segment(int shmid)
 	close(recvsock);
 
 	int size = ashmem_get_size_region(descriptor);
-	if (size == 0 || size == -1) {
+	if (size <= 0) {
 		DBG ("%s: ERROR: ashmem_get_size_region() returned %d on socket %s: %s", __PRETTY_FUNCTION__, size, addr.sun_path + 1, strerror(errno));
+		close(descriptor);
 		return -1;
 	}
 
@@ -299,8 +320,8 @@ int shmget(key_t key, size_t size, int flags)
 	static size_t shmem_counter = 0;
 
 	if (!ashv_listening_thread_id) {
-		int sock = socket(AF_UNIX, SOCK_STREAM, 0);
-		if (!sock) {
+		int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (sock < 0) {
 			DBG ("%s: cannot create UNIX socket: %s", __PRETTY_FUNCTION__, strerror(errno));
 			errno = EINVAL;
 			return -1;
@@ -320,12 +341,15 @@ int shmget(key_t key, size_t size, int flags)
 		}
 		if (i == 4096) {
 			DBG("%s: cannot bind UNIX socket, bailing out", __PRETTY_FUNCTION__);
+			close(sock);
 			ashv_local_socket_id = 0;
 			errno = ENOMEM;
 			return -1;
 		}
 		if (listen(sock, 4) != 0) {
 			DBG("%s: listen failed", __PRETTY_FUNCTION__);
+			close(sock);
+			ashv_local_socket_id = 0;
 			errno = ENOMEM;
 			return -1;
 		}
@@ -347,16 +371,18 @@ int shmget(key_t key, size_t size, int flags)
 		sprintf(symlink_path, ASHV_KEY_SYMLINK_PATH, key);
 		char path_buffer[256];
 		char num_buffer[64];
-		while (true) {
+		int attempts;
+		bool linked = false;
+		for (attempts = 0; attempts < ASHV_SYMLINK_RETRIES; attempts++) {
 			int path_length = readlink(symlink_path, path_buffer, sizeof(path_buffer) - 1);
 			if (path_length != -1) {
 				path_buffer[path_length] = '\0';
-				int shmid = atoi(path_buffer);
-				if (shmid != 0) {
-					int idx = ashv_find_local_index(shmid);
+				int remote_shmid = atoi(path_buffer);
+				if (remote_shmid != 0) {
+					int idx = ashv_find_local_index(remote_shmid);
 
 					if (idx == -1) {
-						idx = ashv_read_remote_segment(shmid);
+						idx = ashv_read_remote_segment(remote_shmid);
 					}
 
 					if (idx != -1) {
@@ -369,14 +395,21 @@ int shmget(key_t key, size_t size, int flags)
 				// distinguish between why ashv_read_remote_segment failed.
 				unlink(symlink_path);
 			}
-			// Take ownership.
-			// TODO: HAndle error (out of resouces, no infinite loop)
 			if (shmid == -1) {
 				shmem_counter = (shmem_counter + 1) & 0x7fff;
 				shmid = ashv_shmid_from_counter(shmem_counter);
 				sprintf(num_buffer, "%d", shmid);
 			}
-			if (symlink(num_buffer, symlink_path) == 0) break;
+			if (symlink(num_buffer, symlink_path) == 0) {
+				linked = true;
+				break;
+			}
+		}
+		if (!linked) {
+			DBG("%s: cannot create key symlink %s: %s", __PRETTY_FUNCTION__, symlink_path, strerror(errno));
+			pthread_mutex_unlock(&mutex);
+			errno = EEXIST;
+			return -1;
 		}
 	}
 

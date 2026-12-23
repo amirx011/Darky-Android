@@ -138,19 +138,18 @@ pub fn detect_system_light() -> Option<bool> {
         .or_else(kde_prefers_light)
 }
 
-/// Background watcher that reports changes of the desktop's colour scheme.
-/// Android has no XDG portal; dark is the default until a system signal is wired.
+/// Whether Android's current `Configuration.uiMode` prefers a light scheme.
 #[cfg(target_os = "android")]
 pub fn detect_system_light() -> Option<bool> {
-    None
+    crate::android::system_prefers_light()
 }
 
+/// Background watcher that reports changes of the system's colour scheme.
 pub struct SystemAppearance {
     rx: Receiver<Option<bool>>,
 }
 
 impl SystemAppearance {
-    #[cfg(not(target_os = "android"))]
     pub fn start(poll: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new()
@@ -168,12 +167,6 @@ impl SystemAppearance {
                     }
                 }
             });
-        Self { rx }
-    }
-
-    #[cfg(target_os = "android")]
-    pub fn start(_poll: Duration) -> Self {
-        let (_tx, rx) = mpsc::channel();
         Self { rx }
     }
 

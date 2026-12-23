@@ -4,6 +4,7 @@
 mod android;
 mod appearance;
 mod i18n;
+mod icons;
 mod integrations;
 mod ui;
 
@@ -31,16 +32,29 @@ impl Clipboard {
 }
 use darky_core::config as app_config;
 use darky_core::pty::{PtyEvent, PtyManager};
-use darky_render::theme::{is_valid_mode, resolve_theme, COLOR_THEMES};
+use darky_render::theme::{
+    is_valid_mode, next_osc52_read_policy, resolve_theme, COLOR_THEMES,
+};
 use darky_render::{configure_surface, hex_to_rgb, presets, Config, PresetFile, Renderer, Scene};
 use darky_term::terminal::{
-    KITTY_KB_REPORT_EVENTS, KITTY_KEY_BACKSPACE, KITTY_KEY_DELETE, KITTY_KEY_DOWN, KITTY_KEY_END,
-    KITTY_KEY_ENTER, KITTY_KEY_ESCAPE, KITTY_KEY_F1, KITTY_KEY_HOME, KITTY_KEY_INSERT,
-    KITTY_KEY_LEFT, KITTY_KEY_PAGE_DOWN, KITTY_KEY_PAGE_UP, KITTY_KEY_RIGHT, KITTY_KEY_TAB,
-    KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT, KITTY_MOD_SUPER,
+    KITTY_KB_ALL_KEYS, KITTY_KB_REPORT_EVENTS, KITTY_KEY_BACKSPACE,
+    KITTY_KEY_CAPS_LOCK, KITTY_KEY_DELETE, KITTY_KEY_DOWN, KITTY_KEY_END, KITTY_KEY_ENTER,
+    KITTY_KEY_ESCAPE, KITTY_KEY_F1, KITTY_KEY_HOME, KITTY_KEY_INSERT,
+    KITTY_KEY_ISO_LEVEL5_SHIFT, KITTY_KEY_LEFT, KITTY_KEY_LEFT_ALT, KITTY_KEY_LEFT_CONTROL,
+    KITTY_KEY_LEFT_HYPER, KITTY_KEY_LEFT_META, KITTY_KEY_LEFT_SHIFT, KITTY_KEY_LEFT_SUPER,
+    KITTY_KEY_MENU, KITTY_KEY_MEDIA_FAST_FORWARD, KITTY_KEY_MEDIA_PAUSE, KITTY_KEY_MEDIA_PLAY,
+    KITTY_KEY_MEDIA_PLAY_PAUSE, KITTY_KEY_MEDIA_RECORD,
+    KITTY_KEY_MEDIA_REWIND, KITTY_KEY_MEDIA_STOP, KITTY_KEY_MEDIA_TRACK_NEXT,
+    KITTY_KEY_MEDIA_TRACK_PREVIOUS, KITTY_KEY_NUM_LOCK, KITTY_KEY_PAGE_DOWN, KITTY_KEY_PAGE_UP,
+    KITTY_KEY_PAUSE, KITTY_KEY_PRINT_SCREEN, KITTY_KEY_RIGHT, KITTY_KEY_RIGHT_ALT,
+    KITTY_KEY_RIGHT_CONTROL, KITTY_KEY_RIGHT_HYPER, KITTY_KEY_RIGHT_META, KITTY_KEY_RIGHT_SHIFT,
+    KITTY_KEY_RIGHT_SUPER, KITTY_KEY_SCROLL_LOCK, KITTY_KEY_TAB, KITTY_KEY_UP, KITTY_MOD_ALT,
+    KITTY_MOD_CTRL, KITTY_MOD_SHIFT, KITTY_MOD_SUPER,
 };
 use darky_term::{
-    CursorShape, Image, KeyEventType, KeyInput, Line, MouseEncoding, MouseMode, Rgb, Terminal,
+    ClipboardRequest, CursorShape, Image, KeyEventType, KeyInput, Line,
+    MimeClipboardRequest, MouseEncoding, MouseMode, NotificationEvent, NotificationOccasion, Rgb,
+    Terminal, WindowOp,
 };
 use i18n::{detect_lang, fmt_arg, fmt_num, messages, Lang};
 use std::collections::{BTreeMap, VecDeque};
@@ -50,7 +64,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ui::{
     compute_layout, FrameBuilder, FrameOverlays, HitAction, HitBox, Insets, Layout, MeasureCache,
     MobileKey, PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SelectionHandle,
-    SliderKind, SplitHandleUi, UiState, LOGO_SMALL_ID,
+    SliderKind, SplitHandleUi, UiState,
 };
 use winit::application::ApplicationHandler;
 use winit::cursor::{Cursor as WindowCursor, CursorIcon};
@@ -88,6 +102,17 @@ impl Selection {
     }
 }
 
+struct PendingClipboardRead {
+    tab_id: usize,
+    kind: ClipboardReadKind,
+}
+
+enum ClipboardReadKind {
+    Osc52 { targets: String },
+    Mime { mime: String, id: Option<String> },
+}
+
+#[derive(Clone, Debug)]
 pub struct TabInfo<'a> {
     pub title: &'a str,
     pub cwd: &'a str,
@@ -103,6 +128,12 @@ const SETTINGS_WHEEL_STEP: f32 = 96.0;
 const TOUCH_LONG_PRESS: Duration = Duration::from_millis(450);
 /// How long copy/paste status feedback stays on screen.
 const TOAST_DURATION: Duration = Duration::from_millis(1800);
+/// Maximum time synchronized output can defer presentation before the UI
+/// forces a frame anyway.
+const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(150);
+/// Minimum quiet period before resizing the PTY while the keyboard animates.
+#[cfg(target_os = "android")]
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
 
 /// Next scroll offset for the settings panel. Kept pure so the speed and
 /// clamping rules are covered by unit tests.
@@ -143,6 +174,10 @@ struct Tab {
     title: String,
     cwd: String,
     selection: Option<Selection>,
+    /// Last PTY size sent to the kernel (cols, rows, width px, height px).
+    pty_size: (u16, u16, u16, u16),
+    /// Deferred PTY resize waiting for the viewport to settle.
+    pending_resize: Option<(Instant, u16, u16, u16, u16)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -368,6 +403,15 @@ struct Gpu {
     transparent: bool,
 }
 
+/// Decoded background PNG waiting for its first GPU upload. `pixels` is
+/// dropped after upload so the texture does not stay duplicated in RAM.
+struct BackgroundImage {
+    generation: u64,
+    width: u32,
+    height: u32,
+    pixels: Option<Vec<u8>>,
+}
+
 struct App {
     proxy: EventLoopProxy,
     presets: PresetFile,
@@ -392,7 +436,21 @@ struct App {
     gpu: Option<Gpu>,
     renderer: Option<Renderer>,
     logos: Vec<Image>,
+    window_icon_sources: icons::WindowIconSources,
+    window_icon_palette: Option<([u8; 3], [u8; 3])>,
+    window_icon_generation: u64,
     clipboard: Option<Clipboard>,
+    /// XTerm PRIMARY selection kept in-process for OSC 52 `p`/`s` targets.
+    virtual_primary: String,
+    /// XTerm cut buffers 0..7 for OSC 52 numeric targets.
+    cut_buffers: [String; 8],
+    /// Latest MIME clipboard payloads written via Kitty OSC 5522.
+    mime_clipboard: BTreeMap<String, Vec<u8>>,
+    pending_clipboard_read: Option<PendingClipboardRead>,
+    /// Kitty OSC 99 notification id -> originating tab id.
+    notification_tabs: BTreeMap<String, usize>,
+    /// Whether the app window currently has focus (used for OSC 99 occasion).
+    focused: bool,
     modifiers: ModifiersState,
     save_deadline: Option<Instant>,
     save_dirty: bool,
@@ -416,6 +474,9 @@ struct App {
     /// System-bar bottom inset observed while the IME was hidden (Android).
     #[cfg(target_os = "android")]
     ime_base_bottom: Option<f32>,
+    /// Current immersive (fullscreen) state on Android.
+    #[cfg(target_os = "android")]
+    immersive: bool,
     /// Fractional rows left over from touchpad / smooth wheel scrolling.
     scroll_remainder: f32,
     config_stamp: Option<(SystemTime, u64)>,
@@ -444,6 +505,11 @@ struct App {
     drop_state: DropState,
     /// Active single-finger touch gesture (Android).
     touch: Option<TouchGesture>,
+    background: Option<BackgroundImage>,
+    /// Last `backgroundImage` path we attempted to load (empty means none),
+    /// so `apply_config` does not re-read the PNG on every slider tick.
+    background_path: String,
+    background_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -567,7 +633,29 @@ fn directory_title(path: &str) -> String {
         .to_string()
 }
 
-fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+/// Ceiling for decoded background images to keep phone memory bounded.
+const MAX_BACKGROUND_PIXELS: usize = 64 * 1024 * 1024;
+const MAX_BACKGROUND_DIM: u32 = 8192;
+
+pub(crate) fn decode_background_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height, pixels) = decode_png_rgba(bytes)?;
+    if width == 0
+        || height == 0
+        || width > MAX_BACKGROUND_DIM
+        || height > MAX_BACKGROUND_DIM
+        || pixels.len() > MAX_BACKGROUND_PIXELS
+    {
+        return None;
+    }
+    Some((width, height, pixels))
+}
+
+fn load_background_png(path: &str) -> Result<(u32, u32, Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|err| format!("{path}: {err}"))?;
+    decode_background_png(&bytes).ok_or_else(|| format!("{path}: unsupported or oversized PNG"))
+}
+
+pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
@@ -602,6 +690,12 @@ fn logo_image(id: u32, bytes: &[u8]) -> Option<Image> {
         height,
         generation: 0,
         pixels,
+        frames: Vec::new(),
+        anim_state: darky_term::AnimState::Stopped,
+        root_pixels: None,
+        root_gap_ms: 100,
+        displayed_frame: 0,
+        loading_next_tick: None,
     })
 }
 
@@ -628,15 +722,25 @@ impl App {
 
         let save_dirty = false;
 
-        let ui = UiState::default();
+        let window_icon_sources = icons::WindowIconSources::load();
+        let mut ui = UiState::default();
+        ui.window_icons = window_icon_sources.availability();
 
         let mut logos = Vec::new();
         if let Some(img) = logo_image(
-            LOGO_SMALL_ID,
-            include_bytes!("../../../assets/icons/128x128.png"),
+            icons::LOGO_SMALL_ID,
+            include_bytes!("../../../assets/icons/48x48.png"),
         ) {
             logos.push(img);
         }
+        let window_icon_palette =
+            resolve_theme(&presets, &config.theme, &config.mode, system_light)
+                .map(|theme| (theme_rgb(&theme.foreground), theme_rgb(&theme.background)));
+        let (icon_fg, icon_bg) = window_icon_palette.unwrap_or(([230, 230, 230], [13, 14, 18]));
+        let window_icon_generation = 1;
+        logos.extend(window_icon_sources.images(icon_fg, icon_bg, window_icon_generation));
+        #[cfg(target_os = "android")]
+        crate::android::set_event_proxy(proxy.clone());
 
         Self {
             proxy,
@@ -661,7 +765,16 @@ impl App {
             gpu: None,
             renderer: None,
             logos,
+            window_icon_sources,
+            window_icon_palette,
+            window_icon_generation,
             clipboard: Clipboard::new().ok(),
+            virtual_primary: String::new(),
+            cut_buffers: std::array::from_fn(|_| String::new()),
+            mime_clipboard: BTreeMap::new(),
+            pending_clipboard_read: None,
+            notification_tabs: BTreeMap::new(),
+            focused: true,
             modifiers: ModifiersState::empty(),
             save_deadline: if save_dirty {
                 Some(now + Duration::from_millis(150))
@@ -686,6 +799,8 @@ impl App {
             last_cell_px: (8, 16),
             #[cfg(target_os = "android")]
             ime_base_bottom: None,
+            #[cfg(target_os = "android")]
+            immersive: false,
             scroll_remainder: 0.0,
             config_stamp,
             next_config_poll: now + Duration::from_millis(500),
@@ -711,6 +826,9 @@ impl App {
             dnd_fetch: None,
             drop_state: DropState::default(),
             touch: None,
+            background: None,
+            background_path: String::new(),
+            background_generation: 0,
         }
     }
 
@@ -804,6 +922,41 @@ impl App {
         self.clipboard.as_mut().and_then(|cb| cb.get_text().ok())
     }
 
+    /// Reload the PNG background when `backgroundImage` changes. Rendering
+    /// lives in the renderer; this only keeps one decoded frame per path.
+    fn sync_background(&mut self) {
+        let desired = self.config.background_image.trim().to_string();
+        if desired == self.background_path {
+            return;
+        }
+        self.background_path = desired.clone();
+        self.background_generation = self.background_generation.wrapping_add(1);
+        if desired.is_empty() {
+            self.background = None;
+        } else {
+            match load_background_png(&desired) {
+                Ok((width, height, pixels)) => {
+                    self.background = Some(BackgroundImage {
+                        generation: self.background_generation,
+                        width,
+                        height,
+                        pixels: Some(pixels),
+                    });
+                }
+                Err(err) => {
+                    eprintln!("darky: background image: {err}");
+                    self.background = None;
+                }
+            }
+        }
+        if self.background.is_none() {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.clear_background();
+            }
+        }
+        self.request_redraw();
+    }
+
     fn apply_config(&mut self) {
         let mono = effective_mono(&self.config);
         if let Some(renderer) = &mut self.renderer {
@@ -831,8 +984,44 @@ impl App {
                 tab.terminal.cursor_shape = shape;
                 tab.terminal.default_cursor_shape = shape;
             }
+            self.refresh_window_icons(fg, bg);
         }
+        for index in 0..self.tabs.len() {
+            self.process_tab_effects(index);
+        }
+        self.sync_background();
         self.request_redraw();
+    }
+
+    fn update_system_light(&mut self, system_light: Option<bool>) {
+        if system_light == self.system_light {
+            return;
+        }
+        self.system_light = system_light;
+        if self.config.mode == "system" {
+            self.apply_config();
+        } else {
+            self.request_redraw();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn refresh_system_light_from_system(&mut self) {
+        let system_light = appearance::detect_system_light();
+        self.update_system_light(system_light);
+    }
+
+    fn refresh_window_icons(&mut self, fg: [u8; 3], bg: [u8; 3]) {
+        if self.window_icon_palette == Some((fg, bg)) {
+            return;
+        }
+        self.window_icon_palette = Some((fg, bg));
+        self.window_icon_generation = self.window_icon_generation.wrapping_add(1);
+        self.logos.retain(|img| img.id == icons::LOGO_SMALL_ID);
+        self.logos.extend(
+            self.window_icon_sources
+                .images(fg, bg, self.window_icon_generation),
+        );
     }
 
     fn add_tab(&mut self) {
@@ -869,6 +1058,8 @@ impl App {
         let mut terminal = Terminal::new(cols, rows, SCROLLBACK_LINES);
         terminal.cwd = Some(initial_cwd.clone());
         terminal.cell_px = self.last_cell_px;
+        terminal.graphics.path_resolver =
+            Some(Box::new(|path| Some(darky_core::pty::guest_to_host(path))));
         terminal.screen_px = (
             (cols as f32 * self.last_cell_px.0 as f32).round() as u32,
             (rows as f32 * self.last_cell_px.1 as f32).round() as u32,
@@ -936,6 +1127,13 @@ impl App {
             title,
             cwd: initial_cwd,
             selection: None,
+            pty_size: (
+                cols as u16,
+                rows as u16,
+                pixel_w.min(u16::MAX as u32) as u16,
+                pixel_h.min(u16::MAX as u32) as u16,
+            ),
+            pending_resize: None,
         };
         self.tabs.push(tab);
         let index = self.tabs.len() - 1;
@@ -1108,9 +1306,14 @@ impl App {
         };
         let responses = tab.terminal.take_responses();
         let clipboard_requests = tab.terminal.take_clipboard_requests();
+        let mime_requests = tab.terminal.take_mime_clipboard_requests();
+        let notifications = tab.terminal.take_notification_events();
+        let window_ops = tab.terminal.take_window_ops();
         let _bell = tab.terminal.take_bell();
+        let tab_id = tab.id;
+        let pty_id = tab.pty;
         if !responses.is_empty() {
-            if let Some(pid) = tab.pty {
+            if let Some(pid) = pty_id {
                 let _ = self.pty.write_bytes(pid, &responses);
             }
         }
@@ -1120,8 +1323,239 @@ impl App {
                 tab.title = directory_title(&tab.cwd);
             }
         }
-        for text in osc52_texts(clipboard_requests, self.config.allow_osc52) {
-            let _ = self.clipboard_store(text);
+        self.handle_clipboard_requests(tab_id, pty_id, clipboard_requests);
+        self.handle_mime_clipboard_requests(tab_id, pty_id, mime_requests);
+        self.handle_notification_events(tab_id, notifications);
+        for op in window_ops {
+            self.apply_window_op(op);
+        }
+    }
+
+    fn handle_notification_events(&mut self, tab_id: usize, events: Vec<NotificationEvent>) {
+        for event in events {
+            if !notification_allowed(event.occasion, self.focused) {
+                continue;
+            }
+            if let Some(id) = &event.id {
+                self.notification_tabs.insert(id.clone(), tab_id);
+            }
+            #[cfg(target_os = "android")]
+            {
+                let title = if event.title.is_empty() {
+                    "Darky"
+                } else {
+                    event.title.as_str()
+                };
+                crate::android::post_notification_rich(
+                    title,
+                    &event.body,
+                    event.id.as_deref(),
+                    event.urgency,
+                );
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = (&event.title, &event.body, event.urgency);
+            }
+        }
+    }
+
+    /// Handle a clicked Android notification (also used by unit tests).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn notification_clicked(&mut self, id: &str) {
+        let Some(tab_id) = self.notification_tabs.remove(id) else {
+            return;
+        };
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        self.select_tab(index);
+        let pty_id = self.tabs.get(index).and_then(|tab| tab.pty);
+        if let Some(pid) = pty_id {
+            let reply = format!("\x1b]99;i={id};\x1b\\");
+            let _ = self.pty.write_bytes(pid, reply.as_bytes());
+        }
+        self.request_redraw();
+    }
+
+    fn handle_clipboard_requests(
+        &mut self,
+        tab_id: usize,
+        pty_id: Option<u32>,
+        requests: Vec<ClipboardRequest>,
+    ) {
+        for request in requests {
+            match request {
+                ClipboardRequest::Write { targets, data } => {
+                    if self.config.allow_osc52 {
+                        self.apply_clipboard_write(&targets, &data);
+                    }
+                }
+                ClipboardRequest::Read { targets } => match self.config.osc52_read_policy.as_str() {
+                    "on" => {
+                        let text = self.read_clipboard_target(&targets);
+                        self.send_osc52_read_reply(pty_id, &targets, &text);
+                    }
+                    "ask" => {
+                        if self.pending_clipboard_read.is_none() {
+                            self.pending_clipboard_read = Some(PendingClipboardRead {
+                                tab_id,
+                                kind: ClipboardReadKind::Osc52 { targets },
+                            });
+                            self.request_redraw();
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    fn apply_clipboard_write(&mut self, targets: &str, data: &[u8]) {
+        let Ok(text) = String::from_utf8(data.to_vec()) else {
+            return;
+        };
+        let (system, primary, cuts) = clipboard_write_destinations(targets);
+        if system {
+            let _ = self.clipboard_store(text.clone());
+        }
+        if primary {
+            self.virtual_primary = text.clone();
+        }
+        for index in cuts {
+            self.cut_buffers[index] = text.clone();
+        }
+    }
+
+    fn read_clipboard_target(&mut self, targets: &str) -> String {
+        match clipboard_read_source(targets) {
+            ClipboardReadSource::System => self.clipboard_fetch().unwrap_or_default(),
+            ClipboardReadSource::Primary => self.virtual_primary.clone(),
+            ClipboardReadSource::Cut(index) => self.cut_buffers[index].clone(),
+        }
+    }
+
+    fn send_osc52_read_reply(&mut self, pty_id: Option<u32>, targets: &str, text: &str) {
+        if let Some(pid) = pty_id {
+            let reply = encode_osc52_reply(targets, text);
+            let _ = self.pty.write_bytes(pid, &reply);
+        }
+    }
+
+    fn handle_mime_clipboard_requests(
+        &mut self,
+        tab_id: usize,
+        pty_id: Option<u32>,
+        requests: Vec<MimeClipboardRequest>,
+    ) {
+        for request in requests {
+            match request {
+                MimeClipboardRequest::Write { mime, data } => {
+                    if self.config.allow_osc52 {
+                        self.apply_mime_clipboard_write(&mime, &data);
+                    }
+                }
+                MimeClipboardRequest::Read { mime, id } => {
+                    match self.config.osc52_read_policy.as_str() {
+                        "on" => self.send_mime_read_reply(pty_id, &mime, id.as_deref()),
+                        "ask" => {
+                            if self.pending_clipboard_read.is_none() {
+                                self.pending_clipboard_read = Some(PendingClipboardRead {
+                                    tab_id,
+                                    kind: ClipboardReadKind::Mime { mime, id },
+                                });
+                                self.request_redraw();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_mime_clipboard_write(&mut self, mime: &str, data: &[u8]) {
+        self.mime_clipboard.insert(mime.to_string(), data.to_vec());
+        if mime == "text/plain" || mime.starts_with("text/") {
+            if let Ok(text) = String::from_utf8(data.to_vec()) {
+                let _ = self.clipboard_store(text);
+            }
+        } else if mime == "image/png" {
+            #[cfg(target_os = "android")]
+            {
+                let _ = crate::android::clipboard_store_image(data);
+            }
+        }
+    }
+
+    fn mime_clipboard_bytes(&mut self, mime: &str) -> Vec<u8> {
+        if mime == "text/plain" || mime.starts_with("text/") {
+            if let Some(text) = self.clipboard_fetch() {
+                return text.into_bytes();
+            }
+        }
+        self.mime_clipboard.get(mime).cloned().unwrap_or_default()
+    }
+
+    fn send_mime_read_reply(&mut self, pty_id: Option<u32>, mime: &str, id: Option<&str>) {
+        let data = self.mime_clipboard_bytes(mime);
+        if let Some(pid) = pty_id {
+            let reply = encode_mime_rdata_reply(mime, id, &data);
+            let _ = self.pty.write_bytes(pid, &reply);
+        }
+    }
+
+    fn confirm_clipboard_read(&mut self) {
+        let Some(pending) = self.pending_clipboard_read.take() else {
+            return;
+        };
+        let pty_id = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == pending.tab_id)
+            .and_then(|tab| tab.pty);
+        match pending.kind {
+            ClipboardReadKind::Osc52 { targets } => {
+                let text = self.read_clipboard_target(&targets);
+                self.send_osc52_read_reply(pty_id, &targets, &text);
+            }
+            ClipboardReadKind::Mime { mime, id } => {
+                self.send_mime_read_reply(pty_id, &mime, id.as_deref());
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn cancel_clipboard_read(&mut self) {
+        self.pending_clipboard_read = None;
+        self.request_redraw();
+    }
+
+    fn apply_window_op(&mut self, op: WindowOp) {
+        #[cfg(target_os = "android")]
+        {
+            let next = match op {
+                WindowOp::Fullscreen(state) => state,
+                WindowOp::Toggle => !self.immersive,
+            };
+            self.immersive = next;
+            crate::android::set_immersive(next);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            use winit::monitor::Fullscreen;
+            let Some(window) = self.window.as_ref() else {
+                return;
+            };
+            let want = match op {
+                WindowOp::Fullscreen(state) => state,
+                WindowOp::Toggle => window.fullscreen().is_none(),
+            };
+            if want {
+                let _ = window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else {
+                let _ = window.set_fullscreen(None);
+            }
         }
     }
 
@@ -1197,7 +1631,7 @@ impl App {
             .is_some_and(|t| t.terminal.synchronized_output);
         if holding {
             let started = *self.sync_started.get_or_insert(now);
-            if now.saturating_duration_since(started) > Duration::from_millis(150) {
+            if now.saturating_duration_since(started) > SYNC_OUTPUT_TIMEOUT {
                 self.request_redraw();
             }
         } else {
@@ -1284,31 +1718,69 @@ impl App {
             };
             let tab = &mut self.tabs[index];
             let dims_changed = tab.terminal.cols != cols || tab.terminal.rows != rows;
-            let px_changed = tab.terminal.screen_px != screen_px || tab.terminal.cell_px != cell_px;
             tab.terminal.cell_px = cell_px;
             tab.terminal.screen_px = screen_px;
             if dims_changed {
                 tab.terminal.resize(cols, rows);
             }
-            let pty_id = if dims_changed || px_changed {
-                tab.pty
-            } else {
-                None
-            };
-            if let Some(pty_id) = pty_id {
-                let _ = self.pty.resize(
-                    pty_id,
-                    cols as u16,
-                    rows as u16,
-                    screen_px.0.min(u16::MAX as u32) as u16,
-                    screen_px.1.min(u16::MAX as u32) as u16,
-                );
+            let desired = (
+                cols as u16,
+                rows as u16,
+                screen_px.0.min(u16::MAX as u32) as u16,
+                screen_px.1.min(u16::MAX as u32) as u16,
+            );
+            if let Some(pty_id) = tab.pty {
+                if tab.pty_size != desired {
+                    #[cfg(target_os = "android")]
+                    {
+                        let _ = pty_id;
+                        let pending_dims =
+                            tab.pending_resize.map(|(_, c, r, pw, ph)| (c, r, pw, ph));
+                        if pending_dims != Some(desired) {
+                            tab.pending_resize = Some((
+                                Instant::now() + RESIZE_DEBOUNCE,
+                                desired.0,
+                                desired.1,
+                                desired.2,
+                                desired.3,
+                            ));
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = self.pty.resize(
+                            pty_id, desired.0, desired.1, desired.2, desired.3,
+                        );
+                        tab.pty_size = desired;
+                    }
+                }
             }
             if index == self.active {
                 active_geom = Some((rect, cols, rows));
             }
         }
         active_geom
+    }
+
+    fn flush_pending_resizes(&mut self, now: Instant) {
+        let pty = &self.pty;
+        for tab in &mut self.tabs {
+            let Some((deadline, cols, rows, pw, ph)) = tab.pending_resize else {
+                continue;
+            };
+            if now < deadline {
+                continue;
+            }
+            tab.pending_resize = None;
+            let Some(pty_id) = tab.pty else {
+                continue;
+            };
+            let desired = (cols, rows, pw, ph);
+            if tab.pty_size != desired {
+                let _ = pty.resize(pty_id, cols, rows, pw, ph);
+                tab.pty_size = desired;
+            }
+        }
     }
 
     fn selection_text(&self, tab: &Tab) -> Option<String> {
@@ -2210,6 +2682,7 @@ impl App {
         self.ui.theme_menu_open = false;
         self.ui.starship_menu_open = false;
         self.ui.shell_pending = None;
+        self.ui.android_help = false;
         self.ui.settings_scroll = 0.0;
         self.ui.settings_notice = None;
         self.ui.drag_slider = None;
@@ -2221,6 +2694,7 @@ impl App {
         self.ui.theme_menu_open = false;
         self.ui.starship_menu_open = false;
         self.ui.shell_pending = None;
+        self.ui.android_help = false;
         self.ui.settings_scroll = 0.0;
         self.ui.settings_notice = None;
         self.ui.drag_slider = None;
@@ -2412,6 +2886,9 @@ impl App {
                     .map(|(id, _)| id.clone())
                     .unwrap_or_else(|| "custom".to_string());
             }
+            SliderKind::BackgroundBlur => {
+                self.config.background_blur = ((raw * 100.0).round() / 100.0).clamp(0.0, 1.0);
+            }
             SliderKind::FontSize => {
                 self.config.font_size = raw.round().clamp(10.0, 22.0);
             }
@@ -2449,6 +2926,14 @@ impl App {
             }
             HitAction::PasteConfirm => self.confirm_paste(),
             HitAction::PasteCancel => self.cancel_paste(),
+            HitAction::ClipboardReadConfirm => self.confirm_clipboard_read(),
+            HitAction::ClipboardReadCancel => self.cancel_clipboard_read(),
+            HitAction::Osc52ReadPolicyToggle => {
+                self.config.osc52_read_policy =
+                    next_osc52_read_policy(&self.config.osc52_read_policy).to_string();
+                self.apply_config();
+                self.schedule_save();
+            }
             HitAction::SearchBar => {}
             HitAction::SearchCase => {
                 self.search_case = !self.search_case;
@@ -2459,6 +2944,58 @@ impl App {
                 self.search_regex = !self.search_regex;
                 self.recompute_search();
                 self.request_redraw();
+            }
+            HitAction::SearchPrev => self.step_search(false),
+            HitAction::SearchNext => self.step_search(true),
+            HitAction::SearchClose => {
+                if self.search_open {
+                    self.toggle_search();
+                }
+            }
+            HitAction::CursorStyle(style) => {
+                self.config.cursor_style = style;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::CursorBlinkToggle => {
+                self.config.cursor_blink = !self.config.cursor_blink;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::CloseOnExitToggle => {
+                self.config.close_on_exit = !self.config.close_on_exit;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::ConfirmPasteToggle => {
+                self.config.confirm_paste = !self.config.confirm_paste;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::AllowOsc52Toggle => {
+                self.config.allow_osc52 = !self.config.allow_osc52;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::AndroidGuide => {
+                self.ui.android_help = true;
+                self.request_redraw();
+            }
+            HitAction::AndroidGuideClose => {
+                self.ui.android_help = false;
+                self.request_redraw();
+            }
+            HitAction::AndroidOpenAppSettings => {
+                #[cfg(target_os = "android")]
+                crate::android::open_app_settings();
+            }
+            HitAction::AndroidOpenDeveloperSettings => {
+                #[cfg(target_os = "android")]
+                crate::android::open_developer_settings();
+            }
+            HitAction::AndroidAllowNotifications => {
+                #[cfg(target_os = "android")]
+                crate::android::request_notification_permission();
             }
             HitAction::NewTab => {
                 self.add_tab();
@@ -2851,11 +3388,15 @@ impl App {
     }
 
     fn handle_key(&mut self, event: KeyEvent, event_loop: &dyn ActiveEventLoop) {
-        // Modifier keys never produce terminal input on their own. Encoding
-        // them while the Kitty keyboard protocol is active would emit a bogus
-        // CSI-u key event and, worse, clear the selection before Ctrl+Shift+C
-        // or Ctrl+Shift+V is handled.
-        if is_modifier_key(&event.logical_key) {
+        let kitty_flags = match self.tabs.get(self.active) {
+            Some(tab) => tab.terminal.kitty_keyboard_flags(),
+            None => 0,
+        };
+        let modifier_only = is_modifier_key(&event.logical_key);
+        // Modifier keys never produce legacy terminal input on their own, but
+        // under Kitty's "report all keys" mode apps such as Neovim/Kakoune
+        // expect their press/release events.
+        if modifier_only && (kitty_flags & KITTY_KB_ALL_KEYS) == 0 {
             return;
         }
         #[cfg(target_os = "android")]
@@ -2865,6 +3406,11 @@ impl App {
             if self.pending_paste.is_some() {
                 self.cancel_paste();
                 self.set_soft_keyboard(false);
+            } else if self.pending_clipboard_read.is_some() {
+                self.cancel_clipboard_read();
+            } else if self.ui.android_help {
+                self.ui.android_help = false;
+                self.request_redraw();
             } else if self.palette_open {
                 self.close_palette();
             } else if self.search_open {
@@ -2881,6 +3427,15 @@ impl App {
                 self.flush_save();
                 self.save_session();
                 crate::android::move_task_to_back();
+            }
+            return;
+        }
+        if self.ui.android_help {
+            if event.state == ElementState::Pressed
+                && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            {
+                self.ui.android_help = false;
+                self.request_redraw();
             }
             return;
         }
@@ -2916,6 +3471,16 @@ impl App {
             }
             return;
         }
+        if self.pending_clipboard_read.is_some() {
+            if event.state == ElementState::Pressed {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Enter) => self.confirm_clipboard_read(),
+                    Key::Named(NamedKey::Escape) => self.cancel_clipboard_read(),
+                    _ => {}
+                }
+            }
+            return;
+        }
         if self.palette_open {
             if event.state == ElementState::Pressed {
                 self.handle_palette_key(&event);
@@ -2931,10 +3496,6 @@ impl App {
         if event.state == ElementState::Pressed && self.handle_shortcut(&event, event_loop) {
             return;
         }
-        let kitty_flags = match self.tabs.get(self.active) {
-            Some(tab) => tab.terminal.kitty_keyboard_flags(),
-            None => return,
-        };
         let kitty_active = kitty_flags != 0;
         if event.state == ElementState::Released && (kitty_flags & KITTY_KB_REPORT_EVENTS) == 0 {
             return;
@@ -2953,9 +3514,9 @@ impl App {
             };
             if !kitty_active
                 && input.code == KITTY_KEY_TAB
-                && self.modifiers.shift_key()
-                && !self.modifiers.control_key()
-                && !self.modifiers.alt_key()
+                && effective_mods.shift_key()
+                && !effective_mods.control_key()
+                && !effective_mods.alt_key()
             {
                 vec![0x1b, b'[', b'Z']
             } else {
@@ -2967,12 +3528,14 @@ impl App {
         }
         if event.state.is_pressed() {
             self.last_input = Instant::now();
-            if self.ui.mobile_ctrl || self.ui.mobile_alt {
-                self.ui.mobile_ctrl = false;
-                self.ui.mobile_alt = false;
-            }
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                tab.selection = None;
+            if !modifier_only {
+                if self.ui.mobile_ctrl || self.ui.mobile_alt {
+                    self.ui.mobile_ctrl = false;
+                    self.ui.mobile_alt = false;
+                }
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.selection = None;
+                }
             }
         }
         self.send_active(&bytes);
@@ -2986,6 +3549,7 @@ impl App {
             || self.ui.theme_menu_open
             || self.ui.starship_menu_open
             || self.pending_paste.is_some()
+            || self.pending_clipboard_read.is_some()
         {
             return;
         }
@@ -3019,35 +3583,50 @@ impl App {
         // (gesture typing, clipboard suggestions) send an IME commit instead.
         // Honor the mobile Ctrl/Alt latches either way.
         if self.ui.mobile_ctrl || self.ui.mobile_alt {
-            let ctrl = self.ui.mobile_ctrl;
-            let alt = self.ui.mobile_alt;
+            let mut mods = self.modifiers;
+            if self.ui.mobile_ctrl {
+                mods |= ModifiersState::CONTROL;
+            }
+            if self.ui.mobile_alt {
+                mods |= ModifiersState::ALT;
+            }
             self.ui.mobile_ctrl = false;
             self.ui.mobile_alt = false;
             let mut chars = text.chars();
             let mut bytes = Vec::new();
             if let Some(first) = chars.next() {
-                if alt {
-                    bytes.push(0x1b);
+                let mut kitty_mods = 0u8;
+                if mods.shift_key() {
+                    kitty_mods |= KITTY_MOD_SHIFT;
                 }
-                if ctrl {
-                    match first {
-                        'a'..='z' => bytes.push((first as u8) & 0x1f),
-                        'A'..='Z' => bytes.push((first as u8) & 0x1f),
-                        '@' | ' ' => bytes.push(0x00),
-                        '[' => bytes.push(0x1b),
-                        '\\' => bytes.push(0x1c),
-                        ']' => bytes.push(0x1d),
-                        '^' => bytes.push(0x1e),
-                        '_' => bytes.push(0x1f),
-                        '?' => bytes.push(0x7f),
-                        other => {
-                            let mut buf = [0u8; 4];
-                            bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
-                        }
-                    }
-                } else {
-                    let mut buf = [0u8; 4];
-                    bytes.extend_from_slice(first.encode_utf8(&mut buf).as_bytes());
+                if mods.alt_key() {
+                    kitty_mods |= KITTY_MOD_ALT;
+                }
+                if mods.control_key() {
+                    kitty_mods |= KITTY_MOD_CTRL;
+                }
+                if mods.meta_key() {
+                    kitty_mods |= KITTY_MOD_SUPER;
+                }
+                let lower = first.to_lowercase().next().unwrap_or(first);
+                let input = KeyInput {
+                    code: lower as u32,
+                    shifted: None,
+                    base_layout: None,
+                    text: Some(first.to_string()),
+                    mods: kitty_mods,
+                    event_type: KeyEventType::Press,
+                    keypad: false,
+                };
+                let encoded = self
+                    .tabs
+                    .get(self.active)
+                    .map(|tab| tab.terminal.encode_key(&input))
+                    .unwrap_or_default();
+                if !encoded.is_empty() {
+                    bytes.extend_from_slice(&encoded);
+                } else if mods.alt_key() {
+                    bytes.push(0x1b);
                 }
             }
             for ch in chars {
@@ -3138,29 +3717,33 @@ impl App {
         }
     }
 
-    fn mouse_report_cell(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+    fn mouse_report_point(&self, x: f32, y: f32, clamped: bool) -> Option<(usize, usize)> {
         let grid = self.ui.grid?;
-        if !grid.clip.contains(x, y) {
+        if grid.cols == 0 || grid.rows == 0 {
             return None;
         }
-        let col = ((x - grid.origin_x) / grid.cell_w)
-            .floor()
-            .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
-        let row = ((y - grid.origin_y) / grid.cell_h)
-            .floor()
-            .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
-        Some((col, row))
-    }
-
-    fn mouse_report_cell_clamped(&self, x: f32, y: f32) -> Option<(usize, usize)> {
-        let grid = self.ui.grid?;
-        let col = ((x - grid.origin_x) / grid.cell_w)
-            .floor()
-            .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
-        let row = ((y - grid.origin_y) / grid.cell_h)
-            .floor()
-            .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
-        Some((col, row))
+        if !clamped && !grid.clip.contains(x, y) {
+            return None;
+        }
+        let pixel = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.terminal.mouse_encoding == MouseEncoding::SgrPixel);
+        if pixel {
+            let max_x = ((grid.cols as f32 * grid.cell_w).ceil() as usize).saturating_sub(1);
+            let max_y = ((grid.rows as f32 * grid.cell_h).ceil() as usize).saturating_sub(1);
+            let px = ((x - grid.origin_x).max(0.0).floor() as usize).min(max_x);
+            let py = ((y - grid.origin_y).max(0.0).floor() as usize).min(max_y);
+            Some((px, py))
+        } else {
+            let col = ((x - grid.origin_x) / grid.cell_w)
+                .floor()
+                .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
+            let row = ((y - grid.origin_y) / grid.cell_h)
+                .floor()
+                .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
+            Some((col, row))
+        }
     }
 
     fn send_mouse_report(&mut self, button: u8, kind: MouseReport, col: usize, row: usize) {
@@ -3244,6 +3827,16 @@ impl App {
 
         match state {
             ElementState::Pressed => {
+                if self.pending_clipboard_read.is_some() {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        match hit.action {
+                            HitAction::ClipboardReadConfirm => self.confirm_clipboard_read(),
+                            HitAction::ClipboardReadCancel => self.cancel_clipboard_read(),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
                 if self.pending_paste.is_some() {
                     if let Some(hit) = self.ui.hit_at(x, y).cloned() {
                         match hit.action {
@@ -3354,7 +3947,7 @@ impl App {
                         .map(|tab| tab.terminal.mouse_mode);
                     let bypass = self.modifiers.shift_key();
                     if let (Some(mode), Some((col, row))) =
-                        (mouse_mode, self.mouse_report_cell(x, y))
+                        (mouse_mode, self.mouse_report_point(x, y, false))
                     {
                         if mode != MouseMode::Off && !bypass {
                             if let Some(button_code) = mouse_button_code(button) {
@@ -3442,7 +4035,7 @@ impl App {
                 }
                 if let Some(button_code) = self.mouse_button_down.take() {
                     if button == mouse_button_from_code(button_code) {
-                        if let Some((col, row)) = self.mouse_report_cell_clamped(x, y) {
+                        if let Some((col, row)) = self.mouse_report_point(x, y, true) {
                             self.send_mouse_report(button_code, MouseReport::Release, col, row);
                         }
                     }
@@ -3529,7 +4122,10 @@ impl App {
         y: f32,
         event_loop: &dyn ActiveEventLoop,
     ) -> bool {
-        if self.pending_paste.is_some() || self.palette_open {
+        if self.pending_paste.is_some()
+            || self.pending_clipboard_read.is_some()
+            || self.palette_open
+        {
             return false;
         }
         match state {
@@ -3625,13 +4221,13 @@ impl App {
                     // Long-press selection is already live; keep it visible so
                     // the handles and Copy toolbar can be used.
                 } else if touch.mouse_sent {
-                    if let Some((col, row)) = self.mouse_report_cell_clamped(x, y) {
+                    if let Some((col, row)) = self.mouse_report_point(x, y, true) {
                         self.send_mouse_report(0, MouseReport::Release, col, row);
                         self.last_mouse_cell = Some((col, row));
                     }
                     self.mouse_button_down = None;
                 } else if touch.mouse_passthrough && !touch.moved {
-                    if let Some((row, col)) = touch.cell {
+                    if let Some((col, row)) = self.mouse_report_point(x, y, true) {
                         self.send_mouse_report(0, MouseReport::Press, col, row);
                         self.send_mouse_report(0, MouseReport::Release, col, row);
                         self.last_input = now;
@@ -3774,7 +4370,7 @@ impl App {
             }
             TouchMode::Mouse => {
                 if !touch.mouse_sent {
-                    if let Some((row, col)) = touch.cell {
+                    if let Some((col, row)) = self.mouse_report_point(x, y, true) {
                         self.send_mouse_report(0, MouseReport::Press, col, row);
                         self.mouse_button_down = Some(0);
                         self.last_mouse_cell = Some((col, row));
@@ -3782,7 +4378,7 @@ impl App {
                     }
                 }
                 if touch.mouse_sent {
-                    if let Some((col, row)) = self.mouse_report_cell_clamped(x, y) {
+                    if let Some((col, row)) = self.mouse_report_point(x, y, true) {
                         if self.last_mouse_cell != Some((col, row)) {
                             self.last_mouse_cell = Some((col, row));
                             self.send_mouse_report(0, MouseReport::Motion, col, row);
@@ -3880,7 +4476,7 @@ impl App {
             .get(self.active)
             .map(|tab| tab.terminal.mouse_mode);
         let bypass = self.modifiers.shift_key();
-        if let (Some(mode), Some((col, row))) = (mouse_mode, self.mouse_report_cell(x, y)) {
+        if let (Some(mode), Some((col, row))) = (mouse_mode, self.mouse_report_point(x, y, false)) {
             if mode != MouseMode::Off
                 && !bypass
                 && self.last_mouse_cell != Some((col, row))
@@ -3904,6 +4500,7 @@ impl App {
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta, x: f32, y: f32) {
         if self.pending_paste.is_some()
+            || self.pending_clipboard_read.is_some()
             || self.palette_open
             || self.ui.shell_pending.is_some()
             || self.ui.shell_installing.is_some()
@@ -3944,6 +4541,23 @@ impl App {
             // Focus follows the wheel; the next frame refreshes the active grid.
         }
         let lines = wheel_lines(delta);
+        if let MouseScrollDelta::LineDelta(dx, _) = delta {
+            if dx != 0.0 {
+                let mouse_mode = self
+                    .tabs
+                    .get(self.active)
+                    .map(|tab| tab.terminal.mouse_mode);
+                if mouse_mode.is_some_and(|mode| mode != MouseMode::Off)
+                    && !self.modifiers.shift_key()
+                {
+                    if let Some((col, row)) = self.mouse_report_point(x, y, false) {
+                        let button = if dx < 0.0 { 66 } else { 67 };
+                        self.send_mouse_report(button, MouseReport::Press, col, row);
+                    }
+                    return;
+                }
+            }
+        }
         let rows = wheel_scroll_rows(delta, self.last_cell_px.1 as f32);
         if lines == 0.0 && rows == 0.0 {
             return;
@@ -3953,7 +4567,7 @@ impl App {
             .get(self.active)
             .map(|tab| tab.terminal.mouse_mode);
         if mouse_mode.is_some_and(|mode| mode != MouseMode::Off) && !self.modifiers.shift_key() {
-            if let Some((col, row)) = self.mouse_report_cell(x, y) {
+            if let Some((col, row)) = self.mouse_report_point(x, y, false) {
                 let button = if rows > 0.0 { 64 } else { 65 };
                 self.send_mouse_report(button, MouseReport::Press, col, row);
             }
@@ -3962,7 +4576,12 @@ impl App {
         if let Some((true, app_keys)) = self
             .tabs
             .get(self.active)
-            .map(|t| (t.terminal.alt_active(), t.terminal.app_cursor_keys))
+            .map(|t| {
+                (
+                    t.terminal.alt_active() && t.terminal.alternate_scroll,
+                    t.terminal.app_cursor_keys,
+                )
+            })
         {
             // No scrollback on the alternate screen: let the app see arrow keys.
             let key: &[u8] = match (rows > 0.0, app_keys) {
@@ -4046,6 +4665,17 @@ impl App {
         let Some(window) = self.window.clone() else {
             return;
         };
+        // Synchronized output holds presentation until the application ends
+        // the frame, so intermediate PTY chunks never reach the screen.
+        if let Some(tab) = self.tabs.get(self.active) {
+            if tab.terminal.synchronized_output
+                && self
+                    .sync_started
+                    .is_some_and(|started| started.elapsed() < SYNC_OUTPUT_TIMEOUT)
+            {
+                return;
+            }
+        }
         let size = window.surface_size();
         if size.width == 0 || size.height == 0 || self.gpu.is_none() || self.renderer.is_none() {
             return;
@@ -4088,8 +4718,13 @@ impl App {
         } else {
             12.0 * scale
         };
+        let has_background = self.background.is_some();
         layout.bg_alpha = if self.gpu.as_ref().is_some_and(|g| g.transparent) {
             self.config.opacity.clamp(0.6, 1.0)
+        } else if has_background {
+            // Opaque surfaces cannot composite the desktop, but they can still
+            // let the in-app background image show through translucent quads.
+            self.config.opacity.clamp(0.0, 1.0)
         } else {
             1.0
         };
@@ -4191,6 +4826,7 @@ impl App {
             search: search_overlay,
             palette: palette_overlay,
             paste_confirm: self.pending_paste.is_some(),
+            clipboard_read_confirm: self.pending_clipboard_read.is_some(),
             search_matches: &self.search_matches,
             search_current: if self.search_matches.is_empty() {
                 None
@@ -4252,9 +4888,34 @@ impl App {
             bg[2] as f32 / 255.0,
         ];
         let opacity = self.config.opacity;
+        self.ui.transparent = self.gpu.as_ref().is_some_and(|g| g.transparent);
 
         let gpu = self.gpu.as_mut().unwrap();
         let renderer = self.renderer.as_mut().unwrap();
+        if let Some(bg) = self.background.as_mut() {
+            if renderer.background_generation() != Some(bg.generation) {
+                if let Some(pixels) = bg.pixels.take() {
+                    let uploaded = renderer.upload_background(
+                        &gpu.device,
+                        &gpu.queue,
+                        bg.generation,
+                        bg.width,
+                        bg.height,
+                        &pixels,
+                    );
+                    if !uploaded {
+                        eprintln!(
+                            "darky: background image: texture upload failed ({}x{})",
+                            bg.width, bg.height
+                        );
+                        renderer.clear_background();
+                        self.background = None;
+                    }
+                }
+            }
+        } else if renderer.background_generation().is_some() {
+            renderer.clear_background();
+        }
         let frame = match gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -4293,6 +4954,7 @@ impl App {
             opacity,
             corner_radius,
             gpu.transparent,
+            self.config.background_blur,
         );
         gpu.queue.present(frame);
     }
@@ -4309,6 +4971,11 @@ impl Drop for App {
 }
 
 impl ApplicationHandler for App {
+    fn resumed(&mut self, _event_loop: &dyn ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        crate::android::start_session_service();
+    }
+
     fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
         let mut attributes = WindowAttributes::default()
             .with_title("Darky")
@@ -4406,6 +5073,10 @@ impl ApplicationHandler for App {
         self.window_id = Some(window_id);
         self.window = Some(window);
         self.renderer = Some(renderer);
+        // The fresh renderer has no GPU textures yet; reload the configured
+        // background into it on the apply_config below.
+        self.background = None;
+        self.background_path.clear();
         self.gpu = Some(Gpu {
             _instance: instance,
             surface,
@@ -4475,6 +5146,10 @@ impl ApplicationHandler for App {
 
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.drain_pty_events();
+        #[cfg(target_os = "android")]
+        for id in crate::android::take_notification_clicks() {
+            self.notification_clicked(&id);
+        }
         self.poll_shell_install();
         self.poll_starship_install();
         if self.config.close_on_exit && self.tabs.is_empty() {
@@ -4498,10 +5173,21 @@ impl ApplicationHandler for App {
                 event_loop.exit();
             }
             WindowEvent::RedrawRequested => self.draw(),
-            WindowEvent::SurfaceResized(_) => self.request_redraw(),
-            WindowEvent::ScaleFactorChanged { .. } => self.request_redraw(),
+            WindowEvent::SurfaceResized(_) => {
+                #[cfg(target_os = "android")]
+                self.refresh_system_light_from_system();
+                self.request_redraw();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                #[cfg(target_os = "android")]
+                self.refresh_system_light_from_system();
+                self.request_redraw();
+            }
             WindowEvent::Focused(focused) => {
+                self.focused = focused;
                 if focused {
+                    #[cfg(target_os = "android")]
+                    self.refresh_system_light_from_system();
                     if self.poll_cwds() {
                         self.request_redraw();
                     }
@@ -4581,7 +5267,9 @@ impl ApplicationHandler for App {
                 if is_touch {
                     if let Some(touch) = self.touch.take() {
                         if touch.mouse_sent {
-                            if let Some((row, col)) = touch.cell {
+                            if let Some((col, row)) =
+                                self.mouse_report_point(touch.last.0, touch.last.1, true)
+                            {
                                 self.send_mouse_report(0, MouseReport::Release, col, row);
                             }
                             self.mouse_button_down = None;
@@ -4670,17 +5358,26 @@ impl ApplicationHandler for App {
         self.poll_shell_install();
         self.poll_starship_install();
         if let Some(system_light) = self.appearance.poll() {
-            if system_light != self.system_light {
-                self.system_light = system_light;
-                if self.config.mode == "system" {
-                    self.apply_config();
-                } else {
-                    self.request_redraw();
-                }
-            }
+            self.update_system_light(system_light);
         }
         let now = Instant::now();
+        self.flush_pending_resizes(now);
         let mut wake = now + Duration::from_secs(2);
+        let mut animation_changed = false;
+        for tab in &mut self.tabs {
+            if let Some((deadline, ..)) = tab.pending_resize {
+                wake = wake.min(deadline);
+            }
+            if tab.terminal.graphics.advance_animations(now) {
+                animation_changed = true;
+            }
+            if let Some(deadline) = tab.terminal.graphics.next_animation_deadline() {
+                wake = wake.min(deadline);
+            }
+        }
+        if animation_changed {
+            self.request_redraw();
+        }
 
         if let Some(touch) = &self.touch {
             if !touch.panel && !touch.moved && !touch.long_press {
@@ -4727,7 +5424,7 @@ impl ApplicationHandler for App {
         wake = wake.min(self.next_config_poll);
 
         if let Some(started) = self.sync_started {
-            let deadline = started + Duration::from_millis(150);
+            let deadline = started + SYNC_OUTPUT_TIMEOUT;
             if now >= deadline {
                 self.sync_started = None;
                 self.request_redraw();
@@ -4801,7 +5498,10 @@ fn encode_mouse(
     match kind {
         MouseReport::Motion => cb += 32,
         MouseReport::Release => {
-            if term.mouse_encoding != MouseEncoding::Sgr {
+            if !matches!(
+                term.mouse_encoding,
+                MouseEncoding::Sgr | MouseEncoding::SgrPixel
+            ) {
                 release_legacy = true;
             }
         }
@@ -4819,10 +5519,15 @@ fn encode_mouse(
     if mods.control_key() {
         cb += 16;
     }
-    let x = (col as u32 + 1).min(2047) as usize;
-    let y = (row as u32 + 1).min(2047) as usize;
+    let limit = if term.mouse_encoding == MouseEncoding::SgrPixel {
+        u16::MAX as usize
+    } else {
+        2047
+    };
+    let x = (col as u32 + 1).min(limit as u32) as usize;
+    let y = (row as u32 + 1).min(limit as u32) as usize;
     match term.mouse_encoding {
-        MouseEncoding::Sgr => {
+        MouseEncoding::Sgr | MouseEncoding::SgrPixel => {
             let suffix = if kind == MouseReport::Release {
                 'm'
             } else {
@@ -4994,8 +5699,68 @@ fn numpad_kitty_code(code: KeyCode) -> Option<u32> {
     })
 }
 
-fn named_to_kitty(key: NamedKey) -> Option<u32> {
+#[allow(deprecated)]
+fn named_to_kitty(key: NamedKey, location: KeyLocation) -> Option<u32> {
+    let right = location == KeyLocation::Right;
     Some(match key {
+        NamedKey::Shift => {
+            if right {
+                KITTY_KEY_RIGHT_SHIFT
+            } else {
+                KITTY_KEY_LEFT_SHIFT
+            }
+        }
+        NamedKey::Control => {
+            if right {
+                KITTY_KEY_RIGHT_CONTROL
+            } else {
+                KITTY_KEY_LEFT_CONTROL
+            }
+        }
+        NamedKey::Alt => {
+            if right {
+                KITTY_KEY_RIGHT_ALT
+            } else {
+                KITTY_KEY_LEFT_ALT
+            }
+        }
+        NamedKey::Meta => {
+            if right {
+                KITTY_KEY_RIGHT_META
+            } else {
+                KITTY_KEY_LEFT_META
+            }
+        }
+        NamedKey::Super => {
+            if right {
+                KITTY_KEY_RIGHT_SUPER
+            } else {
+                KITTY_KEY_LEFT_SUPER
+            }
+        }
+        NamedKey::Hyper => {
+            if right {
+                KITTY_KEY_RIGHT_HYPER
+            } else {
+                KITTY_KEY_LEFT_HYPER
+            }
+        }
+        NamedKey::AltGraph => KITTY_KEY_ISO_LEVEL5_SHIFT,
+        NamedKey::CapsLock => KITTY_KEY_CAPS_LOCK,
+        NamedKey::ScrollLock => KITTY_KEY_SCROLL_LOCK,
+        NamedKey::NumLock => KITTY_KEY_NUM_LOCK,
+        NamedKey::PrintScreen => KITTY_KEY_PRINT_SCREEN,
+        NamedKey::Pause => KITTY_KEY_PAUSE,
+        NamedKey::ContextMenu => KITTY_KEY_MENU,
+        NamedKey::MediaPlay => KITTY_KEY_MEDIA_PLAY,
+        NamedKey::MediaPause => KITTY_KEY_MEDIA_PAUSE,
+        NamedKey::MediaPlayPause => KITTY_KEY_MEDIA_PLAY_PAUSE,
+        NamedKey::MediaRewind => KITTY_KEY_MEDIA_REWIND,
+        NamedKey::MediaStop => KITTY_KEY_MEDIA_STOP,
+        NamedKey::MediaFastForward => KITTY_KEY_MEDIA_FAST_FORWARD,
+        NamedKey::MediaTrackNext => KITTY_KEY_MEDIA_TRACK_NEXT,
+        NamedKey::MediaTrackPrevious => KITTY_KEY_MEDIA_TRACK_PREVIOUS,
+        NamedKey::MediaRecord => KITTY_KEY_MEDIA_RECORD,
         NamedKey::Escape => KITTY_KEY_ESCAPE,
         NamedKey::Enter => KITTY_KEY_ENTER,
         NamedKey::Tab => KITTY_KEY_TAB,
@@ -5123,7 +5888,9 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
                     base_layout = Some(base_char as u32);
                 }
             }
-        } else if let Some(named_code) = logical_named.and_then(named_to_kitty) {
+        } else if let Some(named_code) =
+            logical_named.and_then(|named| named_to_kitty(named, event.location))
+        {
             code = Some(named_code);
         } else if let Some(ch) = event_text.as_ref().and_then(|t| t.chars().next()) {
             if !ch.is_control() {
@@ -5208,14 +5975,73 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
     }
 }
 
-fn osc52_texts(requests: Vec<Vec<u8>>, allow: bool) -> Vec<String> {
-    if !allow {
-        return Vec::new();
+/// Whether an OSC 99 notification should be shown given window focus.
+/// `Invisible` is treated as background/unfocused until the platform exposes
+/// a separate visibility signal.
+fn notification_allowed(occasion: NotificationOccasion, focused: bool) -> bool {
+    match occasion {
+        NotificationOccasion::Always => true,
+        NotificationOccasion::Unfocused | NotificationOccasion::Invisible => !focused,
     }
-    requests
-        .into_iter()
-        .filter_map(|data| String::from_utf8(data).ok())
-        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardReadSource {
+    System,
+    Primary,
+    Cut(usize),
+}
+
+/// Which stores an OSC 52 write targets: system clipboard (`c`), virtual
+/// PRIMARY (`p`/`s`) and cut buffers 0..7.
+fn clipboard_write_destinations(targets: &str) -> (bool, bool, Vec<usize>) {
+    let targets = if targets.is_empty() { "c" } else { targets };
+    let mut system = false;
+    let mut primary = false;
+    let mut cuts = Vec::new();
+    for ch in targets.chars() {
+        match ch {
+            'c' => system = true,
+            'p' | 's' => primary = true,
+            '0'..='7' => {
+                let index = ch as usize - '0' as usize;
+                if !cuts.contains(&index) {
+                    cuts.push(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    (system, primary, cuts)
+}
+
+/// Pick the first requested target for an OSC 52 read.
+fn clipboard_read_source(targets: &str) -> ClipboardReadSource {
+    let targets = if targets.is_empty() { "c" } else { targets };
+    for ch in targets.chars() {
+        match ch {
+            'c' => return ClipboardReadSource::System,
+            'p' | 's' => return ClipboardReadSource::Primary,
+            '0'..='7' => return ClipboardReadSource::Cut(ch as usize - '0' as usize),
+            _ => {}
+        }
+    }
+    ClipboardReadSource::System
+}
+
+fn encode_osc52_reply(targets: &str, text: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    format!("\x1b]52;{targets};{encoded}\x1b\\").into_bytes()
+}
+
+fn encode_mime_rdata_reply(mime: &str, id: Option<&str>, data: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    match id {
+        Some(id) => format!("\x1b]5522;type=rdata;mime={mime};id={id};{encoded}\x1b\\").into_bytes(),
+        None => format!("\x1b]5522;type=rdata;mime={mime};{encoded}\x1b\\").into_bytes(),
+    }
 }
 
 fn is_word_char(c: char) -> bool {
@@ -6458,10 +7284,46 @@ mod tests {
     }
 
     #[test]
-    fn osc52_is_opt_in() {
-        let requests = vec![b"clip".to_vec(), vec![0xff, 0xfe]];
-        assert!(osc52_texts(requests.clone(), false).is_empty());
-        assert_eq!(osc52_texts(requests, true), vec!["clip".to_string()]);
+    fn notification_occasion_filters_background_only() {
+        assert!(notification_allowed(NotificationOccasion::Always, true));
+        assert!(notification_allowed(NotificationOccasion::Always, false));
+        assert!(!notification_allowed(NotificationOccasion::Unfocused, true));
+        assert!(notification_allowed(NotificationOccasion::Unfocused, false));
+        assert!(!notification_allowed(NotificationOccasion::Invisible, true));
+        assert!(notification_allowed(NotificationOccasion::Invisible, false));
+    }
+
+    #[test]
+    fn clipboard_requests_route_targets_and_replies() {
+        assert_eq!(
+            clipboard_write_destinations("cp03"),
+            (true, true, vec![0, 3])
+        );
+        assert_eq!(
+            clipboard_write_destinations(""),
+            (true, false, Vec::new())
+        );
+        assert_eq!(
+            clipboard_write_destinations("s7"),
+            (false, true, vec![7])
+        );
+        assert_eq!(clipboard_read_source("p"), ClipboardReadSource::Primary);
+        assert_eq!(clipboard_read_source("s"), ClipboardReadSource::Primary);
+        assert_eq!(clipboard_read_source("c"), ClipboardReadSource::System);
+        assert_eq!(clipboard_read_source("3"), ClipboardReadSource::Cut(3));
+        assert_eq!(clipboard_read_source("xyz"), ClipboardReadSource::System);
+        assert_eq!(
+            encode_osc52_reply("p", "hello"),
+            b"\x1b]52;p;aGVsbG8=\x1b\\"
+        );
+        assert_eq!(
+            encode_mime_rdata_reply("image/png", Some("42"), b"png"),
+            b"\x1b]5522;type=rdata;mime=image/png;id=42;cG5n\x1b\\"
+        );
+        assert_eq!(
+            encode_mime_rdata_reply("text/plain", None, b""),
+            b"\x1b]5522;type=rdata;mime=text/plain;\x1b\\"
+        );
     }
 
     #[test]
@@ -6596,5 +7458,15 @@ mod tests {
         assert!(!gesture_starts_selection(Some(MouseButton::Middle)));
         assert!(!gesture_starts_selection(None));
         assert!(gesture_starts_selection(Some(MouseButton::Left)));
+    }
+
+    #[test]
+    fn background_png_decoder_accepts_rgba_and_rejects_garbage() {
+        let icon = include_bytes!("../../../assets/icons/48x48.png");
+        let (width, height, pixels) = decode_background_png(icon).expect("bundled PNG decodes");
+        assert_eq!((width, height), (48, 48));
+        assert_eq!(pixels.len(), 48 * 48 * 4);
+        assert!(decode_background_png(b"not a png").is_none());
+        assert!(decode_background_png(&[]).is_none());
     }
 }

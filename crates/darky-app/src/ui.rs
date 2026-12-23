@@ -3,17 +3,25 @@
 use crate::i18n::{
     fmt_arg, fmt_percent, fmt_px, fmt_ratio, look_label, messages, theme_label, Lang,
 };
+use crate::icons::{
+    ICON_FLAG_CLOSE, ICON_FLAG_MAX, ICON_FLAG_MIN, ICON_FLAG_RESTORE, LOGO_SMALL_ID,
+    WIN_CLOSE_HOVER_ID, WIN_CLOSE_ID, WIN_MAX_HOVER_ID, WIN_MAX_ID, WIN_MIN_HOVER_ID, WIN_MIN_ID,
+    WIN_RESTORE_HOVER_ID, WIN_RESTORE_ID,
+};
 use crate::integrations::{palette_short, shell_display_name, shell_id_from_config};
 use crate::{Selection, TabInfo};
 use darky_render::theme::{theme_for_color, COLOR_THEMES, MODES, STARSHIP_THEMES};
 use darky_render::{
-    hex_to_rgb, rgba, Config, FontFamily, ImageDraw, PresetFile, Quad, Renderer, Scene, TextItem,
-    TextSpan, ThemeDef,
+    hex_to_rgb, procedural_glyph, rgba, undercurl_pattern, Config, FontFamily, ImageDraw,
+    PresetFile, ProceduralKind, Quad, Renderer, Scene, TextItem, TextSpan, ThemeDef,
 };
-use darky_term::{Color, CursorShape, Terminal};
+use darky_term::{
+    Color, CursorShape, LineSize, Placement, PlaceholderCell, PlaceholderInfo, Terminal,
+    decode_placeholder_cell_in_run,
+};
 use std::collections::HashMap;
+use unicode_bidi::{BidiClass, BidiInfo};
 
-pub const LOGO_SMALL_ID: u32 = 0xFFFF_FFE0;
 /// Archived desktop edition of Darky, linked from settings.
 pub const LEGACY_REPO_URL: &str = "https://github.com/amirx011/Darky-legacy";
 
@@ -74,9 +82,94 @@ impl Rect {
     }
 }
 
+/// Resolve a placement's absolute grid origin (row, column) in cells.
+/// Relative placements (`P`/`Q` + `H`/`V`) are chained back to their root;
+/// virtual placeholder parents use the top-left placeholder cell.
+fn resolve_placement_origin(
+    placement: &Placement,
+    placements: &[&Placement],
+    placeholder_origins: &HashMap<(u32, u32), (u64, usize)>,
+    depth: usize,
+) -> Option<(i64, i64)> {
+    if placement.parent_image_id == 0 && placement.parent_placement_id == 0 {
+        return Some((placement.abs_row as i64, placement.cell_x as i64));
+    }
+    if depth >= 64 {
+        return None;
+    }
+    let parent = placements.iter().rev().find(|p| {
+        p.image_id == placement.parent_image_id
+            && p.placement_id == placement.parent_placement_id
+    })?;
+    let (row, col) = if parent.virtual_placeholder {
+        placeholder_origins
+            .get(&(parent.image_id, parent.placement_id))
+            .map(|&(r, c)| (r as i64, c as i64))?
+    } else {
+        resolve_placement_origin(parent, placements, placeholder_origins, depth + 1)?
+    };
+    Some((
+        row + placement.rel_row_offset as i64,
+        col + placement.rel_col_offset as i64,
+    ))
+}
+
+/// Decode `U+10EEEE` placeholder cells on the visible screen and group them
+/// by `(image_id, placement_id)`. Also returns the top-left placeholder cell
+/// of each virtual placement for relative-child resolution.
+fn collect_placeholders(
+    term: &Terminal,
+    top_abs: i64,
+    rows: usize,
+    scroll: usize,
+) -> (
+    HashMap<(u32, u32), Vec<(u64, usize, PlaceholderInfo)>>,
+    HashMap<(u32, u32), (u64, usize)>,
+) {
+    let mut groups: HashMap<(u32, u32), Vec<(u64, usize, PlaceholderInfo)>> = HashMap::new();
+    let mut origins: HashMap<(u32, u32), (u64, usize)> = HashMap::new();
+    for row in 0..rows {
+        let Some(line) = term.view_line(row, scroll) else {
+            continue;
+        };
+        let abs_row = top_abs.saturating_add(row as i64);
+        if abs_row < 0 {
+            continue;
+        }
+        let abs_row = abs_row as u64;
+        let mut prev: Option<PlaceholderCell> = None;
+        for (col, cell) in line.cells.iter().enumerate() {
+            if cell.ch != '\u{10EEEE}' {
+                prev = None;
+                continue;
+            }
+            let Some(decoded) = decode_placeholder_cell_in_run(cell, prev.as_ref()) else {
+                prev = None;
+                continue;
+            };
+            let key = (decoded.info.image_id, decoded.info.placement_id);
+            groups
+                .entry(key)
+                .or_default()
+                .push((abs_row, col, decoded.info));
+            origins
+                .entry(key)
+                .and_modify(|origin| {
+                    if (abs_row, col) < *origin {
+                        *origin = (abs_row, col);
+                    }
+                })
+                .or_insert((abs_row, col));
+            prev = Some(decoded);
+        }
+    }
+    (groups, origins)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliderKind {
     Opacity,
+    BackgroundBlur,
     FontSize,
     LineHeight,
     Padding,
@@ -86,6 +179,7 @@ impl SliderKind {
     pub fn range(self) -> (f32, f32) {
         match self {
             SliderKind::Opacity => (0.6, 1.0),
+            SliderKind::BackgroundBlur => (0.0, 1.0),
             SliderKind::FontSize => (10.0, 22.0),
             SliderKind::LineHeight => (1.0, 1.6),
             SliderKind::Padding => (0.0, 28.0),
@@ -142,9 +236,26 @@ pub enum HitAction {
     PaletteItem(usize),
     PasteConfirm,
     PasteCancel,
+    ClipboardReadConfirm,
+    ClipboardReadCancel,
     SearchBar,
     SearchCase,
     SearchRegex,
+    SearchPrev,
+    SearchNext,
+    SearchClose,
+    CursorStyle(String),
+    CursorBlinkToggle,
+    CloseOnExitToggle,
+    ConfirmPasteToggle,
+    AllowOsc52Toggle,
+    Osc52ReadPolicyToggle,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AndroidGuide,
+    AndroidGuideClose,
+    AndroidOpenAppSettings,
+    AndroidOpenDeveloperSettings,
+    AndroidAllowNotifications,
     CopySelection,
     SelectAll,
     SearchToggle,
@@ -184,6 +295,7 @@ pub struct UiState {
     pub shell_installing: Option<String>,
     /// Small status line at the bottom of the settings body: (text, is_error).
     pub settings_notice: Option<(String, bool)>,
+    pub android_help: bool,
     pub hits: Vec<HitBox>,
     pub hover: Option<(f32, f32)>,
     pub drag_slider: Option<SliderKind>,
@@ -196,14 +308,17 @@ pub struct UiState {
     pub tooltip_text: Option<(String, Rect)>,
     pub tooltip_above: bool,
     pub preedit: String,
-    /// Whether the window is currently maximized (switches the Breeze
-    /// maximize glyph to the diamond restore glyph).
+    /// Whether the window is currently maximized (swaps maximize for restore).
     pub maximized: bool,
+    /// Bitmask of window-control glyphs loaded from the system icon theme.
+    pub window_icons: u8,
     /// Sticky on-screen modifiers for the Android key bar.
     pub mobile_ctrl: bool,
     pub mobile_alt: bool,
     /// Whether the Android soft keyboard is currently requested.
     pub mobile_keyboard: bool,
+    /// Whether the current surface actually supports transparency.
+    pub transparent: bool,
     /// Short-lived status message: `(text, is_error)`.
     pub toast: Option<(String, bool)>,
 }
@@ -310,6 +425,26 @@ pub fn topbar_heights(scale: f32) -> (f32, f32) {
     } else {
         (TITLEBAR_BASE_H * scale, TOOLBAR_BASE_H * scale)
     }
+}
+
+fn titlebar_logo_rect(
+    content_x: f32,
+    content_w: f32,
+    top: f32,
+    title_h: f32,
+    margin: f32,
+    scale: f32,
+    rtl: bool,
+) -> Rect {
+    let logo_sz = (title_h - 6.0 * scale).clamp(22.0 * scale, 30.0 * scale);
+    let x = content_x
+        + if rtl {
+            content_w - margin - logo_sz
+        } else {
+            margin
+        };
+    let y = top + (title_h - logo_sz) * 0.5;
+    Rect::new(x, y, logo_sz, logo_sz)
 }
 
 fn panel_and_term_rects(
@@ -559,6 +694,82 @@ fn is_rtl_char(ch: char) -> bool {
         | 0x1E800..=0x1EFFF)
 }
 
+/// Compute a per-column mask for RTL paragraph runs on one terminal line.
+///
+/// Terminal cells store text in logical order. `unicode-bidi` resolves the
+/// direction of spaces and punctuation, and everything between the first and
+/// last RTL letter of a phrase is shaped as one RTL run so words, digits and
+/// spaces reorder together. Leading/trailing blank grid cells stay excluded
+/// so they cannot shift the phrase or extend the clip rectangle across the row.
+fn rtl_run_mask(cells: &[Option<char>]) -> Vec<bool> {
+    let mut mask = vec![false; cells.len()];
+    let mut text = String::new();
+    let mut offsets: Vec<Option<usize>> = vec![None; cells.len()];
+    for (idx, cell) in cells.iter().enumerate() {
+        if let Some(ch) = cell {
+            offsets[idx] = Some(text.len());
+            text.push(*ch);
+        }
+    }
+    let mut first = None;
+    let mut last = None;
+    for (idx, cell) in cells.iter().enumerate() {
+        if cell.is_some_and(is_rtl_char) {
+            first.get_or_insert(idx);
+            last = Some(idx);
+        }
+    }
+    let (Some(first), Some(last)) = (first, last) else {
+        return mask;
+    };
+    for slot in mask.iter_mut().take(last + 1).skip(first) {
+        *slot = true;
+    }
+    // A strong LTR letter ends the mixed phrase; digits, punctuation and
+    // non-RTL letters such as Arabic numerals stay attached to the RTL run.
+    // Whitespace is only included when it sits between two included cells.
+    let bidi = BidiInfo::new(&text, None);
+    let strong_ltr = |idx: usize| -> bool {
+        offsets[idx]
+            .and_then(|offset| bidi.original_classes.get(offset))
+            .is_some_and(|class| *class == BidiClass::L)
+    };
+    let attaches = |idx: usize| -> bool {
+        cells[idx].is_some_and(|ch| ch != ' ') && !strong_ltr(idx)
+    };
+    let mut right = last;
+    loop {
+        let mut probe = right + 1;
+        while probe < cells.len() && cells[probe] == Some(' ') {
+            probe += 1;
+        }
+        if probe < cells.len() && attaches(probe) {
+            for slot in mask.iter_mut().take(probe + 1).skip(right + 1) {
+                *slot = true;
+            }
+            right = probe;
+        } else {
+            break;
+        }
+    }
+    let mut left = first;
+    loop {
+        let mut probe = left;
+        while probe > 0 && cells[probe - 1] == Some(' ') {
+            probe -= 1;
+        }
+        if probe > 0 && attaches(probe - 1) {
+            for slot in mask.iter_mut().take(left).skip(probe - 1) {
+                *slot = true;
+            }
+            left = probe - 1;
+        } else {
+            break;
+        }
+    }
+    mask
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SearchMatch {
     pub abs_row: u64,
@@ -629,6 +840,7 @@ pub struct FrameOverlays<'a> {
     pub search: Option<SearchOverlay>,
     pub palette: Option<PaletteOverlay>,
     pub paste_confirm: bool,
+    pub clipboard_read_confirm: bool,
     pub search_matches: &'a [SearchMatch],
     pub search_current: Option<usize>,
     pub split_handles: &'a [SplitHandleUi],
@@ -733,6 +945,50 @@ impl<'a> FrameBuilder<'a> {
         }
         out.push('…');
         out
+    }
+
+    fn wrap_text(
+        &mut self,
+        text: &str,
+        family: FontFamily,
+        size: f32,
+        max_w: f32,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut current = String::new();
+        if max_w <= 0.0 {
+            return lines;
+        }
+        for word in text.split_whitespace() {
+            let candidate = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            if self.measure_w(&candidate, family, size) <= max_w {
+                current = candidate;
+                continue;
+            }
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            if self.measure_w(word, family, size) <= max_w {
+                current.push_str(word);
+                continue;
+            }
+            for ch in word.chars() {
+                let mut next = current.clone();
+                next.push(ch);
+                if !current.is_empty() && self.measure_w(&next, family, size) > max_w {
+                    lines.push(std::mem::take(&mut current));
+                }
+                current.push(ch);
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+        lines
     }
 
     fn hovered(&self, rect: &Rect) -> bool {
@@ -937,9 +1193,17 @@ impl<'a> FrameBuilder<'a> {
         if self.overlays.paste_confirm {
             self.draw_paste_modal();
         }
+        if self.overlays.clipboard_read_confirm {
+            self.draw_clipboard_read_modal();
+        }
         if self.ui.shell_pending.is_some() || self.ui.shell_installing.is_some() {
             self.overlay_layer = true;
             self.draw_shell_modal(full);
+            self.overlay_layer = false;
+        }
+        if self.ui.android_help {
+            self.overlay_layer = true;
+            self.draw_android_help_modal(full);
             self.overlay_layer = false;
         }
         self.draw_tooltip();
@@ -985,55 +1249,40 @@ impl<'a> FrameBuilder<'a> {
 
         let margin = 10.0 * s;
 
-        // ── Title bar: brand + window controls ──────
+        // ── Title bar: icon mark + window controls ──────
         if !mobile {
-            let brand_font = 12.5 * s;
-            let brand_text_w = self.measure_w("Darky", FontFamily::Ui, brand_font);
-            let logo_sz = 20.0 * s;
-            let brand_w = logo_sz + 7.0 * s + brand_text_w + 6.0 * s;
-            let brand_x = ox + if rtl { w - margin - brand_w } else { margin };
-            let brand_y = top + (title_h - logo_sz) * 0.5;
+            let logo = titlebar_logo_rect(ox, w, top, title_h, margin, s, rtl);
             self.scene.images.push(ImageDraw {
                 image_id: LOGO_SMALL_ID as u64,
-                x: brand_x + 2.0 * s,
-                y: brand_y,
-                w: logo_sz,
-                h: logo_sz,
+                x: logo.x,
+                y: logo.y,
+                w: logo.w,
+                h: logo.h,
                 uv: [0.0, 0.0, 1.0, 1.0],
                 alpha: 1.0,
                 clip: [0.0, 0.0, self.layout.width, self.layout.height],
             });
-            let btxt_x = brand_x + 2.0 * s + logo_sz + 7.0 * s;
-            let btxt_y = top + (title_h - brand_font * 1.35) * 0.5;
-            self.text(
-                btxt_x,
-                btxt_y,
-                brand_font,
-                col(c.fg, 0.92),
-                FontFamily::Ui,
-                "Darky",
-                true,
-                None,
-            );
 
-            // Breeze-style circular window buttons. Breeze paints an 18-unit
-            // symbol inside a 20-unit square with a 1.01-unit pen: minimise is a
-            // downward chevron, maximise an upward chevron (a diamond when
-            // maximized) and close an X. Hover fills the 18-unit circle and knocks
-            // the glyph out in the title-bar colour; close turns Breeze red.
-            let ctrl_sz = (title_h - 6.0 * s).clamp(22.0 * s, 30.0 * s);
-            let ctrl_gap = 2.0 * s;
+            // Window controls match the desktop: KDE decorations paint their
+            // own Breeze/Vinyl vector buttons (Aurorae assets load as images),
+            // while GTK/GNOME desktops use the active icon theme. The 20-unit
+            // button, 4-unit gap and 4-unit edge margin match the Breeze/Vinyl
+            // titlebar metrics; hover paints the themed circle (red for close)
+            // and swaps in the knocked-out glyph.
+            let ctrl_sz = 20.0 * s;
+            let ctrl_gap = 4.0 * s;
             let controls_w = ctrl_sz * 3.0 + ctrl_gap * 2.0;
             let controls_x = ox
                 + if rtl {
-                    margin
+                    4.0 * s
                 } else {
-                    w - 8.0 * s - controls_w
+                    w - 4.0 * s - controls_w
                 };
             let ctrl_y = top + (title_h - ctrl_sz) * 0.5;
             let unit = ctrl_sz / 20.0;
             let stroke = 1.01 * unit;
             let maximized = self.ui.maximized;
+            let icon_flags = self.ui.window_icons;
             let msg = self.msg();
             let actions = [HitAction::WinMin, HitAction::WinMax, HitAction::WinClose];
             for (i, action) in actions.iter().enumerate() {
@@ -1050,6 +1299,28 @@ impl<'a> FrameBuilder<'a> {
                 if hovered {
                     self.tooltip_under(rect, label);
                 }
+                let (img_id, hover_id, has_icon) = match (i, maximized) {
+                    (0, _) => (
+                        WIN_MIN_ID,
+                        WIN_MIN_HOVER_ID,
+                        icon_flags & ICON_FLAG_MIN != 0,
+                    ),
+                    (1, true) => (
+                        WIN_RESTORE_ID,
+                        WIN_RESTORE_HOVER_ID,
+                        icon_flags & ICON_FLAG_RESTORE != 0,
+                    ),
+                    (1, false) => (
+                        WIN_MAX_ID,
+                        WIN_MAX_HOVER_ID,
+                        icon_flags & ICON_FLAG_MAX != 0,
+                    ),
+                    _ => (
+                        WIN_CLOSE_ID,
+                        WIN_CLOSE_HOVER_ID,
+                        icon_flags & ICON_FLAG_CLOSE != 0,
+                    ),
+                };
                 let (glyph, fill) = if hovered {
                     let fill = if is_close {
                         [218.0 / 255.0, 68.0 / 255.0, 83.0 / 255.0, 1.0]
@@ -1073,35 +1344,48 @@ impl<'a> FrameBuilder<'a> {
                         fill,
                     );
                 }
-                // Breeze's 0..18 symbol coordinates map onto the button centre.
-                let pt = |px: f32, py: f32| (cx + (px - 9.0) * unit, cy + (py - 9.0) * unit);
-                let mut seg = |a: (f32, f32), b: (f32, f32)| {
-                    let (x1, y1) = pt(a.0, a.1);
-                    let (x2, y2) = pt(b.0, b.1);
-                    self.line(x1, y1, x2, y2, stroke, glyph);
-                };
-                match i {
-                    0 => {
-                        seg((4.0, 7.0), (9.0, 12.0));
-                        seg((9.0, 12.0), (14.0, 7.0));
-                    }
-                    1 if maximized => {
-                        for (a, b) in [
-                            ((4.0, 9.0), (9.0, 4.0)),
-                            ((9.0, 4.0), (14.0, 9.0)),
-                            ((14.0, 9.0), (9.0, 14.0)),
-                            ((9.0, 14.0), (4.0, 9.0)),
-                        ] {
-                            seg(a, b);
+                if has_icon {
+                    self.scene.images.push(ImageDraw {
+                        image_id: if hovered { hover_id } else { img_id } as u64,
+                        x: rect.x,
+                        y: rect.y,
+                        w: rect.w,
+                        h: rect.h,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        alpha: 1.0,
+                        clip: [0.0, 0.0, self.layout.width, self.layout.height],
+                    });
+                } else {
+                    // Breeze's 0..18 symbol coordinates map onto the centre.
+                    let pt = |px: f32, py: f32| (cx + (px - 9.0) * unit, cy + (py - 9.0) * unit);
+                    let mut seg = |a: (f32, f32), b: (f32, f32)| {
+                        let (x1, y1) = pt(a.0, a.1);
+                        let (x2, y2) = pt(b.0, b.1);
+                        self.line(x1, y1, x2, y2, stroke, glyph);
+                    };
+                    match i {
+                        0 => {
+                            seg((4.0, 7.0), (9.0, 12.0));
+                            seg((9.0, 12.0), (14.0, 7.0));
                         }
-                    }
-                    1 => {
-                        seg((4.0, 11.0), (9.0, 6.0));
-                        seg((9.0, 6.0), (14.0, 11.0));
-                    }
-                    _ => {
-                        seg((5.0, 5.0), (13.0, 13.0));
-                        seg((13.0, 5.0), (5.0, 13.0));
+                        1 if maximized => {
+                            for (a, b) in [
+                                ((4.0, 9.0), (9.0, 4.0)),
+                                ((9.0, 4.0), (14.0, 9.0)),
+                                ((14.0, 9.0), (9.0, 14.0)),
+                                ((9.0, 14.0), (4.0, 9.0)),
+                            ] {
+                                seg(a, b);
+                            }
+                        }
+                        1 => {
+                            seg((4.0, 11.0), (9.0, 6.0));
+                            seg((9.0, 6.0), (14.0, 11.0));
+                        }
+                        _ => {
+                            seg((5.0, 5.0), (13.0, 13.0));
+                            seg((13.0, 5.0), (5.0, 13.0));
+                        }
                     }
                 }
                 self.register(rect, action.clone(), None);
@@ -1757,21 +2041,38 @@ impl<'a> FrameBuilder<'a> {
         let scroll = term.scroll_offset;
         let cursor = term.cursor_position();
         let cursor_color = term.theme_cursor();
-        let (sel_bg, sel_fg) = selection_colors(self.theme);
+        let (theme_sel_bg, theme_sel_fg) = selection_colors(self.theme);
+        let sel_bg = term.selection_bg.unwrap_or(theme_sel_bg);
+        let sel_fg = term.selection_fg.unwrap_or(theme_sel_fg);
 
-        // Kitty graphics placements.
-        let mut placements: Vec<_> = term.graphics.placements.iter().collect();
+        // Kitty graphics placements belong to the screen that created them.
+        let top_i64 = term.scrolled_lines as i64 - term.scroll_offset as i64;
+        let (placeholder_groups, placeholder_origins) =
+            collect_placeholders(term, top_i64, rows, scroll);
+        let mut placements: Vec<_> = term
+            .graphics
+            .placements
+            .iter()
+            .filter(|p| p.alt_screen == term.alt_active())
+            .collect();
         placements.sort_by_key(|p| p.z_index);
-        for placement in placements {
+        for placement in placements.iter().copied() {
+            if placement.virtual_placeholder {
+                continue;
+            }
             let Some(image) = term.graphics.images.get(&placement.image_id) else {
                 continue;
             };
             if image.width == 0 || image.height == 0 {
                 continue;
             }
-            let px = ox + placement.cell_x as f32 * cell_w + placement.x_offset as f32;
-            let top = term.scrolled_lines as i64 - term.scroll_offset as i64;
-            let row = placement.abs_row as i64 - top;
+            let Some((origin_row, origin_col)) =
+                resolve_placement_origin(placement, &placements, &placeholder_origins, 0)
+            else {
+                continue;
+            };
+            let px = ox + origin_col as f32 * cell_w + placement.x_offset as f32;
+            let row = origin_row - top_i64;
             let py = oy + row as f32 * cell_h + placement.y_offset as f32;
             let (dw, dh) = if placement.cols > 0 && placement.rows > 0 {
                 (
@@ -1820,21 +2121,136 @@ impl<'a> FrameBuilder<'a> {
             }
         }
 
+        // Kitty Unicode placeholders (`U+10EEEE` + combining diacritics) pair
+        // with virtual placements (`U=1`) and draw merged contiguous strips.
+        for ((image_id, placement_id), mut cells) in placeholder_groups {
+            let Some(image) = term.graphics.images.get(&image_id) else {
+                continue;
+            };
+            if image.width == 0 || image.height == 0 {
+                continue;
+            }
+            let virtual_placement = placements
+                .iter()
+                .copied()
+                .find(|p| {
+                    p.virtual_placeholder
+                        && p.image_id == image_id
+                        && p.placement_id == placement_id
+                })
+                .or_else(|| {
+                    if placement_id == 0 {
+                        placements.iter().copied().find(|p| {
+                            p.virtual_placeholder && p.image_id == image_id
+                        })
+                    } else {
+                        None
+                    }
+                });
+            let Some(vp) = virtual_placement else {
+                continue;
+            };
+            cells.sort_by_key(|(row, col, _)| (*row, *col));
+            let grid_cols = if vp.cols > 0 {
+                vp.cols
+            } else {
+                image.width.div_ceil(cell_w.max(1.0) as u32).max(1)
+            } as f32;
+            let grid_rows = if vp.rows > 0 {
+                vp.rows
+            } else {
+                image.height.div_ceil(cell_h.max(1.0) as u32).max(1)
+            } as f32;
+            let image_w = image.width as f32;
+            let image_h = image.height as f32;
+            let src_x0 = vp.src_x.min(image.width) as f32 / image_w;
+            let src_y0 = vp.src_y.min(image.height) as f32 / image_h;
+            let src_w = if vp.src_w == 0 {
+                image.width.saturating_sub(vp.src_x.min(image.width)) as f32 / image_w
+            } else {
+                vp.src_w
+                    .min(image.width.saturating_sub(vp.src_x.min(image.width)))
+                    as f32
+                    / image_w
+            };
+            let src_h = if vp.src_h == 0 {
+                image.height.saturating_sub(vp.src_y.min(image.height)) as f32 / image_h
+            } else {
+                vp.src_h
+                    .min(image.height.saturating_sub(vp.src_y.min(image.height)))
+                    as f32
+                    / image_h
+            };
+            let mut idx = 0usize;
+            while idx < cells.len() {
+                let (abs_row, start_col, start_info) = cells[idx];
+                let mut end = idx + 1;
+                while end < cells.len() {
+                    let (next_row, next_col, next_info) = cells[end];
+                    let (prev_row, prev_col, prev_info) = cells[end - 1];
+                    let contiguous = next_row == abs_row
+                        && next_row == prev_row
+                        && next_col == prev_col + 1
+                        && next_info.row == prev_info.row
+                        && next_info.col == prev_info.col + 1;
+                    if !contiguous {
+                        break;
+                    }
+                    end += 1;
+                }
+                let view_row = abs_row as i64 - top_i64;
+                let last_info = cells[end - 1].2;
+                let x = ox + start_col as f32 * cell_w;
+                let y = oy + view_row as f32 * cell_h;
+                let w = (end - idx) as f32 * cell_w;
+                let dst = Rect::new(x, y, w, cell_h);
+                if view_row >= 0 && view_row < rows as i64 && dst.intersects(&var_clip) {
+                    let u0 = src_x0 + (start_info.col as f32 / grid_cols) * src_w;
+                    let u1 = src_x0 + ((last_info.col + 1) as f32 / grid_cols) * src_w;
+                    let v0 = src_y0 + (start_info.row as f32 / grid_rows) * src_h;
+                    let v1 = src_y0 + ((last_info.row + 1) as f32 / grid_rows) * src_h;
+                    let draw = ImageDraw {
+                        image_id: ((tab_id as u64) << 32) | image.id as u64,
+                        x,
+                        y,
+                        w,
+                        h: cell_h,
+                        uv: [
+                            u0.min(u1).clamp(0.0, 1.0),
+                            v0.min(v1).clamp(0.0, 1.0),
+                            u0.max(u1).clamp(0.0, 1.0),
+                            v0.max(v1).clamp(0.0, 1.0),
+                        ],
+                        alpha: 1.0,
+                        clip: var_clip.tuple().into(),
+                    };
+                    if vp.z_index < 0 {
+                        self.scene.images_below.push(draw);
+                    } else {
+                        self.scene.images.push(draw);
+                    }
+                }
+                idx = end;
+            }
+        }
+
         let mut run: Option<TermRun> = None;
         let flush_run = |scene: &mut Scene,
                          run: &mut Option<TermRun>,
+                         draw_y: f32,
                          row_y: f32,
                          ox: f32,
-                         cell_w: f32,
+                         advance: f32,
                          font_px: f32,
-                         cell_h: f32,
-                         clip: Rect| {
+                         line_height: f32,
+                         clip: Rect,
+                         cell_h: f32| {
             let Some(run) = run.take() else { return };
             if run.text.is_empty() {
                 return;
             }
-            let x = ox + run.start as f32 * cell_w;
-            let w = run.end.saturating_sub(run.start).max(1) as f32 * cell_w;
+            let x = ox + run.start as f32 * advance;
+            let w = run.end.saturating_sub(run.start).max(1) as f32 * advance;
             // Glyphs from fallback fonts (Persian, CJK, emoji, Nerd Icons) do
             // not have a monospace advance equal to `cell_w`. Clip every
             // non-ASCII run to its own cells so one glyph can never shift the
@@ -1847,9 +2263,9 @@ impl<'a> FrameBuilder<'a> {
             let Some(clip_rect) = clip_rect else { return };
             scene.text(TextItem {
                 x,
-                y: row_y,
+                y: draw_y,
                 font_size: font_px,
-                line_height: cell_h,
+                line_height,
                 family: FontFamily::Mono,
                 spans: vec![TextSpan {
                     text: run.text,
@@ -1870,6 +2286,53 @@ impl<'a> FrameBuilder<'a> {
             let Some(line) = term.view_line(row, scroll) else {
                 continue;
             };
+            let row_rtl_mask: Vec<bool> = if line
+                .cells
+                .iter()
+                .take(cols)
+                .any(|cell| !cell.is_spacer() && is_rtl_char(cell.ch))
+            {
+                let cells: Vec<Option<char>> = (0..cols)
+                    .map(|idx| {
+                        line.cells.get(idx).and_then(|cell| {
+                            (!cell.is_spacer()).then_some(cell.ch)
+                        })
+                    })
+                    .collect();
+                rtl_run_mask(&cells)
+            } else {
+                Vec::new()
+            };
+            let doubled = line.size_attr != LineSize::Normal;
+            let advance = if doubled { cell_w * 2.0 } else { cell_w };
+            let glyph_px = if doubled { font_px * 2.0 } else { font_px };
+            let (draw_y, line_height, row_clip) = match line.size_attr {
+                LineSize::Normal | LineSize::DoubleWidth => {
+                    (row_y, cell_h, var_clip)
+                }
+                LineSize::DoubleHeightTop => {
+                    let Some(clip) = var_clip.intersect(&Rect::new(
+                        var_clip.x,
+                        row_y,
+                        var_clip.w,
+                        cell_h,
+                    )) else {
+                        continue;
+                    };
+                    (row_y, cell_h * 2.0, clip)
+                }
+                LineSize::DoubleHeightBottom => {
+                    let Some(clip) = var_clip.intersect(&Rect::new(
+                        var_clip.x,
+                        row_y,
+                        var_clip.w,
+                        cell_h,
+                    )) else {
+                        continue;
+                    };
+                    (row_y - cell_h, cell_h * 2.0, clip)
+                }
+            };
             for col_i in 0..cols {
                 let Some(cell) = line.cells.get(col_i) else {
                     break;
@@ -1878,11 +2341,20 @@ impl<'a> FrameBuilder<'a> {
                     continue;
                 }
                 let span = if cell.width >= 2 { 2 } else { 1 };
-                let x = ox + col_i as f32 * cell_w;
-                let cw = cell_w * span as f32;
+                let x = ox + col_i as f32 * advance;
+                let cw = advance * span as f32;
                 if x + cw <= var_clip.x || x >= var_clip.right() {
                     flush_run(
-                        self.scene, &mut run, row_y, ox, cell_w, font_px, cell_h, var_clip,
+                        self.scene,
+                        &mut run,
+                        draw_y,
+                        row_y,
+                        ox,
+                        advance,
+                        glyph_px,
+                        line_height,
+                        row_clip,
+                        cell_h,
                     );
                     continue;
                 }
@@ -1936,6 +2408,93 @@ impl<'a> FrameBuilder<'a> {
                     }
                 }
 
+                // Kitty OSC 66 scaled text: the origin cell draws its glyph
+                // run at the requested scale clipped to the multi-cell block.
+                if let Some(meta) = cell.scale_meta.as_deref() {
+                    if meta.is_origin {
+                        flush_run(
+                            self.scene,
+                            &mut run,
+                            draw_y,
+                            row_y,
+                            ox,
+                            advance,
+                            glyph_px,
+                            line_height,
+                            row_clip,
+                            cell_h,
+                        );
+                        let block_w = meta.span_cols.max(1) as f32 * advance;
+                        let block_h = meta.span_rows.max(1) as f32 * cell_h;
+                        let block = Rect::new(x, row_y, block_w, block_h);
+                        if let Some(clip_rect) = var_clip.intersect(&block) {
+                            if bg_rgb != c_bg {
+                                self.quad(
+                                    block.x,
+                                    block.y,
+                                    block.w,
+                                    block.h,
+                                    col(bg_rgb, 1.0),
+                                );
+                            }
+                            if !attrs.hidden {
+                                let factor = (meta.scale as f32 * meta.num as f32
+                                    / meta.den.max(1) as f32)
+                                    .max(1.0);
+                                let scaled_font = glyph_px * factor;
+                                let line_h = scaled_font * 1.35;
+                                let text_w =
+                                    self.measure_w(&meta.text, FontFamily::Mono, scaled_font);
+                                let tx = match meta.halign {
+                                    1 => block.x + (block.w - text_w) * 0.5,
+                                    2 => block.right() - text_w,
+                                    _ => block.x,
+                                };
+                                let ty = match meta.valign {
+                                    1 => block.y + (block.h - line_h) * 0.5,
+                                    2 => block.bottom() - line_h,
+                                    _ => block.y,
+                                };
+                                let text_color = col(fg_rgb, 1.0);
+                                self.scene.text(TextItem {
+                                    x: tx,
+                                    y: ty,
+                                    font_size: scaled_font,
+                                    line_height: line_h,
+                                    family: FontFamily::Mono,
+                                    spans: vec![TextSpan {
+                                        text: meta.text.clone(),
+                                        color: text_color,
+                                        bold: attrs.bold,
+                                        italic: attrs.italic,
+                                    }],
+                                    width: None,
+                                    clip: Some(clip_rect.tuple()),
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Kitty Unicode placeholder cells are painted by the virtual
+                // image pass above; never render the placeholder glyph itself.
+                if cell.ch == '\u{10EEEE}' {
+                    flush_run(
+                        self.scene,
+                        &mut run,
+                        draw_y,
+                        row_y,
+                        ox,
+                        advance,
+                        glyph_px,
+                        line_height,
+                        row_clip,
+                        cell_h,
+                    );
+                    continue;
+                }
+
                 // Decorations.
                 let deco_color = if cell.underline_color != Color::Default {
                     col(term.rgb_for(cell.underline_color), 1.0)
@@ -1971,17 +2530,18 @@ impl<'a> FrameBuilder<'a> {
                             self.quad(x, uy, dash.min(cw), thickness, deco_color);
                         }
                         UnderlineStyle::Curly => {
-                            let amp = (1.5 * s).max(1.0);
-                            let seg = (cw / 4.0).max(2.0);
-                            let mut dx = 0.0;
-                            let mut i = 0;
-                            while dx < cw && i < 4 {
-                                let w = seg.min(cw - dx);
-                                let dy = if i % 2 == 0 { 0.0 } else { -amp };
-                                self.quad(x + dx, uy + dy, w, thickness, deco_color);
-                                dx += seg;
-                                i += 1;
-                            }
+                            let amp = (1.2 * s).max(1.0);
+                            let thick = thickness.max(1.0);
+                            let bottom = row_y + cell_h - 1.0 * s;
+                            let band_h = amp * 2.0 + thick;
+                            self.push_quad(
+                                Quad::rect(x, bottom - band_h, cw, band_h, deco_color)
+                                    .procedural(
+                                        ProceduralKind::Undercurl,
+                                        undercurl_pattern(amp, thick),
+                                    )
+                                    .clipped(row_clip.tuple()),
+                            );
                         }
                         _ => self.quad(x, uy, cw, thickness, deco_color),
                     }
@@ -2004,15 +2564,42 @@ impl<'a> FrameBuilder<'a> {
                 // Text.
                 if attrs.hidden {
                     flush_run(
-                        self.scene, &mut run, row_y, ox, cell_w, font_px, cell_h, var_clip,
+                        self.scene,
+                        &mut run,
+                        draw_y,
+                        row_y,
+                        ox,
+                        advance,
+                        glyph_px,
+                        line_height,
+                        row_clip,
+                        cell_h,
                     );
                     continue;
                 }
                 let ch = cell.ch;
                 let is_blank = ch == ' ' && cell.extra.is_none();
                 if is_blank {
+                    if row_rtl_mask.get(col_i).copied().unwrap_or(false) {
+                        if let Some(prev) = &mut run {
+                            if prev.kind == RunKind::Rtl {
+                                prev.text.push(' ');
+                                prev.end = col_i + span;
+                                continue;
+                            }
+                        }
+                    }
                     flush_run(
-                        self.scene, &mut run, row_y, ox, cell_w, font_px, cell_h, var_clip,
+                        self.scene,
+                        &mut run,
+                        draw_y,
+                        row_y,
+                        ox,
+                        advance,
+                        glyph_px,
+                        line_height,
+                        row_clip,
+                        cell_h,
                     );
                     continue;
                 }
@@ -2030,6 +2617,29 @@ impl<'a> FrameBuilder<'a> {
                 if cursor_here && self.blink_on {
                     text_color = col(c_bg, 1.0);
                 }
+                if cell.extra.is_none() {
+                    if let Some(shape) = procedural_glyph(ch) {
+                        flush_run(
+                            self.scene,
+                            &mut run,
+                            draw_y,
+                            row_y,
+                            ox,
+                            advance,
+                            glyph_px,
+                            line_height,
+                            row_clip,
+                            cell_h,
+                        );
+                        let line = (1.0 * s).max(1.0);
+                        self.push_quad(
+                            Quad::rect(x, row_y, cw, cell_h, text_color)
+                                .procedural(shape.kind, shape.pattern(line))
+                                .clipped(row_clip.tuple()),
+                        );
+                        continue;
+                    }
+                }
                 let bold = attrs.bold;
                 let italic = attrs.italic;
                 let mut glyph = String::new();
@@ -2040,8 +2650,12 @@ impl<'a> FrameBuilder<'a> {
                 // ASCII rows shape as one run (fast path). Everything else is
                 // laid out against its own cell: right-to-left scripts keep
                 // their bidi order, wide/emoji/icon glyphs cannot push their
-                // neighbours out of the grid.
-                let kind = if cell.extra.is_some() || !ch.is_ascii() {
+                // neighbours out of the grid. Cells inside a line-level RTL
+                // run (including spaces, punctuation and digits between RTL
+                // words) join that run so cosmic-text reorders the phrase.
+                let kind = if row_rtl_mask.get(col_i).copied().unwrap_or(false) {
+                    RunKind::Rtl
+                } else if cell.extra.is_some() || !ch.is_ascii() {
                     if is_rtl_char(ch) {
                         RunKind::Rtl
                     } else {
@@ -2062,7 +2676,16 @@ impl<'a> FrameBuilder<'a> {
                 };
                 if !same {
                     flush_run(
-                        self.scene, &mut run, row_y, ox, cell_w, font_px, cell_h, var_clip,
+                        self.scene,
+                        &mut run,
+                        draw_y,
+                        row_y,
+                        ox,
+                        advance,
+                        glyph_px,
+                        line_height,
+                        row_clip,
+                        cell_h,
                     );
                     run = Some(TermRun {
                         start: col_i,
@@ -2079,7 +2702,16 @@ impl<'a> FrameBuilder<'a> {
                 }
             }
             flush_run(
-                self.scene, &mut run, row_y, ox, cell_w, font_px, cell_h, var_clip,
+                self.scene,
+                &mut run,
+                draw_y,
+                row_y,
+                ox,
+                advance,
+                glyph_px,
+                line_height,
+                row_clip,
+                cell_h,
             );
         }
 
@@ -2151,6 +2783,7 @@ impl<'a> FrameBuilder<'a> {
         if !self.layout.mobile
             || self.ui.settings_open
             || self.overlays.paste_confirm
+            || self.overlays.clipboard_read_confirm
             || self.overlays.palette.is_some()
         {
             return;
@@ -2463,7 +3096,15 @@ impl<'a> FrameBuilder<'a> {
         let btn_pad = 5.0 * s;
         let case_w = self.measure_w("Aa", FontFamily::Ui, small) + btn_pad * 2.0;
         let regex_w = self.measure_w(".*", FontFamily::Ui, small) + btn_pad * 2.0;
+        let nav_w = self.measure_w("↑", FontFamily::Ui, small).max(self.measure_w("↓", FontFamily::Ui, small)) + btn_pad * 2.0;
+        let close_w = self.measure_w("×", FontFamily::Ui, small) + btn_pad * 2.0;
         let mut right = x + w - pad;
+        let close_rect = Rect::new(right - close_w, y + 4.0 * s, close_w, btn_h);
+        right = close_rect.x - 3.0 * s;
+        let next_rect = Rect::new(right - nav_w, y + 4.0 * s, nav_w, btn_h);
+        right = next_rect.x - 3.0 * s;
+        let prev_rect = Rect::new(right - nav_w, y + 4.0 * s, nav_w, btn_h);
+        right = prev_rect.x - 6.0 * s;
         if counter_w > 0.0 {
             right -= counter_w;
             self.text(
@@ -2495,6 +3136,9 @@ impl<'a> FrameBuilder<'a> {
         for (rect, label, active, action) in [
             (case_rect, "Aa", case_sensitive, HitAction::SearchCase),
             (regex_rect, ".*", regex, HitAction::SearchRegex),
+            (prev_rect, "↑", false, HitAction::SearchPrev),
+            (next_rect, "↓", false, HitAction::SearchNext),
+            (close_rect, "×", false, HitAction::SearchClose),
         ] {
             if active || self.hovered(&rect) {
                 self.rounded(
@@ -2752,6 +3396,270 @@ impl<'a> FrameBuilder<'a> {
             clip,
         );
         self.register(cancel_rect, HitAction::PasteCancel, None);
+    }
+
+    fn draw_clipboard_read_modal(&mut self) {
+        let s = self.s();
+        let area = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
+        self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.45]);
+        let w = (430.0 * s).min((self.layout.width - 28.0 * s).max(200.0));
+        let h = 176.0 * s;
+        let x = (self.layout.width - w) * 0.5;
+        let y = (self.layout.height - h) * 0.5;
+        self.bordered(
+            x,
+            y,
+            w,
+            h,
+            12.0 * s,
+            col(self.colors.panel_bg, 0.99),
+            1.0 * s,
+            self.colors.control_border,
+        );
+        let pad = 18.0 * s;
+        let clip = Some((x + pad, y, x + w - pad, y + h));
+        let msg = self.msg();
+        self.text(
+            x + pad,
+            y + 16.0 * s,
+            15.0 * s,
+            col(self.colors.fg, 0.98),
+            FontFamily::Ui,
+            msg.clipboard_read_title,
+            true,
+            clip,
+        );
+        self.text(
+            x + pad,
+            y + 44.0 * s,
+            12.5 * s,
+            self.colors.muted,
+            FontFamily::Ui,
+            msg.clipboard_read_line1,
+            false,
+            clip,
+        );
+        self.text(
+            x + pad,
+            y + 62.0 * s,
+            12.5 * s,
+            self.colors.muted,
+            FontFamily::Ui,
+            msg.clipboard_read_line2,
+            false,
+            clip,
+        );
+        let btn_w = (w - 2.0 * pad - 10.0 * s) * 0.5;
+        let btn_h = 34.0 * s;
+        let btn_y = y + h - btn_h - 16.0 * s;
+        let confirm_rect = Rect::new(x + pad, btn_y, btn_w, btn_h);
+        let cancel_rect = Rect::new(x + pad + btn_w + 10.0 * s, btn_y, btn_w, btn_h);
+        let hover_confirm = self.hovered(&confirm_rect);
+        self.rounded(
+            confirm_rect.x,
+            confirm_rect.y,
+            confirm_rect.w,
+            confirm_rect.h,
+            8.0 * s,
+            if hover_confirm {
+                self.colors.accent_bg
+            } else {
+                self.colors.control_bg
+            },
+        );
+        self.text(
+            confirm_rect.x + 12.0 * s,
+            confirm_rect.y + (btn_h - 13.0 * s * 1.35) * 0.5,
+            12.5 * s,
+            col(self.colors.fg, 0.98),
+            FontFamily::Ui,
+            msg.clipboard_read_confirm,
+            false,
+            clip,
+        );
+        self.register(confirm_rect, HitAction::ClipboardReadConfirm, None);
+        let hover_cancel = self.hovered(&cancel_rect);
+        self.rounded(
+            cancel_rect.x,
+            cancel_rect.y,
+            cancel_rect.w,
+            cancel_rect.h,
+            8.0 * s,
+            if hover_cancel {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            },
+        );
+        self.text(
+            cancel_rect.x + 12.0 * s,
+            cancel_rect.y + (btn_h - 13.0 * s * 1.35) * 0.5,
+            12.5 * s,
+            col(self.colors.fg, 0.96),
+            FontFamily::Ui,
+            msg.clipboard_read_cancel,
+            false,
+            clip,
+        );
+        self.register(cancel_rect, HitAction::ClipboardReadCancel, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_toggle_row(
+        &mut self,
+        y: f32,
+        inner_x: f32,
+        inner_w: f32,
+        label_x: f32,
+        rtl: bool,
+        label: &str,
+        on: bool,
+        action: HitAction,
+        clip: Rect,
+        row_h: f32,
+    ) {
+        let s = self.s();
+        let body_size = 11.5 * s;
+        let small_size = 9.5 * s;
+        let fg = col(self.colors.fg, 1.0);
+        let accent = self.colors.accent;
+        let rect = Rect::new(inner_x, y, inner_w, row_h);
+        if self.hovered(&rect) {
+            self.rounded(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                7.0 * s,
+                self.colors.control_bg_hover,
+            );
+        }
+        self.row_label(
+            y,
+            label_x,
+            rtl,
+            label,
+            body_size,
+            fg,
+            small_size,
+            clip,
+            row_h,
+        );
+        let sw_w = 36.0 * s;
+        let sw_h = 20.0 * s;
+        let sw_x = if rtl {
+            inner_x
+        } else {
+            inner_x + inner_w - sw_w
+        };
+        let sw_y = y + (row_h - sw_h) * 0.5;
+        let sw_bg = if on {
+            col(accent, 0.85)
+        } else {
+            self.colors.control_bg
+        };
+        self.bordered(
+            sw_x,
+            sw_y,
+            sw_w,
+            sw_h,
+            10.0 * s,
+            sw_bg,
+            1.0 * s,
+            if on {
+                col(accent, 0.9)
+            } else {
+                self.colors.control_border
+            },
+        );
+        let knob = 14.0 * s;
+        let knob_x = if on {
+            sw_x + sw_w - knob - 3.0 * s
+        } else {
+            sw_x + 3.0 * s
+        };
+        self.rounded(
+            knob_x,
+            sw_y + 3.0 * s,
+            knob,
+            knob,
+            knob * 0.5,
+            col([255, 255, 255], 0.95),
+        );
+        self.register(rect, action, Some(clip));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cycle_row(
+        &mut self,
+        y: f32,
+        inner_x: f32,
+        inner_w: f32,
+        label_x: f32,
+        rtl: bool,
+        label: &str,
+        value: &str,
+        action: HitAction,
+        clip: Rect,
+        row_h: f32,
+    ) {
+        let s = self.s();
+        let body_size = 11.5 * s;
+        let small_size = 9.5 * s;
+        let fg = col(self.colors.fg, 1.0);
+        let rect = Rect::new(inner_x, y, inner_w, row_h);
+        if self.hovered(&rect) {
+            self.rounded(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                7.0 * s,
+                self.colors.control_bg_hover,
+            );
+        }
+        self.row_label(
+            y,
+            label_x,
+            rtl,
+            label,
+            body_size,
+            fg,
+            small_size,
+            clip,
+            row_h,
+        );
+        let pill_w = 68.0 * s;
+        let pill_h = 22.0 * s;
+        let pill_x = if rtl {
+            inner_x
+        } else {
+            inner_x + inner_w - pill_w
+        };
+        let pill_y = y + (row_h - pill_h) * 0.5;
+        let pill = Rect::new(pill_x, pill_y, pill_w, pill_h);
+        self.bordered(
+            pill.x,
+            pill.y,
+            pill.w,
+            pill.h,
+            8.0 * s,
+            self.colors.control_bg,
+            1.0 * s,
+            self.colors.control_border,
+        );
+        let shown = self.elide(value, FontFamily::Ui, 10.0 * s, (pill_w - 10.0 * s).max(8.0));
+        self.text_aligned(
+            pill,
+            &shown,
+            10.0 * s,
+            fg,
+            FontFamily::Ui,
+            false,
+            Align::Center,
+            Some(clip.tuple()),
+        );
+        self.register(rect, action, Some(clip));
     }
 
     fn draw_settings(&mut self, panel: Rect) {
@@ -3024,6 +3932,38 @@ impl<'a> FrameBuilder<'a> {
             clip,
             panel,
         );
+        if !self.ui.transparent {
+            let hint = self.elide(msg.opacity_unavailable, FontFamily::Ui, small_size, inner_w);
+            let hint_w = self.measure_w(&hint, FontFamily::Ui, small_size);
+            let hint_x = if rtl { label_x - hint_w } else { inner_x };
+            self.text(
+                hint_x,
+                y - 6.0 * s,
+                small_size,
+                muted,
+                FontFamily::Ui,
+                &hint,
+                false,
+                Some(clip.tuple()),
+            );
+            y += small_size * 1.35 + 4.0 * s;
+        }
+        if !self.config.background_image.trim().is_empty() {
+            let blur = self.config.background_blur.clamp(0.0, 1.0);
+            self.slider(
+                &mut y,
+                inner_x,
+                inner_w,
+                label_x,
+                rtl,
+                msg.background_blur,
+                &fmt_percent(lang, blur),
+                SliderKind::BackgroundBlur,
+                blur,
+                clip,
+                panel,
+            );
+        }
         y = self.section_divider(y, 10.0 * s, inner_x, inner_w, s);
 
         // ── Typography ──────────────────────────────
@@ -3134,6 +4074,152 @@ impl<'a> FrameBuilder<'a> {
             clip,
             panel,
         );
+        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
+
+        // ── Terminal behaviour ──────────────────────
+        self.section_heading(
+            y,
+            label_x,
+            inner_w,
+            rtl,
+            msg.terminal_section,
+            heading_size,
+            clip,
+        );
+        y += 18.0 * s;
+        let row_h = 32.0 * s;
+        self.row_label(
+            y,
+            label_x,
+            rtl,
+            msg.cursor_style,
+            body_size,
+            fg,
+            small_size,
+            clip,
+            row_h,
+        );
+        y += row_h;
+        let style_gap = 4.0 * s;
+        let style_w = (inner_w - style_gap * 2.0) / 3.0;
+        let style_h = 30.0 * s;
+        for (idx, (id, label)) in [
+            ("block", msg.cursor_block),
+            ("bar", msg.cursor_bar),
+            ("underline", msg.cursor_underline),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let bx = if rtl {
+                inner_x + inner_w - (idx as f32 + 1.0) * style_w - idx as f32 * style_gap
+            } else {
+                inner_x + idx as f32 * (style_w + style_gap)
+            };
+            let rect = Rect::new(bx, y, style_w, style_h);
+            let active = self.config.cursor_style == *id;
+            let hovered = self.hovered(&rect);
+            let bg = if active {
+                col(accent, 0.16)
+            } else if hovered {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            };
+            let border = if active {
+                col(accent, 0.55)
+            } else {
+                self.colors.control_border
+            };
+            self.bordered(rect.x, rect.y, rect.w, rect.h, 7.0 * s, bg, 1.0 * s, border);
+            let shown = self.elide(label, FontFamily::Ui, 10.0 * s, (style_w - 8.0 * s).max(10.0));
+            self.text_aligned(
+                rect,
+                &shown,
+                10.0 * s,
+                if active { col(accent, 1.0) } else { fg },
+                FontFamily::Ui,
+                active,
+                Align::Center,
+                Some(clip.tuple()),
+            );
+            self.register(
+                rect,
+                HitAction::CursorStyle((*id).to_string()),
+                Some(clip),
+            );
+        }
+        y += style_h + 8.0 * s;
+        self.draw_toggle_row(
+            y,
+            inner_x,
+            inner_w,
+            label_x,
+            rtl,
+            msg.cursor_blink,
+            self.config.cursor_blink,
+            HitAction::CursorBlinkToggle,
+            clip,
+            row_h,
+        );
+        y += row_h + 2.0 * s;
+        self.draw_toggle_row(
+            y,
+            inner_x,
+            inner_w,
+            label_x,
+            rtl,
+            msg.close_on_exit,
+            self.config.close_on_exit,
+            HitAction::CloseOnExitToggle,
+            clip,
+            row_h,
+        );
+        y += row_h + 2.0 * s;
+        self.draw_toggle_row(
+            y,
+            inner_x,
+            inner_w,
+            label_x,
+            rtl,
+            msg.confirm_paste,
+            self.config.confirm_paste,
+            HitAction::ConfirmPasteToggle,
+            clip,
+            row_h,
+        );
+        y += row_h + 2.0 * s;
+        self.draw_toggle_row(
+            y,
+            inner_x,
+            inner_w,
+            label_x,
+            rtl,
+            msg.allow_osc52,
+            self.config.allow_osc52,
+            HitAction::AllowOsc52Toggle,
+            clip,
+            row_h,
+        );
+        y += row_h + 8.0 * s;
+        let policy_label = match self.config.osc52_read_policy.as_str() {
+            "ask" => msg.osc52_read_ask,
+            "on" => msg.osc52_read_on,
+            _ => msg.osc52_read_off,
+        };
+        self.draw_cycle_row(
+            y,
+            inner_x,
+            inner_w,
+            label_x,
+            rtl,
+            msg.osc52_read_policy,
+            policy_label,
+            HitAction::Osc52ReadPolicyToggle,
+            clip,
+            row_h,
+        );
+        y += row_h + 8.0 * s;
         y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
 
         // ── Shell selector ──────────────────────────
@@ -3346,6 +4432,69 @@ impl<'a> FrameBuilder<'a> {
         );
         y += small_size * 1.35 + 12.0 * s;
         y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
+
+        // ── Android background survival guide ───────
+        #[cfg(target_os = "android")]
+        {
+            self.section_heading(
+                y,
+                label_x,
+                inner_w,
+                rtl,
+                msg.android_section,
+                heading_size,
+                clip,
+            );
+            y += 18.0 * s;
+            let guide_rect = Rect::new(inner_x, y, inner_w, 34.0 * s);
+            let guide_hover = self.hovered(&guide_rect);
+            self.bordered(
+                guide_rect.x,
+                guide_rect.y,
+                guide_rect.w,
+                guide_rect.h,
+                9.0 * s,
+                if guide_hover {
+                    self.colors.control_bg_hover
+                } else {
+                    self.colors.control_bg
+                },
+                1.0 * s,
+                if guide_hover {
+                    col(accent, 0.4)
+                } else {
+                    self.colors.control_border
+                },
+            );
+            let guide_shown = self.elide(msg.android_guide_open, FontFamily::Ui, 11.5 * s, inner_w - 20.0 * s);
+            self.text_aligned(
+                guide_rect,
+                &guide_shown,
+                11.5 * s,
+                fg,
+                FontFamily::Ui,
+                false,
+                Align::Center,
+                Some(clip.tuple()),
+            );
+            self.register(guide_rect, HitAction::AndroidGuide, Some(clip));
+            y += 34.0 * s + 6.0 * s;
+            let guide_hint = self.elide(msg.android_guide_hint, FontFamily::Ui, small_size, inner_w);
+            let guide_hint_w = self.measure_w(&guide_hint, FontFamily::Ui, small_size);
+            let guide_hint_x = if rtl { label_x - guide_hint_w } else { inner_x };
+            self.text(
+                guide_hint_x,
+                y,
+                small_size,
+                muted,
+                FontFamily::Ui,
+                &guide_hint,
+                false,
+                Some(clip.tuple()),
+            );
+            y += small_size * 1.35 + 12.0 * s;
+            y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
+        }
 
         // Reset button.
         let reset_rect = Rect::new(inner_x, y, inner_w, 34.0 * s);
@@ -3799,6 +4948,166 @@ impl<'a> FrameBuilder<'a> {
         self.quad_clip = None;
     }
 
+    fn draw_dialog_button(&mut self, rect: Rect, label: &str, primary: bool, action: HitAction) {
+        let s = self.s();
+        let hovered = self.hovered(&rect);
+        let (bg, border, fg) = if primary {
+            (
+                col(self.colors.accent, if hovered { 0.30 } else { 0.18 }),
+                col(self.colors.accent, 0.6),
+                col(self.colors.accent, 1.0),
+            )
+        } else {
+            (
+                if hovered {
+                    self.colors.control_bg_hover
+                } else {
+                    self.colors.control_bg
+                },
+                self.colors.control_border,
+                col(self.colors.fg, 0.96),
+            )
+        };
+        self.bordered(rect.x, rect.y, rect.w, rect.h, 9.0 * s, bg, 1.0 * s, border);
+        let shown = self.elide(label, FontFamily::Ui, 11.5 * s, (rect.w - 12.0 * s).max(10.0));
+        self.text_aligned(
+            rect,
+            &shown,
+            11.5 * s,
+            fg,
+            FontFamily::Ui,
+            primary,
+            Align::Center,
+            None,
+        );
+        self.register(rect, action, None);
+    }
+
+    fn draw_android_help_modal(&mut self, full: Rect) {
+        let s = self.s();
+        let c = self.colors;
+        let msg = self.msg();
+        let rtl = self.layout.rtl;
+        self.quad_clip = None;
+        self.quad(full.x, full.y, full.w, full.h, [0.0, 0.0, 0.0, 0.46]);
+        self.register(full, HitAction::Noop, None);
+
+        let pad = 18.0 * s;
+        let card_w = (440.0 * s).min((full.w - 24.0 * s).max(180.0));
+        let content_w = (card_w - 2.0 * pad).max(60.0);
+        let title_size = 15.0 * s;
+        let body_size = 11.0 * s;
+        let line_h = body_size * 1.35;
+        let paragraph_gap = 6.0 * s;
+        let btn_h = 34.0 * s;
+        let btn_gap = 8.0 * s;
+
+        let intro = self.wrap_text(msg.android_guide_intro, FontFamily::Ui, body_size, content_w);
+        let step1 = self.wrap_text(msg.android_guide_battery, FontFamily::Ui, body_size, content_w);
+        let step2 = self.wrap_text(msg.android_guide_phantom, FontFamily::Ui, body_size, content_w);
+        let step3 =
+            self.wrap_text(msg.android_guide_notifications, FontFamily::Ui, body_size, content_w);
+        let mut content_h = 28.0 * s;
+        for lines in [&intro, &step1, &step2, &step3] {
+            content_h += lines.len() as f32 * line_h + paragraph_gap;
+        }
+        let buttons_h = btn_h * 2.0 + btn_gap;
+        let card_h = (pad + content_h + buttons_h + pad).min(full.h - 16.0 * s);
+        let card = Rect::new(
+            full.center_x() - card_w * 0.5,
+            full.center_y() - card_h * 0.5,
+            card_w,
+            card_h,
+        );
+        let card_bg = mix_rgb(c.panel_bg, [0, 0, 0], 0.12);
+        self.bordered(
+            card.x,
+            card.y,
+            card.w,
+            card.h,
+            14.0 * s,
+            col(card_bg, 1.0),
+            1.0 * s,
+            col(c.fg, 0.14),
+        );
+        self.register(card, HitAction::Noop, None);
+
+        let content_x = card.x + pad;
+        let content_clip = Some((
+            card.x + 4.0 * s,
+            card.y,
+            card.right() - 4.0 * s,
+            card.bottom() - pad - buttons_h,
+        ));
+        let align = if rtl { Align::End } else { Align::Start };
+        let mut y = card.y + pad;
+        self.text_aligned(
+            Rect::new(content_x, y, content_w, 24.0 * s),
+            msg.android_guide_title,
+            title_size,
+            col(c.fg, 1.0),
+            FontFamily::Ui,
+            true,
+            align,
+            content_clip,
+        );
+        y += 28.0 * s;
+        for (lines, color) in [
+            (&intro, col(c.fg, 0.82)),
+            (&step1, col(c.fg, 0.96)),
+            (&step2, col(c.fg, 0.96)),
+            (&step3, col(c.fg, 0.96)),
+        ] {
+            for line in lines {
+                self.text_aligned(
+                    Rect::new(content_x, y, content_w, line_h),
+                    line,
+                    body_size,
+                    color,
+                    FontFamily::Ui,
+                    false,
+                    align,
+                    content_clip,
+                );
+                y += line_h;
+            }
+            y += paragraph_gap;
+        }
+
+        let btn_w = (content_w - btn_gap) * 0.5;
+        let (start_x, end_x) = if rtl {
+            (content_x + btn_w + btn_gap, content_x)
+        } else {
+            (content_x, content_x + btn_w + btn_gap)
+        };
+        let row1_y = card.bottom() - pad - buttons_h;
+        let row2_y = row1_y + btn_h + btn_gap;
+        self.draw_dialog_button(
+            Rect::new(start_x, row1_y, btn_w, btn_h),
+            msg.android_guide_app_settings,
+            false,
+            HitAction::AndroidOpenAppSettings,
+        );
+        self.draw_dialog_button(
+            Rect::new(end_x, row1_y, btn_w, btn_h),
+            msg.android_guide_dev_options,
+            false,
+            HitAction::AndroidOpenDeveloperSettings,
+        );
+        self.draw_dialog_button(
+            Rect::new(start_x, row2_y, btn_w, btn_h),
+            msg.android_guide_allow_notifications,
+            true,
+            HitAction::AndroidAllowNotifications,
+        );
+        self.draw_dialog_button(
+            Rect::new(end_x, row2_y, btn_w, btn_h),
+            msg.android_guide_close,
+            false,
+            HitAction::AndroidGuideClose,
+        );
+    }
+
     fn draw_shell_modal(&mut self, full: Rect) {
         let pending = self.ui.shell_pending.clone();
         let installing_id = self.ui.shell_installing.clone();
@@ -4106,6 +5415,12 @@ impl<'a> FrameBuilder<'a> {
         _panel: Rect,
     ) {
         let s = self.s();
+        let disabled = matches!(kind, SliderKind::Opacity) && !self.ui.transparent;
+        let label_color = if disabled {
+            col(self.colors.fg, 0.42)
+        } else {
+            col(self.colors.fg, 0.92)
+        };
         let size = 11.5 * s;
         let label_w = self.measure_w(label, FontFamily::Ui, size);
         let val_w = self.measure_w(value_text, FontFamily::Ui, size);
@@ -4115,7 +5430,7 @@ impl<'a> FrameBuilder<'a> {
                 label_x - label_w,
                 ly,
                 size,
-                col(self.colors.fg, 0.92),
+                label_color,
                 FontFamily::Ui,
                 label,
                 false,
@@ -4136,7 +5451,7 @@ impl<'a> FrameBuilder<'a> {
                 label_x,
                 ly,
                 size,
-                col(self.colors.fg, 0.92),
+                label_color,
                 FontFamily::Ui,
                 label,
                 false,
@@ -4174,7 +5489,11 @@ impl<'a> FrameBuilder<'a> {
             fill_w.min(track.w),
             track.h,
             2.0 * s,
-            col(self.colors.accent, 0.95),
+            if disabled {
+                col(self.colors.accent, 0.3)
+            } else {
+                col(self.colors.accent, 0.95)
+            },
         );
         let knob_size = 12.0 * s;
         let knob_x = (track.x + track.w * t - knob_size * 0.5).clamp(
@@ -4188,9 +5507,15 @@ impl<'a> FrameBuilder<'a> {
             knob_size,
             knob_size,
             knob_size * 0.5,
-            col(self.colors.fg, 1.0),
+            if disabled {
+                col(self.colors.fg, 0.4)
+            } else {
+                col(self.colors.fg, 1.0)
+            },
         );
-        self.register(full_track, HitAction::Slider(kind), Some(clip));
+        if !disabled {
+            self.register(full_track, HitAction::Slider(kind), Some(clip));
+        }
         *y += 42.0 * s;
     }
 }
@@ -4215,6 +5540,65 @@ fn block_cursor_cell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cell_line(text: &str, cols: usize) -> Vec<Option<char>> {
+        text.chars()
+            .map(Some)
+            .chain(std::iter::repeat_n(Some(' '), cols.saturating_sub(text.chars().count())))
+            .take(cols)
+            .collect()
+    }
+
+    #[test]
+    fn bidi_mask_groups_rtl_words_spaces_and_punctuation() {
+        let line = cell_line("سلام دنیا!", 20);
+        let mask = rtl_run_mask(&line);
+        // The whole phrase including the internal space and trailing `!`
+        // shapes as one RTL run.
+        assert!(mask[..10].iter().all(|in_run| *in_run));
+        // Trailing blank grid cells stay out of the run.
+        assert!(mask[10..].iter().all(|in_run| !*in_run));
+    }
+
+    #[test]
+    fn bidi_mask_keeps_ltr_prefix_separate_and_includes_neutral_wrapping() {
+        let line = cell_line("user سلام!", 16);
+        let mask = rtl_run_mask(&line);
+        assert!(mask[..5].iter().all(|in_run| !*in_run));
+        assert!(mask[5..10].iter().all(|in_run| *in_run));
+        assert!(mask[10..].iter().all(|in_run| !*in_run));
+
+        let wrapped = cell_line("(سلام)", 8);
+        let mask = rtl_run_mask(&wrapped);
+        assert!(mask[..6].iter().all(|in_run| *in_run));
+        assert!(mask[6..].iter().all(|in_run| !*in_run));
+
+        let ascii = cell_line("plain text", 12);
+        assert!(rtl_run_mask(&ascii).iter().all(|in_run| !*in_run));
+    }
+
+    #[test]
+    fn bidi_mask_handles_mixed_digits_and_hidden_spacers() {
+        let line = vec![
+            Some('س'),
+            Some('ا'),
+            Some('ل'),
+            Some(' '),
+            Some('1'),
+            Some('4'),
+            Some('0'),
+            Some('4'),
+            Some('!'),
+            Some(' '),
+            Some(' '),
+            None,
+        ];
+        let mask = rtl_run_mask(&line);
+        assert!(mask[..9].iter().all(|in_run| *in_run));
+        assert!(!mask[9]);
+        assert!(!mask[10]);
+        assert!(!mask[11]);
+    }
 
     #[test]
     fn terminal_layout_metrics_snap_to_physical_pixels() {
@@ -4260,6 +5644,17 @@ mod tests {
         assert_eq!(panel.expect("panel").x, 0.0);
         assert_eq!(term.x, 0.0);
         assert_eq!(term.w, 640.0);
+    }
+
+    #[test]
+    fn titlebar_logo_is_large_and_wordmark_free() {
+        let logo = titlebar_logo_rect(0.0, 980.0, 0.0, 34.0, 10.0, 1.0, false);
+        assert_eq!(logo.w, 28.0);
+        assert_eq!(logo.h, 28.0);
+        assert_eq!(logo.x, 10.0);
+        assert_eq!(logo.y, 3.0);
+        let rtl = titlebar_logo_rect(0.0, 980.0, 0.0, 34.0, 10.0, 1.0, true);
+        assert_eq!(rtl.x + rtl.w, 970.0);
     }
 
     #[test]
@@ -4332,5 +5727,94 @@ mod tests {
             (2, 1),
             CursorShape::Block
         ));
+    }
+
+    fn test_placement(
+        image_id: u32,
+        placement_id: u32,
+        cell_x: usize,
+        abs_row: u64,
+        parent: (u32, u32),
+        rel_col: i32,
+        rel_row: i32,
+        virtual_placeholder: bool,
+    ) -> darky_term::Placement {
+        darky_term::Placement {
+            image_id,
+            placement_id,
+            cell_x,
+            cell_y: 0,
+            abs_row,
+            x_offset: 0,
+            y_offset: 0,
+            cols: 1,
+            rows: 1,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            z_index: 0,
+            cursor_moved: false,
+            alt_screen: false,
+            parent_image_id: parent.0,
+            parent_placement_id: parent.1,
+            rel_col_offset: rel_col,
+            rel_row_offset: rel_row,
+            virtual_placeholder,
+        }
+    }
+
+    #[test]
+    fn relative_placement_origins_chain_and_support_virtual_parents() {
+        let base = test_placement(1, 1, 5, 10, (0, 0), 0, 0, false);
+        let child = test_placement(2, 2, 0, 0, (1, 1), 2, 3, false);
+        let grandchild = test_placement(3, 3, 0, 0, (2, 2), -1, 1, false);
+        let placements = vec![&base, &child, &grandchild];
+        let origins = HashMap::new();
+        assert_eq!(
+            resolve_placement_origin(&base, &placements, &origins, 0),
+            Some((10, 5))
+        );
+        assert_eq!(
+            resolve_placement_origin(&child, &placements, &origins, 0),
+            Some((13, 7))
+        );
+        assert_eq!(
+            resolve_placement_origin(&grandchild, &placements, &origins, 0),
+            Some((14, 6))
+        );
+
+        let virtual_parent = test_placement(4, 4, 9, 99, (0, 0), 0, 0, true);
+        let virtual_child = test_placement(5, 5, 0, 0, (4, 4), 1, 2, false);
+        let placements = vec![&virtual_parent, &virtual_child];
+        let mut origins = HashMap::new();
+        origins.insert((4, 4), (20, 2));
+        assert_eq!(
+            resolve_placement_origin(&virtual_child, &placements, &origins, 0),
+            Some((22, 3))
+        );
+
+        let orphan = test_placement(6, 6, 0, 0, (1, 9), 0, 0, false);
+        let placements = vec![&base, &orphan];
+        assert_eq!(
+            resolve_placement_origin(&orphan, &placements, &HashMap::new(), 0),
+            None
+        );
+    }
+
+    #[test]
+    fn collect_placeholders_decodes_and_inherits_diacritics() {
+        let mut term = Terminal::new(8, 4, 10);
+        term.feed(b"\x1b[38;5;77;58;5;5m");
+        term.feed("\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}".as_bytes());
+        term.feed(b"\x1b[0m");
+        let (groups, origins) = collect_placeholders(&term, 0, 4, 0);
+        let cells = groups.get(&(77, 5)).expect("placeholder group");
+        assert_eq!(cells.len(), 2);
+        assert_eq!((cells[0].0, cells[0].1), (0, 0));
+        assert_eq!((cells[0].2.row, cells[0].2.col), (0, 0));
+        assert_eq!((cells[1].0, cells[1].1), (0, 1));
+        assert_eq!((cells[1].2.row, cells[1].2.col), (0, 1));
+        assert_eq!(origins.get(&(77, 5)), Some(&(0, 0)));
     }
 }

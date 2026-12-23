@@ -7,12 +7,20 @@ pub mod color;
 pub mod grid;
 pub mod kitty_graphics;
 pub mod parser;
+pub mod placeholder;
+pub mod sixel;
 pub mod terminal;
 
-pub use color::{Attrs, Cell, Color, Pen, Rgb, UnderlineStyle};
-pub use grid::{Line, SavedCursor, Screen, Scrollback};
-pub use kitty_graphics::{Image, KittyGraphics, Placement};
+pub use color::{Attrs, Cell, Color, Pen, Rgb, TextScaleMeta, UnderlineStyle};
+pub use grid::{Charset, Line, LineSize, SavedCursor, Screen, Scrollback};
+pub use kitty_graphics::{AnimationFrame, AnimState, Image, KittyGraphics, Placement};
+pub use placeholder::{
+    PlaceholderCell, PlaceholderInfo, decode_placeholder_cell, decode_placeholder_cell_in_run,
+};
+pub use sixel::{SixelImage, decode_sixel};
 pub use parser::Parser;
 pub use terminal::{
-    CursorShape, KeyEventType, KeyInput, MouseEncoding, MouseMode, Terminal, TerminalEvent,
+    ClipboardRequest, CursorShape, KeyEventType, KeyInput, MimeClipboardRequest, MouseEncoding,
+    MouseMode, Notification, NotificationAction, NotificationEvent, NotificationOccasion,
+    Terminal, TerminalEvent, WindowOp,
 };

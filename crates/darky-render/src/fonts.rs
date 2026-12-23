@@ -1,0 +1,392 @@
+//! Font loading helpers, including Android's system fallback faces.
+//!
+//! `fontdb` does not scan Android's `/system/fonts` directory, so Android
+//! builds carry the core terminal/UI/Persian faces in the APK and load a
+//! bounded selection of system fonts (emoji, CJK, Nerd/symbol and Arabic
+//! coverage) for glyph fallback.
+
+#[cfg(any(target_os = "android", test))]
+use glyphon::cosmic_text::Fallback;
+use glyphon::fontdb;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "android", test))]
+use unicode_script::Script;
+
+/// Directories that hold platform fonts on Android and many vendor ROMs.
+pub const ANDROID_FONT_DIRS: &[&str] = &[
+    "/system/fonts",
+    "/system_ext/fonts",
+    "/product/fonts",
+    "/vendor/fonts",
+    "/odm/fonts",
+];
+
+/// Per-file and total ceilings keep first-frame loading predictable on phones.
+pub const MAX_SINGLE_FONT_BYTES: u64 = 48 * 1024 * 1024;
+pub const MAX_TOTAL_FONT_BYTES: u64 = 96 * 1024 * 1024;
+pub const MAX_FONT_FILES: usize = 32;
+
+pub fn is_supported_font_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "ttf" | "otf" | "ttc" | "otc"
+    )
+}
+
+/// Lower priority values load first so emoji, CJK and symbol fallback fonts
+/// win the remaining memory budget on crowded system partitions.
+pub fn font_priority(path: &Path) -> u8 {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if name.contains("emoji") {
+        0
+    } else if name.contains("cjk")
+        || name.contains("droid")
+        || name.contains("fallback")
+        || name.contains("sourcehan")
+    {
+        1
+    } else if name.contains("nerd")
+        || name.contains("symbol")
+        || name.contains("powerline")
+    {
+        2
+    } else if name.contains("arabic") || name.contains("naskh") || name.contains("vazir") {
+        3
+    } else {
+        4
+    }
+}
+
+/// Enumerate readable, supported system font files within limits, ordered by
+/// fallback importance. Symlinks and special files are ignored.
+pub fn collect_font_files(
+    dirs: &[PathBuf],
+    max_total: u64,
+    max_files: usize,
+) -> Vec<(PathBuf, u64)> {
+    let mut candidates: Vec<(u8, String, PathBuf, u64)> = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_supported_font_path(&path) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let size = meta.len();
+            if size == 0 || size > MAX_SINGLE_FONT_BYTES {
+                continue;
+            }
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen.insert(canonical) {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            candidates.push((font_priority(&path), name, path, size));
+        }
+    }
+    candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let mut files = Vec::new();
+    let mut total = 0u64;
+    for (_, _, path, size) in candidates {
+        if files.len() >= max_files || total.saturating_add(size) > max_total {
+            continue;
+        }
+        total += size;
+        files.push((path, size));
+    }
+    files
+}
+
+/// Load collected font files into the font database, returning how many were
+/// accepted. Files are re-checked against `max_bytes` before reading.
+pub fn load_font_files(
+    db: &mut fontdb::Database,
+    files: &[(PathBuf, u64)],
+    max_bytes: u64,
+) -> usize {
+    let mut loaded = 0;
+    for (path, expected) in files {
+        if *expected > max_bytes {
+            continue;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+            continue;
+        }
+        db.load_font_data(bytes);
+        loaded += 1;
+    }
+    loaded
+}
+
+/// Load Android system fallback fonts from `dirs` using the platform budgets.
+pub fn load_fallback_font_dirs(db: &mut fontdb::Database, dirs: &[PathBuf]) -> usize {
+    let files = collect_font_files(dirs, MAX_TOTAL_FONT_BYTES, MAX_FONT_FILES);
+    load_font_files(db, &files, MAX_SINGLE_FONT_BYTES)
+}
+
+/// Rank families for cosmic-text's fallback list. The embedded Persian face
+/// comes first, followed by emoji, CJK, symbols/Nerd and Arabic coverage.
+#[cfg(any(target_os = "android", test))]
+fn family_priority(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower == "vazirmatn" {
+        0
+    } else if lower.contains("emoji") {
+        1
+    } else if lower.contains("cjk")
+        || lower.contains("droid")
+        || lower.contains("source han")
+        || lower.contains("sourcehan")
+        || lower.contains("fallback")
+    {
+        2
+    } else if lower.contains("nerd")
+        || lower.contains("symbol")
+        || lower.contains("powerline")
+    {
+        3
+    } else if lower.contains("arabic") || lower.contains("naskh") {
+        4
+    } else {
+        5
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn prioritized_families<I: IntoIterator<Item = String>>(names: I) -> Vec<String> {
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for name in names {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed == "JetBrains Mono" {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            unique.push(trimmed.to_string());
+        }
+    }
+    unique.sort_by(|a, b| (family_priority(a), a.to_ascii_lowercase()).cmp(&(family_priority(b), b.to_ascii_lowercase())));
+    unique
+}
+
+/// Ordered fallback families handed to cosmic-text. `Fallback` needs
+/// `'static` slices, so the names are leaked once for the app's lifetime.
+#[cfg(any(target_os = "android", test))]
+pub struct OrderedFallback {
+    families: &'static [&'static str],
+}
+
+#[cfg(any(target_os = "android", test))]
+impl OrderedFallback {
+    #[cfg(target_os = "android")]
+    fn from_db(db: &fontdb::Database) -> Self {
+        let names = prioritized_families(
+            db.faces()
+                .flat_map(|face| face.families.iter().map(|(name, _)| name.clone())),
+        );
+        let leaked: Vec<&'static str> = names
+            .into_iter()
+            .map(|name| &*Box::leak(name.into_boxed_str()))
+            .collect();
+        Self {
+            families: Box::leak(leaked.into_boxed_slice()),
+        }
+    }
+
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self { families: &[] }
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+impl Fallback for OrderedFallback {
+    fn common_fallback(&self) -> &[&'static str] {
+        self.families
+    }
+
+    fn forbidden_fallback(&self) -> &[&'static str] {
+        &[]
+    }
+
+    fn script_fallback(&self, _script: Script, _locale: &str) -> &[&'static str] {
+        &[]
+    }
+}
+
+/// Best-effort locale for cosmic-text fallback selection (`en-US` default).
+#[cfg(target_os = "android")]
+fn system_locale() -> String {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let Ok(value) = std::env::var(key) else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() || value == "C" || value == "POSIX" {
+            continue;
+        }
+        let base = value.split(['.', '@']).next().unwrap_or(value);
+        if base.is_empty() {
+            continue;
+        }
+        return base.replace('_', "-");
+    }
+    "en-US".to_string()
+}
+
+#[cfg(target_os = "android")]
+pub fn android_font_system() -> glyphon::FontSystem {
+    const EMBEDDED_FONTS: &[&[u8]] = &[
+        include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.otf"),
+        include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.otf"),
+        include_bytes!("../../../assets/fonts/JetBrainsMono-Bold.otf"),
+        include_bytes!("../../../assets/fonts/JetBrainsMono-Italic.otf"),
+        include_bytes!("../../../assets/fonts/Vazirmatn.ttf"),
+    ];
+    let mut db = fontdb::Database::new();
+    for data in EMBEDDED_FONTS {
+        db.load_font_data(data.to_vec());
+    }
+    let dirs: Vec<PathBuf> = ANDROID_FONT_DIRS.iter().map(PathBuf::from).collect();
+    let _loaded = load_fallback_font_dirs(&mut db, &dirs);
+    db.set_monospace_family("JetBrains Mono");
+    db.set_sans_serif_family("Vazirmatn");
+    db.set_serif_family("Vazirmatn");
+    let fallback = OrderedFallback::from_db(&db);
+    glyphon::FontSystem::new_with_locale_and_db_and_fallback(
+        system_locale(),
+        db,
+        fallback,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "darky-font-test-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn font_files_are_filtered_prioritized_and_capped() {
+        let dir = temp_dir("collect");
+        let files = [
+            ("NotoSans-Regular.ttf", vec![0u8; 10]),
+            ("NotoColorEmoji.ttf", vec![0u8; 12]),
+            ("NotoSansCJK-Regular.ttc", vec![0u8; 14]),
+            ("README.txt", vec![0u8; 4]),
+            ("broken.TTF", vec![0u8; 0]),
+        ];
+        for (name, bytes) in files {
+            fs::write(dir.join(name), bytes).expect("write test font");
+        }
+        let collected = collect_font_files(&[dir.clone()], 40, 8);
+        let names: Vec<String> = collected
+            .iter()
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names[0], "NotoColorEmoji.ttf");
+        assert_eq!(names[1], "NotoSansCJK-Regular.ttc");
+        assert_eq!(names[2], "NotoSans-Regular.ttf");
+        assert_eq!(names.len(), 3);
+
+        let capped = collect_font_files(&[dir.clone()], 27, 8);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped.iter().map(|(_, size)| *size).sum::<u64>(), 26);
+
+        let limited = collect_font_files(&[dir.clone()], 100, 1);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(
+            limited[0].0.file_name().unwrap(),
+            "NotoColorEmoji.ttf"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn system_fallback_fonts_load_into_font_database() {
+        let dir = temp_dir("load");
+        let jetbrains = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.otf");
+        fs::write(dir.join("CustomSystemMono.otf"), jetbrains).expect("write font");
+        let mut db = fontdb::Database::new();
+        assert_eq!(db.faces().count(), 0);
+        let loaded = load_fallback_font_dirs(&mut db, std::slice::from_ref(&dir));
+        assert_eq!(loaded, 1);
+        assert!(db
+            .faces()
+            .any(|face| face.families.iter().any(|(name, _)| name == "JetBrains Mono")));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fallback_families_are_prioritized() {
+        let families = prioritized_families([
+            "DejaVu Sans".to_string(),
+            "Noto Sans Arabic".to_string(),
+            "Noto Sans CJK JP".to_string(),
+            "Noto Color Emoji".to_string(),
+            "Symbols Nerd Font".to_string(),
+            "Vazirmatn".to_string(),
+            "DejaVu Sans".to_string(),
+            "JetBrains Mono".to_string(),
+        ]);
+        assert_eq!(
+            families,
+            vec![
+                "Vazirmatn",
+                "Noto Color Emoji",
+                "Noto Sans CJK JP",
+                "Symbols Nerd Font",
+                "Noto Sans Arabic",
+                "DejaVu Sans",
+            ]
+        );
+        let fallback = OrderedFallback::empty();
+        assert!(fallback.common_fallback().is_empty());
+        assert!(fallback.forbidden_fallback().is_empty());
+        assert!(fallback.script_fallback(Script::Arabic, "fa-IR").is_empty());
+    }
+
+    #[test]
+    fn missing_font_directories_are_ignored() {
+        let mut db = fontdb::Database::new();
+        let missing = PathBuf::from("/definitely/not/a/font/directory");
+        assert_eq!(load_fallback_font_dirs(&mut db, &[missing]), 0);
+    }
+}

@@ -117,6 +117,28 @@ pub struct Config {
     pub confirm_paste: bool,
     /// OSC 52 clipboard writes are opt-in because terminal output is untrusted.
     pub allow_osc52: bool,
+    /// Whether programs may read the clipboard via OSC 52 `?` queries:
+    /// `off` (default), `ask` (confirmation modal) or `on`.
+    pub osc52_read_policy: String,
+    /// Optional path to a PNG background image (empty disables it).
+    pub background_image: String,
+    /// Dual-Kawase blur strength for the background image (`0.0..=1.0`).
+    pub background_blur: f32,
+}
+
+pub const OSC52_READ_POLICIES: [&str; 3] = ["off", "ask", "on"];
+
+pub fn is_valid_osc52_read_policy(policy: &str) -> bool {
+    OSC52_READ_POLICIES.contains(&policy)
+}
+
+/// Cycle through off -> ask -> on -> off for the settings row.
+pub fn next_osc52_read_policy(current: &str) -> &'static str {
+    match current {
+        "off" => "ask",
+        "ask" => "on",
+        _ => "off",
+    }
 }
 
 /// Colour families offered in appearance settings. Each has a dark table
@@ -258,6 +280,9 @@ impl Config {
             restore_session: false,
             confirm_paste: true,
             allow_osc52: false,
+            osc52_read_policy: "off".to_string(),
+            background_image: String::new(),
+            background_blur: 0.0,
         }
     }
 
@@ -358,6 +383,19 @@ impl Config {
         if let Some(v) = obj.get("allowOsc52").and_then(|v| v.as_bool()) {
             cfg.allow_osc52 = v;
         }
+        if let Some(v) = obj.get("osc52ReadPolicy").and_then(|v| v.as_str()) {
+            if is_valid_osc52_read_policy(v) {
+                cfg.osc52_read_policy = v.to_string();
+            }
+        }
+        if let Some(v) = obj.get("backgroundImage").and_then(|v| v.as_str()) {
+            cfg.background_image = v.trim().to_string();
+        }
+        if let Some(v) = obj.get("backgroundBlur").and_then(|v| v.as_f64()) {
+            if v.is_finite() {
+                cfg.background_blur = (v as f32).clamp(0.0, 1.0);
+            }
+        }
         if let Some(map) = obj.get("keybindings").and_then(|v| v.as_object()) {
             for (action, value) in map {
                 if let Some(shortcut) = value.as_str() {
@@ -401,6 +439,9 @@ impl Config {
             "restoreSession": self.restore_session,
             "confirmPaste": self.confirm_paste,
             "allowOsc52": self.allow_osc52,
+            "osc52ReadPolicy": self.osc52_read_policy,
+            "backgroundImage": self.background_image,
+            "backgroundBlur": round(self.background_blur, 2),
             "keybindings": serde_json::Value::Object(
                 self.keybindings
                     .iter()
@@ -565,9 +606,16 @@ mod tests {
         cfg.restore_session = false;
         cfg.confirm_paste = false;
         cfg.allow_osc52 = true;
+        cfg.osc52_read_policy = "ask".into();
         cfg.starship_theme = "darky-purple".into();
+        cfg.background_image = "  /sdcard/wall.png  ".into();
+        cfg.background_blur = 0.55;
         let parsed = Config::from_json(&cfg.to_json(), &p);
         assert_eq!(parsed.starship_theme, "darky-purple");
+        assert_eq!(parsed.background_image, "/sdcard/wall.png");
+        assert!((parsed.background_blur - 0.55).abs() < 1e-6);
+        let blur_clamped = Config::from_json(r#"{"backgroundBlur":7}"#, &p);
+        assert_eq!(blur_clamped.background_blur, 1.0);
         assert_eq!(parsed.keybindings["copy"], "Ctrl+Alt+C");
         assert_eq!(parsed.keybindings["new_tab"], "Ctrl+Shift+T");
         assert_eq!(parsed.keybindings["focus_left"], "Ctrl+Alt+Left");
@@ -575,6 +623,8 @@ mod tests {
         assert!(!parsed.restore_session);
         assert!(!parsed.confirm_paste);
         assert!(parsed.allow_osc52);
+        assert_eq!(parsed.osc52_read_policy, "ask");
+        assert_eq!(Config::defaults(&p).osc52_read_policy, "off");
         assert!(!Config::defaults(&p).allow_osc52);
         assert!(!Config::defaults(&p).restore_session);
         let unknown = Config::from_json(r#"{"theme":"blue","futureKey":{"nested":true}}"#, &p);

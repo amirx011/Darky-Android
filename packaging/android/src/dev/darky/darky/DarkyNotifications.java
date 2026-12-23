@@ -1,0 +1,182 @@
+package dev.darky.darky;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+
+/** Notification channels and builders shared by the activity and service. */
+final class DarkyNotifications {
+    static final String CHANNEL_SESSION = "darky_session";
+    static final String CHANNEL_MESSAGES = "darky_msg_default";
+    static final String CHANNEL_MESSAGES_LOW = "darky_msg_low";
+    static final String CHANNEL_MESSAGES_DEFAULT = "darky_msg_default";
+    static final String CHANNEL_MESSAGES_HIGH = "darky_msg_high";
+    static final int NOTIFICATION_SESSION = 1001;
+    private static final int NOTIFICATION_MESSAGE_BASE = 2000;
+    private static final int NOTIFICATION_MESSAGE_SPAN = 64;
+    private static int nextMessageId = NOTIFICATION_MESSAGE_BASE;
+
+    private DarkyNotifications() {}
+
+    static void ensureChannels(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return;
+        }
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) {
+            return;
+        }
+        NotificationChannel session = new NotificationChannel(
+                CHANNEL_SESSION,
+                "Darky session",
+                NotificationManager.IMPORTANCE_LOW);
+        session.setDescription("Keeps the Darky terminal session alive in the background");
+        session.setShowBadge(false);
+        session.enableVibration(false);
+        session.setSound(null, null);
+        manager.createNotificationChannel(session);
+
+        NotificationChannel low = new NotificationChannel(
+                CHANNEL_MESSAGES_LOW,
+                "Terminal notifications (low)",
+                NotificationManager.IMPORTANCE_LOW);
+        low.setDescription("Low urgency notifications requested by programs running inside Darky");
+        manager.createNotificationChannel(low);
+
+        NotificationChannel normal = new NotificationChannel(
+                CHANNEL_MESSAGES_DEFAULT,
+                "Terminal notifications",
+                NotificationManager.IMPORTANCE_DEFAULT);
+        normal.setDescription("Notifications requested by programs running inside Darky");
+        manager.createNotificationChannel(normal);
+
+        NotificationChannel high = new NotificationChannel(
+                CHANNEL_MESSAGES_HIGH,
+                "Terminal notifications (urgent)",
+                NotificationManager.IMPORTANCE_HIGH);
+        high.setDescription("Urgent notifications requested by programs running inside Darky");
+        manager.createNotificationChannel(high);
+    }
+
+    private static PendingIntent openActivity(Context context, int requestCode) {
+        return openActivity(context, requestCode, null);
+    }
+
+    private static PendingIntent openActivity(Context context, int requestCode, String notificationId) {
+        Intent open = new Intent(context, DarkyActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        if (notificationId != null) {
+            open.setAction(DarkyActivity.ACTION_NOTIFICATION_CLICK);
+            open.putExtra(DarkyActivity.EXTRA_NOTIFICATION_ID, notificationId);
+        }
+        return PendingIntent.getActivity(
+                context,
+                requestCode,
+                open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private static int smallIcon(Context context) {
+        int id = context.getResources()
+                .getIdentifier("ic_stat_darky", "drawable", context.getPackageName());
+        if (id != 0) {
+            return id;
+        }
+        return context.getApplicationInfo().icon;
+    }
+
+    static Notification buildSessionNotification(Context context, boolean wakeLock) {
+        ensureChannels(context);
+        PendingIntent contentIntent = openActivity(context, 0);
+
+        Intent exit = new Intent(context, DarkyActivity.class);
+        exit.setAction(DarkyActivity.ACTION_EXIT);
+        exit.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent exitIntent = PendingIntent.getActivity(
+                context,
+                1,
+                exit,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Intent wake = new Intent(context, DarkyService.class);
+        wake.setAction(DarkyService.ACTION_TOGGLE_WAKELOCK);
+        PendingIntent wakeIntent = PendingIntent.getService(
+                context,
+                2,
+                wake,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(context, CHANNEL_SESSION)
+                : new Notification.Builder(context);
+        builder.setSmallIcon(smallIcon(context))
+                .setContentTitle("Darky")
+                .setContentText(wakeLock
+                        ? "Session active - wake lock held"
+                        : "Session active")
+                .setContentIntent(contentIntent)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .addAction(new Notification.Action.Builder(
+                        0,
+                        wakeLock ? "Release wake lock" : "Acquire wake lock",
+                        wakeIntent).build())
+                .addAction(new Notification.Action.Builder(
+                        0,
+                        "Exit",
+                        exitIntent).build());
+        return builder.build();
+    }
+
+    static void postMessage(Context context, String title, String body) {
+        postMessage(context, title, body, null, 1);
+    }
+
+    static void postMessage(
+            Context context,
+            String title,
+            String body,
+            String notificationId,
+            int urgency) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) {
+            return;
+        }
+        ensureChannels(context);
+        String safeTitle = title == null || title.trim().isEmpty() ? "Darky" : title;
+        String safeBody = body == null ? "" : body;
+        String channel = urgency <= 0
+                ? CHANNEL_MESSAGES_LOW
+                : (urgency >= 2 ? CHANNEL_MESSAGES_HIGH : CHANNEL_MESSAGES_DEFAULT);
+        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(context, channel)
+                : new Notification.Builder(context);
+        builder.setSmallIcon(smallIcon(context))
+                .setContentTitle(safeTitle)
+                .setContentText(safeBody)
+                .setStyle(new Notification.BigTextStyle().bigText(safeBody))
+                .setAutoCancel(true);
+        int requestCode = 3;
+        if (notificationId != null && !notificationId.isEmpty()) {
+            requestCode = 3000 + (notificationId.hashCode() & 0x0fff);
+            builder.setContentIntent(openActivity(context, requestCode, notificationId));
+        } else {
+            builder.setContentIntent(openActivity(context, requestCode));
+        }
+        int id = nextMessageId++;
+        if (nextMessageId >= NOTIFICATION_MESSAGE_BASE + NOTIFICATION_MESSAGE_SPAN) {
+            nextMessageId = NOTIFICATION_MESSAGE_BASE;
+        }
+        try {
+            manager.notify(id, builder.build());
+        } catch (SecurityException ignored) {
+            // POST_NOTIFICATIONS has not been granted (Android 13+).
+        }
+    }
+}

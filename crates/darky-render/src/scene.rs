@@ -1,5 +1,7 @@
 //! Per-frame draw list consumed by the GPU renderer.
 
+use crate::procedural::ProceduralKind;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Quad {
     pub x: f32,
@@ -14,6 +16,10 @@ pub struct Quad {
     pub rotation: f32,
     /// Clip rectangle `(left, top, right, bottom)` in physical pixels.
     pub clip: [f32; 4],
+    /// Procedural shape family drawn inside the quad instead of a solid fill.
+    pub procedural: ProceduralKind,
+    /// Shape-specific payload; see [`crate::procedural::ProceduralGlyph::pattern`].
+    pub pattern: [f32; 4],
 }
 
 impl Quad {
@@ -29,11 +35,19 @@ impl Quad {
             border_color: [0.0; 4],
             rotation: 0.0,
             clip: [-16_777_216.0, -16_777_216.0, 16_777_216.0, 16_777_216.0],
+            procedural: ProceduralKind::None,
+            pattern: [0.0; 4],
         }
     }
 
     pub fn clipped(mut self, clip: (f32, f32, f32, f32)) -> Self {
         self.clip = [clip.0, clip.1, clip.2, clip.3];
+        self
+    }
+
+    pub fn procedural(mut self, kind: ProceduralKind, pattern: [f32; 4]) -> Self {
+        self.procedural = kind;
+        self.pattern = pattern;
         self
     }
 
@@ -223,5 +237,17 @@ mod tests {
     fn quad_default_clip_is_finite() {
         let quad = Quad::rect(1.0, 2.0, 3.0, 4.0, [1.0; 4]);
         assert!(quad.clip.iter().all(|v| v.is_finite()));
+        assert_eq!(quad.procedural, ProceduralKind::None);
+        assert_eq!(quad.pattern, [0.0; 4]);
+    }
+
+    #[test]
+    fn quad_procedural_builder_sets_kind_and_pattern() {
+        let quad = Quad::rect(0.0, 0.0, 8.0, 16.0, [1.0; 4]).procedural(
+            ProceduralKind::Braille,
+            [0.0, 1.0, 0x2801 as f32, 0.0],
+        );
+        assert_eq!(quad.procedural, ProceduralKind::Braille);
+        assert_eq!(quad.pattern[2], 0x2801 as f32);
     }
 }

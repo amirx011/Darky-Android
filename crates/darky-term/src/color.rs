@@ -37,6 +37,8 @@ pub struct Attrs {
     pub hidden: bool,
     pub strike: bool,
     pub overline: bool,
+    /// DECSCA protected flag; selective erase leaves these cells alone.
+    pub protected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,9 +65,28 @@ impl Default for Pen {
 impl Pen {
     pub fn reset(&mut self) {
         let link = self.hyperlink;
+        let protected = self.attrs.protected;
         *self = Self::default();
         self.hyperlink = link;
+        self.attrs.protected = protected;
     }
+}
+
+/// Kitty OSC 66 multi-cell text styling metadata. The origin cell stores the
+/// full run; covered cells are spacer cells that carry a non-origin copy so
+/// reflow/normalization knows they belong to a scaled block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextScaleMeta {
+    pub scale: u8,
+    pub width: u8,
+    pub num: u8,
+    pub den: u8,
+    pub valign: u8,
+    pub halign: u8,
+    pub is_origin: bool,
+    pub span_cols: u16,
+    pub span_rows: u8,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +102,8 @@ pub struct Cell {
     pub underline_color: Color,
     pub attrs: Attrs,
     pub hyperlink: Option<u32>,
+    /// Kitty OSC 66 text sizing metadata (`None` for ordinary cells).
+    pub scale_meta: Option<Box<TextScaleMeta>>,
 }
 
 impl Default for Cell {
@@ -100,6 +123,7 @@ impl Cell {
             underline_color: pen.underline_color,
             attrs: pen.attrs,
             hyperlink: pen.hyperlink,
+            scale_meta: None,
         }
     }
 
@@ -108,6 +132,11 @@ impl Cell {
     }
 
     pub fn text(&self) -> String {
+        if let Some(meta) = &self.scale_meta {
+            if meta.is_origin {
+                return meta.text.clone();
+            }
+        }
         let mut out = String::new();
         if self.width != 0 {
             out.push(self.ch);

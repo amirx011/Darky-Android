@@ -8,7 +8,7 @@
 //! storage, clipboard and lifecycle integration.
 
 use crate::{App, ControlFlow, EventLoop};
-use jni::objects::{Global, JObject, JString, JValue};
+use jni::objects::{JObject, JString, JValue};
 use jni::vm::JavaVM;
 use jni::{jni_sig, jni_str};
 use std::ffi::CString;
@@ -19,7 +19,8 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::mpsc::{self, TrySendError};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use winit::platform::android::activity::AndroidApp;
@@ -27,11 +28,17 @@ use winit::platform::android::EventLoopBuilderExtAndroid;
 
 static APP: RwLock<Option<AndroidApp>> = RwLock::new(None);
 static ANDROID_GUEST_PATHS: RwLock<Option<AndroidGuestPaths>> = RwLock::new(None);
-static WAKE_LOCK: RwLock<Option<Global<JObject<'static>>>> = RwLock::new(None);
+static NOTIFICATION_PROXY: RwLock<Option<winit::event_loop::EventLoopProxy>> = RwLock::new(None);
+static NOTIFICATION_CLICKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static STORAGE_ACCESS_REQUESTED: AtomicBool = AtomicBool::new(false);
 static ATOMIC_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const HELPER_SOCKET_DIR: &str = "run";
 const HELPER_SOCKET_FILE: &str = "am.sock";
+const HELPER_MAGIC: &[u8; 4] = b"DKY1";
+const HELPER_MAX_FRAME: usize = 1024 * 1024;
+const HELPER_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const HELPER_WORKERS: usize = 8;
+const HELPER_QUEUE: usize = 32;
 // Decoded at runtime so the retired agent name is never embedded in binaries.
 fn legacy_agent_name() -> String {
     let encoded = std::hint::black_box([0x21u8, 0x30, 0x27, 0x38, 0x20, 0x2d]);
@@ -117,6 +124,37 @@ fn android_sdk_int() -> i32 {
     .unwrap_or(26)
 }
 
+/// Whether Android's current UI mode prefers a light colour scheme.
+pub fn system_prefers_light() -> Option<bool> {
+    with_activity(|env, activity| {
+        let resources = env
+            .call_method(
+                activity,
+                jni_str!("getResources"),
+                jni_sig!("()Landroid/content/res/Resources;"),
+                &[],
+            )?
+            .l()?;
+        let config = env
+            .call_method(
+                &resources,
+                jni_str!("getConfiguration"),
+                jni_sig!("()Landroid/content/res/Configuration;"),
+                &[],
+            )?
+            .l()?;
+        let ui_mode = env
+            .get_field(&config, jni_str!("uiMode"), jni_sig!(jint))?
+            .i()?;
+        Ok(match ui_mode & 0x30 {
+            0x20 => Some(false), // UI_MODE_NIGHT_YES
+            0x10 => Some(true),  // UI_MODE_NIGHT_NO
+            _ => None,
+        })
+    })
+    .flatten()
+}
+
 fn android_locale() -> Option<String> {
     with_activity(|env, _| {
         let locale_class = env.find_class(jni_str!("java/util/Locale"))?;
@@ -156,6 +194,46 @@ pub fn hide_soft_keyboard() {
         if let Some(app) = guard.as_ref() {
             app.hide_soft_input(false);
         }
+    }
+}
+
+/// Toggle immersive fullscreen (hide status/navigation bars) without recreating
+/// the Activity or requiring an extra EventLoop.
+pub fn set_immersive(enabled: bool) {
+    let flags: i32 = if enabled {
+        // STABLE | LAYOUT_FULLSCREEN | LAYOUT_HIDE_NAVIGATION | FULLSCREEN |
+        // HIDE_NAVIGATION | IMMERSIVE_STICKY
+        0x00000100 | 0x00000400 | 0x00000200 | 0x00000004 | 0x00000002 | 0x00001000
+    } else {
+        0x00000000
+    };
+    let result = with_activity(|env, activity| {
+        let window = env
+            .call_method(
+                activity,
+                jni_str!("getWindow"),
+                jni_sig!("()Landroid/view/Window;"),
+                &[],
+            )?
+            .l()?;
+        let decor = env
+            .call_method(
+                &window,
+                jni_str!("getDecorView"),
+                jni_sig!("()Landroid/view/View;"),
+                &[],
+            )?
+            .l()?;
+        env.call_method(
+            &decor,
+            jni_str!("setSystemUiVisibility"),
+            jni_sig!("(I)V"),
+            &[JValue::Int(flags)],
+        )?;
+        Ok(())
+    });
+    if result.is_none() {
+        log::warn!("could not toggle Android immersive mode");
     }
 }
 
@@ -226,6 +304,31 @@ pub fn clipboard_store(text: &str) -> bool {
         }
         None => {
             log::warn!("could not write Android clipboard: Activity unavailable");
+            false
+        }
+    }
+}
+
+/// Publish a PNG image on the Android clipboard (Kitty OSC 5522).
+pub fn clipboard_store_image(png: &[u8]) -> bool {
+    let result = with_activity_checked(|env, activity| {
+        let bytes = env.byte_array_from_slice(png)?;
+        env.call_method(
+            activity,
+            jni_str!("clipboardStoreImage"),
+            jni_sig!(([jbyte]) -> void),
+            &[JValue::Object(bytes.as_ref())],
+        )?;
+        Ok(())
+    });
+    match result {
+        Some(Ok(())) => true,
+        Some(Err(err)) => {
+            log::warn!("could not write Android clipboard image: {err:?}");
+            false
+        }
+        None => {
+            log::warn!("could not write Android clipboard image: Activity unavailable");
             false
         }
     }
@@ -322,7 +425,7 @@ pub fn open_url(url: &str) {
                 &[JValue::Object(uri.as_ref())],
             )?;
             let mut flags = 0x1000_0000;
-            if url.starts_with("content://") {
+            if url.to_ascii_lowercase().starts_with("content://") {
                 flags |= 0x1;
             }
             env.call_method(
@@ -394,6 +497,7 @@ fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
     let host_home = base.join("home");
     let host_config = base.join("config");
     let host_tmp = base.join("tmp");
+    let host_shm = host_tmp.join("shm");
     let host_runtime = base.join("runtime");
     let host_apps = base.join("apps");
     let host_cache = data.join("cache");
@@ -411,6 +515,7 @@ fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
         &host_home,
         &host_config,
         &host_tmp,
+        &host_shm,
         &host_apps,
         &host_cache,
     ] {
@@ -418,6 +523,7 @@ fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
     }
     let _ = fs::set_permissions(&host_home, fs::Permissions::from_mode(0o700));
     let _ = fs::set_permissions(&host_tmp, fs::Permissions::from_mode(0o700));
+    let _ = fs::set_permissions(&host_shm, fs::Permissions::from_mode(0o700));
     let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
 
     let paths = AndroidGuestPaths {
@@ -818,6 +924,7 @@ fn apply_runtime_overrides(staging: &Path, version: &str) -> Result<(), String> 
         "sdcard",
         "mnt",
         "tmp",
+        "dev/shm",
         "root",
         "run/darky",
         "var/cache/darky",
@@ -1458,44 +1565,229 @@ fn request_storage_permission() {
     }));
 }
 
+/// Start the foreground service that keeps the guest alive in the background.
+pub fn start_session_service() {
+    let result = with_activity_checked(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("startSessionService"),
+            jni_sig!("()V"),
+            &[],
+        )?;
+        Ok(())
+    });
+    if let Some(Err(err)) = result {
+        log::warn!("could not start Android session service: {err:?}");
+    }
+}
+
+pub fn stop_session_service() {
+    let result = with_activity_checked(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("stopSessionService"),
+            jni_sig!("()V"),
+            &[],
+        )?;
+        Ok(())
+    });
+    if let Some(Err(err)) = result {
+        log::warn!("could not stop Android session service: {err:?}");
+    }
+}
+
+/// Ask for POST_NOTIFICATIONS on Android 13+ (the Java side checks the SDK).
+pub fn request_notification_permission() {
+    let app = APP.read().ok().and_then(|guard| guard.clone());
+    let Some(app) = app else {
+        return;
+    };
+    app.run_on_java_main_thread(Box::new(|| {
+        let result = with_activity_checked(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("requestNotificationPermission"),
+                jni_sig!("()V"),
+                &[],
+            )?;
+            Ok(())
+        });
+        if let Some(Err(err)) = result {
+            log::warn!("could not request notification permission: {err:?}");
+        }
+    }));
+}
+
+/// Open Android's app-details screen so the user can set battery usage to
+/// Unrestricted and allow background activity.
+pub fn open_app_settings() {
+    open_android_settings(
+        "android.settings.APPLICATION_DETAILS_SETTINGS",
+        Some("package:dev.darky.darky"),
+    );
+}
+
+/// Open Developer options, where Android 12+ exposes the Phantom Process
+/// Killer toggle ("Disable child process restrictions").
+pub fn open_developer_settings() {
+    open_android_settings("android.settings.APPLICATION_DEVELOPMENT_SETTINGS", None);
+}
+
+fn open_android_settings(action_name: &str, data_uri: Option<&str>) {
+    let Some(app) = APP.read().ok().and_then(|guard| guard.clone()) else {
+        log::warn!("could not open Android settings: Activity unavailable");
+        return;
+    };
+    let action_name = action_name.to_string();
+    let data_uri = data_uri.map(|uri| uri.to_string());
+    app.run_on_java_main_thread(Box::new(move || {
+        let result = with_activity_checked(|env, activity| {
+            let action = env.new_string(&action_name)?;
+            let intent_class = env.find_class(jni_str!("android/content/Intent"))?;
+            let intent = env.new_object(
+                &intent_class,
+                jni_sig!((java.lang.String) -> void),
+                &[JValue::Object(action.as_ref())],
+            )?;
+            if let Some(uri_text) = data_uri.as_deref() {
+                let uri_class = env.find_class(jni_str!("android/net/Uri"))?;
+                let text = env.new_string(uri_text)?;
+                let uri = env
+                    .call_static_method(
+                        &uri_class,
+                        jni_str!("parse"),
+                        jni_sig!((java.lang.String) -> android.net.Uri),
+                        &[JValue::Object(text.as_ref())],
+                    )?
+                    .l()?;
+                env.call_method(
+                    &intent,
+                    jni_str!("setData"),
+                    jni_sig!((android.net.Uri) -> android.content.Intent),
+                    &[JValue::Object(uri.as_ref())],
+                )?;
+            }
+            env.call_method(
+                activity,
+                jni_str!("startActivity"),
+                jni_sig!((android.content.Intent) -> void),
+                &[JValue::Object(intent.as_ref())],
+            )?;
+            Ok(())
+        });
+        match result {
+            Some(Ok(())) => {}
+            Some(Err(err)) => log::warn!("could not open Android settings {action_name}: {err:?}"),
+            None => log::warn!("could not open Android settings {action_name}: Activity unavailable"),
+        }
+    }));
+}
+
+/// Register the event-loop proxy used to deliver notification clicks.
+pub fn set_event_proxy(proxy: winit::event_loop::EventLoopProxy) {
+    let pending = NOTIFICATION_CLICKS
+        .lock()
+        .map(|queue| !queue.is_empty())
+        .unwrap_or(false);
+    if let Ok(mut slot) = NOTIFICATION_PROXY.write() {
+        *slot = Some(proxy.clone());
+    }
+    if pending {
+        proxy.wake_up();
+    }
+}
+
+/// Drain notification ids clicked while the Java UI was active.
+pub fn take_notification_clicks() -> Vec<String> {
+    NOTIFICATION_CLICKS
+        .lock()
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default()
+}
+
+fn queue_notification_click(id: String) {
+    if id.is_empty() {
+        return;
+    }
+    if let Ok(mut queue) = NOTIFICATION_CLICKS.lock() {
+        if queue.len() >= 16 {
+            queue.remove(0);
+        }
+        queue.push(id);
+    }
+    if let Ok(slot) = NOTIFICATION_PROXY.read() {
+        if let Some(proxy) = slot.as_ref() {
+            proxy.wake_up();
+        }
+    }
+}
+
+/// JNI entry point called by `DarkyActivity.nativeOnNotificationClicked`.
+///
+/// The notification id is queued for the winit event loop; the callback may
+/// arrive before the event loop proxy has been registered (cold start).
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnNotificationClicked<'local>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    id: JString<'local>,
+) {
+    let _ = unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            let text = java_string(env, &id)?;
+            queue_notification_click(text);
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Post a notification from OSC 9 / 99 / 777 through NotificationManager.
+#[allow(dead_code)]
+pub fn post_notification(title: &str, body: &str) {
+    post_notification_rich(title, body, None, 1);
+}
+
+/// Post a Kitty OSC 99 notification with id and urgency metadata.
+pub fn post_notification_rich(title: &str, body: &str, id: Option<&str>, urgency: u8) {
+    let result = with_activity_checked(|env, activity| {
+        let title = env.new_string(title)?;
+        let body = env.new_string(body)?;
+        let id_obj = match id {
+            Some(id) => Some(env.new_string(id)?),
+            None => None,
+        };
+        let null = JObject::null();
+        let id_arg = match &id_obj {
+            Some(id) => JValue::Object(id.as_ref()),
+            None => JValue::Object(null.as_ref()),
+        };
+        let urgency = i32::from(urgency.min(2));
+        env.call_method(
+            activity,
+            jni_str!("postSessionNotificationRich"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V"),
+            &[
+                JValue::Object(title.as_ref()),
+                JValue::Object(body.as_ref()),
+                id_arg,
+                JValue::Int(urgency),
+            ],
+        )?;
+        Ok(())
+    });
+    if let Some(Err(err)) = result {
+        log::warn!("could not post Android notification: {err:?}");
+    }
+}
+
 fn set_wake_lock(enable: bool) {
     let result = with_activity_checked(|env, activity| {
-        if enable {
-            if WAKE_LOCK.read().ok().is_some_and(|guard| guard.is_some()) {
-                return Ok(());
-            }
-            let service = env.new_string("power")?;
-            let manager = env
-                .call_method(
-                    activity,
-                    jni_str!("getSystemService"),
-                    jni_sig!((java.lang.String) -> java.lang.Object),
-                    &[JValue::Object(service.as_ref())],
-                )?
-                .l()?;
-            let name = env.new_string("darky:wake-lock")?;
-            let lock = env
-                .call_method(
-                    &manager,
-                    jni_str!("newWakeLock"),
-                    jni_sig!("(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;"),
-                    &[JValue::Int(1), JValue::Object(name.as_ref())],
-                )?
-                .l()?;
-            env.call_method(
-                &lock,
-                jni_str!("setReferenceCounted"),
-                jni_sig!("(Z)V"),
-                &[JValue::Bool(false)],
-            )?;
-            env.call_method(&lock, jni_str!("acquire"), jni_sig!("()V"), &[])?;
-            if let Ok(mut slot) = WAKE_LOCK.write() {
-                *slot = Some(env.new_global_ref(&lock)?);
-            }
-        } else if let Some(global) = WAKE_LOCK.write().ok().and_then(|mut slot| slot.take()) {
-            let lock = env.new_local_ref(global.as_obj())?;
-            let _ = env.call_method(&lock, jni_str!("release"), jni_sig!("()V"), &[]);
-        }
+        env.call_method(
+            activity,
+            jni_str!("setSessionWakeLock"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(enable)],
+        )?;
         Ok(())
     });
     if let Some(Err(err)) = result {
@@ -1505,12 +1797,21 @@ fn set_wake_lock(enable: bool) {
 
 fn setup_android_storage_links(paths: &AndroidGuestPaths) -> Result<(), String> {
     let storage = paths.host_home.join("storage");
-    if storage.symlink_metadata().is_ok() {
-        let _ = fs::remove_dir_all(&storage);
-        let _ = fs::remove_file(&storage);
+    // Preserve user files and custom links inside ~/storage: only create the
+    // directory when missing and refresh the standard symlinks below.
+    if storage.exists() {
+        // Follow a user-supplied symlink to a directory so a custom location
+        // for ~/storage keeps working, but never delete non-directories.
+        if !storage.is_dir() {
+            return Err(format!(
+                "{} exists but is not a directory",
+                storage.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(&storage)
+            .map_err(|err| format!("could not create {}: {err}", storage.display()))?;
     }
-    fs::create_dir_all(&storage)
-        .map_err(|err| format!("could not create {}: {err}", storage.display()))?;
     let root =
         android_external_storage_root().unwrap_or_else(|| PathBuf::from("/storage/emulated/0"));
     let root = root.to_string_lossy().trim_end_matches('/').to_string();
@@ -1541,7 +1842,26 @@ fn setup_android_storage_links(paths: &AndroidGuestPaths) -> Result<(), String> 
     ];
     for (name, target) in links {
         let link = storage.join(name);
-        symlink(target, &link)
+        match link.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if fs::read_link(&link).ok().as_deref() == Some(Path::new(&target)) {
+                    continue;
+                }
+                fs::remove_file(&link)
+                    .map_err(|err| format!("could not replace storage link {name}: {err}"))?;
+            }
+            Ok(_) => {
+                // Leave a user-created file or directory with a standard name
+                // alone rather than destroying it.
+                log::warn!(
+                    "keeping non-symlink path while preparing storage link {}",
+                    link.display()
+                );
+                continue;
+            }
+            Err(_) => {}
+        }
+        symlink(&target, &link)
             .map_err(|err| format!("could not create storage link {name}: {err}"))?;
     }
     Ok(())
@@ -1680,17 +2000,24 @@ fn parse_shell_words(input: &str) -> Result<Vec<String>, String> {
 }
 
 fn url_allowed(url: &str) -> bool {
-    [
-        "http://",
-        "https://",
-        "content://",
-        "mailto:",
-        "tel:",
-        "sms:",
-        "geo:",
-    ]
-    .iter()
-    .any(|scheme| url.starts_with(scheme))
+    if url.is_empty() || url.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("sms:")
+        || lower.starts_with("geo:")
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("content://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return authority == "dev.darky.darky" || authority.starts_with("dev.darky.darky.");
+    }
+    false
 }
 
 fn dispatch_android_helper(args: &[String]) -> (i32, String, String) {
@@ -1763,8 +2090,59 @@ fn dispatch_android_helper(args: &[String]) -> (i32, String, String) {
     }
 }
 
-fn read_helper_command(stream: &mut UnixStream) -> Result<String, String> {
+fn read_helper_command(stream: &mut UnixStream) -> Result<(String, bool), (bool, String)> {
+    let mut prefix = [0u8; 4];
+    let mut filled = 0;
+    while filled < prefix.len() {
+        match stream.read(&mut prefix[filled..]) {
+            Ok(0) if filled == 0 => return Ok((String::new(), false)),
+            Ok(0) => {
+                let end = prefix[..filled]
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(filled);
+                return Ok((
+                    String::from_utf8_lossy(&prefix[..end]).into_owned(),
+                    false,
+                ));
+            }
+            Ok(n) => {
+                filled += n;
+                // A legacy short command ending in NUL (e.g. "ls\0") fits
+                // inside the prefix; don't block waiting for more bytes.
+                if let Some(end) = prefix[..filled].iter().position(|byte| *byte == 0) {
+                    return Ok((
+                        String::from_utf8_lossy(&prefix[..end]).into_owned(),
+                        false,
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err((false, format!("read error: {err}"))),
+        }
+    }
+    if &prefix == HELPER_MAGIC {
+        let mut len_bytes = [0u8; 4];
+        if let Err(err) = stream.read_exact(&mut len_bytes) {
+            return Err((true, format!("read error: {err}")));
+        }
+        let len = u32::from_be_bytes(len_bytes) as usize;
+        if len > HELPER_MAX_FRAME {
+            return Err((true, "helper command too large".to_string()));
+        }
+        let mut payload = vec![0u8; len];
+        if let Err(err) = stream.read_exact(&mut payload) {
+            return Err((true, format!("read error: {err}")));
+        }
+        return Ok((String::from_utf8_lossy(&payload).into_owned(), true));
+    }
+    // Legacy NUL-terminated command from an older guest helper.
     let mut buffer = Vec::new();
+    if let Some(pos) = prefix.iter().position(|byte| *byte == 0) {
+        buffer.extend_from_slice(&prefix[..pos]);
+        return Ok((String::from_utf8_lossy(&buffer).into_owned(), false));
+    }
+    buffer.extend_from_slice(&prefix);
     let mut chunk = [0u8; 4096];
     loop {
         match stream.read(&mut chunk) {
@@ -1775,33 +2153,60 @@ fn read_helper_command(stream: &mut UnixStream) -> Result<String, String> {
                     break;
                 }
                 buffer.extend_from_slice(&chunk[..n]);
-                if buffer.len() > 1024 * 1024 {
-                    return Err("helper command too large".to_string());
+                if buffer.len() > HELPER_MAX_FRAME {
+                    return Err((false, "helper command too large".to_string()));
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(format!("read error: {err}")),
+            Err(err) => return Err((false, format!("read error: {err}"))),
         }
     }
-    Ok(String::from_utf8_lossy(&buffer).into_owned())
+    Ok((String::from_utf8_lossy(&buffer).into_owned(), false))
+}
+
+fn write_helper_response(
+    stream: &mut UnixStream,
+    framed: bool,
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+) {
+    if framed {
+        let mut payload = Vec::with_capacity(16 + stdout.len() + stderr.len());
+        payload.extend_from_slice(HELPER_MAGIC);
+        let code = code.clamp(0, 255) as u32;
+        payload.extend_from_slice(&code.to_be_bytes());
+        payload.extend_from_slice(&(stdout.len() as u32).to_be_bytes());
+        payload.extend_from_slice(&(stderr.len() as u32).to_be_bytes());
+        payload.extend_from_slice(stdout.as_bytes());
+        payload.extend_from_slice(stderr.as_bytes());
+        let _ = stream.write_all(&payload);
+    } else {
+        let payload = format!("{code}\0{stdout}\0{stderr}");
+        let _ = stream.write_all(payload.as_bytes());
+    }
+    let _ = stream.flush();
 }
 
 fn handle_helper_client(mut stream: UnixStream) {
-    let response = match read_helper_command(&mut stream) {
-        Ok(command) => match parse_shell_words(&command) {
-            Ok(args) => dispatch_android_helper(&args),
-            Err(err) => (
-                1,
-                String::new(),
-                format!("Darky helper parse error: {err}\n"),
-            ),
-        },
-        Err(err) => (1, String::new(), format!("{err}\n")),
-    };
-    let (code, stdout, stderr) = response;
-    let payload = format!("{}\0{}\0{}", code, stdout, stderr);
-    let _ = stream.write_all(payload.as_bytes());
-    let _ = stream.flush();
+    let _ = stream.set_read_timeout(Some(HELPER_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HELPER_IO_TIMEOUT));
+    match read_helper_command(&mut stream) {
+        Ok((command, framed)) => {
+            let (code, stdout, stderr) = match parse_shell_words(&command) {
+                Ok(args) => dispatch_android_helper(&args),
+                Err(err) => (
+                    1,
+                    String::new(),
+                    format!("Darky helper parse error: {err}\n"),
+                ),
+            };
+            write_helper_response(&mut stream, framed, code, &stdout, &stderr);
+        }
+        Err((framed, err)) => {
+            write_helper_response(&mut stream, framed, 1, "", &format!("{err}\n"));
+        }
+    }
 }
 
 fn start_android_helper_server(paths: &AndroidGuestPaths) {
@@ -1839,16 +2244,36 @@ fn start_android_helper_server(paths: &AndroidGuestPaths) {
             );
         }
     }
+    let (tx, rx) = mpsc::sync_channel::<UnixStream>(HELPER_QUEUE);
+    let rx = Arc::new(Mutex::new(rx));
+    for worker in 0..HELPER_WORKERS {
+        let rx = Arc::clone(&rx);
+        let _ = thread::Builder::new()
+            .name(format!("darky-helper-{worker}"))
+            .spawn(move || loop {
+                let stream = {
+                    let Ok(queue) = rx.lock() else { break };
+                    match queue.recv() {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    }
+                };
+                handle_helper_client(stream);
+            });
+    }
     let _ = thread::Builder::new()
         .name("darky-helper-server".into())
         .spawn(move || {
             for stream in listener.incoming() {
                 match stream {
-                    Ok(stream) => {
-                        let _ = thread::Builder::new()
-                            .name("darky-helper-client".into())
-                            .spawn(move || handle_helper_client(stream));
-                    }
+                    Ok(stream) => match tx.try_send(stream) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(stream)) => {
+                            log::warn!("Darky helper queue is full; dropping connection");
+                            drop(stream);
+                        }
+                        Err(TrySendError::Disconnected(_)) => break,
+                    },
                     Err(err) => log::warn!("Darky helper socket accept failed: {err}"),
                 }
             }
@@ -1868,6 +2293,7 @@ pub fn android_main(app: AndroidApp) {
     if let Ok(mut slot) = APP.write() {
         *slot = Some(app.clone());
     }
+    start_session_service();
     let paths = prepare_environment(&app);
     start_android_helper_server(&paths);
     start_android_guest_setup(&app, paths.clone());
@@ -1888,6 +2314,7 @@ pub fn android_main(app: AndroidApp) {
     if let Err(err) = event_loop.run_app(Box::new(app)) {
         log::error!("Android event loop error: {err}");
     }
+    stop_session_service();
     if let Ok(mut slot) = APP.write() {
         *slot = None;
     }

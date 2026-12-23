@@ -170,6 +170,69 @@ static int read_response(int fd, struct buffer *response) {
     }
 }
 
+static uint32_t read_be32(const char *data) {
+    const unsigned char *bytes = (const unsigned char *)data;
+    return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
+           ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+}
+
+/*
+ * Responses from newer app builds start with the "DKY1" magic followed by
+ * big-endian exit code, stdout length and stderr length, then the two raw
+ * byte streams. Older builds send "code\0stdout\0stderr", which is still
+ * accepted for compatibility.
+ */
+static int parse_response(const struct buffer *response, int *exit_code,
+                          const char **stdout_data, size_t *stdout_len,
+                          const char **stderr_data, size_t *stderr_len) {
+    if (response->len >= 4 && memcmp(response->data, "DKY1", 4) == 0) {
+        if (response->len < 16) {
+            return -1;
+        }
+        uint32_t code = read_be32(response->data + 4);
+        uint32_t out_len = read_be32(response->data + 8);
+        uint32_t err_len = read_be32(response->data + 12);
+        if (code > 255) {
+            return -1;
+        }
+        if ((uint64_t)out_len + (uint64_t)err_len > response->len - 16) {
+            return -1;
+        }
+        *exit_code = (int)code;
+        *stdout_data = response->data + 16;
+        *stdout_len = (size_t)out_len;
+        *stderr_data = response->data + 16 + (size_t)out_len;
+        *stderr_len = (size_t)err_len;
+        return 0;
+    }
+
+    const char *first_nul = memchr(response->data, '\0', response->len);
+    if (first_nul == NULL) {
+        return -1;
+    }
+    const char *second_nul =
+        memchr(first_nul + 1, '\0', response->len - (size_t)(first_nul + 1 - response->data));
+    if (second_nul == NULL) {
+        return -1;
+    }
+    errno = 0;
+    char *end = NULL;
+    long code = strtol(response->data, &end, 10);
+    if (errno != 0 || end != first_nul || code < 0 || code > 255) {
+        return -1;
+    }
+    const char *out_data = first_nul + 1;
+    size_t out_len = (size_t)(second_nul - out_data);
+    const char *err_data = second_nul + 1;
+    size_t err_len = response->len - (size_t)(err_data - response->data);
+    *exit_code = (int)code;
+    *stdout_data = out_data;
+    *stdout_len = out_len;
+    *stderr_data = err_data;
+    *stderr_len = err_len;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *program = argc > 0 && argv[0] && argv[0][0] ? base_name(argv[0])
                                                             : "darky";
@@ -207,13 +270,26 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    if (buffer_reserve(&request, 1) != 0) {
+    if (request.len > UINT32_MAX) {
+        fputs("Darky helper: request too large\n", stderr);
+        buffer_free(&request);
+        return 1;
+    }
+    uint32_t command_len = (uint32_t)request.len;
+    if (buffer_reserve(&request, 8) != 0) {
         fputs("Darky helper: out of memory\n", stderr);
         buffer_free(&request);
         return 1;
     }
-    /* The request is one NUL-terminated command line. */
-    request.data[request.len++] = '\0';
+    /* Framed request: "DKY1" + big-endian command length + command bytes. */
+    memmove(request.data + 8, request.data, command_len);
+    memcpy(request.data, "DKY1", 4);
+    request.data[4] = (char)((command_len >> 24) & 0xffu);
+    request.data[5] = (char)((command_len >> 16) & 0xffu);
+    request.data[6] = (char)((command_len >> 8) & 0xffu);
+    request.data[7] = (char)(command_len & 0xffu);
+    request.len = (size_t)command_len + 8;
+    request.data[request.len] = '\0';
 
     const char *socket_path = getenv("DARKY_ANDROID_SOCKET");
     if (!socket_path || socket_path[0] == '\0') {
@@ -254,44 +330,29 @@ int main(int argc, char **argv) {
         }
     }
 
-    char *first_nul = memchr(response.data, '\0', response.len);
-    if (first_nul == NULL) {
-        fputs("Darky helper: malformed response from app\n", stderr);
+    int exit_code = 0;
+    const char *stdout_data = NULL;
+    const char *stderr_data = NULL;
+    size_t stdout_len = 0;
+    size_t stderr_len = 0;
+    if (parse_response(&response, &exit_code, &stdout_data, &stdout_len,
+                       &stderr_data, &stderr_len) != 0) {
+        fputs("Darky helper: malformed or invalid response from app\n", stderr);
         buffer_free(&response);
         return 1;
     }
-    char *second_nul =
-        memchr(first_nul + 1, '\0', response.len - (size_t)(first_nul + 1 - response.data));
-    if (second_nul == NULL) {
-        fputs("Darky helper: malformed response from app\n", stderr);
-        buffer_free(&response);
-        return 1;
-    }
-
-    errno = 0;
-    char *end = NULL;
-    long exit_code = strtol(response.data, &end, 10);
-    if (errno != 0 || end != first_nul || exit_code < 0 || exit_code > 255) {
-        fputs("Darky helper: invalid exit status from app\n", stderr);
-        buffer_free(&response);
-        return 1;
-    }
-
-    const char *stdout_data = first_nul + 1;
-    size_t stdout_len = (size_t)(second_nul - stdout_data);
-    const char *stderr_data = second_nul + 1;
-    size_t stderr_len =
-        response.len - (size_t)(stderr_data - response.data);
-    if (stdout_len > 0 && write_all(STDOUT_FILENO, stdout_data, stdout_len) != 0) {
+    if (stdout_len > 0 &&
+        write_all(STDOUT_FILENO, stdout_data, stdout_len) != 0) {
         fprintf(stderr, "Darky helper: cannot write stdout: %s\n",
                 strerror(errno));
         buffer_free(&response);
         return 1;
     }
-    if (stderr_len > 0 && write_all(STDERR_FILENO, stderr_data, stderr_len) != 0) {
+    if (stderr_len > 0 &&
+        write_all(STDERR_FILENO, stderr_data, stderr_len) != 0) {
         buffer_free(&response);
         return 1;
     }
     buffer_free(&response);
-    return (int)exit_code;
+    return exit_code;
 }
