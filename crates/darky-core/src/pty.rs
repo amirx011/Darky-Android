@@ -268,13 +268,88 @@ fn guest_path_for_cwd(cwd: Option<&str>) -> Option<String> {
     candidate.is_dir().then(|| host_to_guest(candidate))
 }
 
+/// Normalise a Java/Android timezone ID into a value glibc's `tzset` accepts.
+/// Android usually reports an IANA name such as `Asia/Tehran`, but some
+/// devices only expose fixed offsets such as `GMT+03:30`. POSIX offsets have
+/// the opposite sign and need a bracketed name, so convert them explicitly.
+pub fn normalize_timezone_id(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 64 || value.contains("..") {
+        return None;
+    }
+    let offset = value
+        .strip_prefix("GMT")
+        .or_else(|| value.strip_prefix("UTC"))
+        .map(str::trim);
+    if let Some(rest) = offset {
+        if rest.is_empty() {
+            return Some("UTC".to_string());
+        }
+        let sign = match rest.as_bytes()[0] {
+            b'+' => 1i32,
+            b'-' => -1,
+            _ => return None,
+        };
+        let digits: String = rest[1..].chars().filter(|c| *c != ':').collect();
+        if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let (hours, minutes) = match digits.len() {
+            1 | 2 => (digits.parse::<i32>().ok()?, 0),
+            3 => (
+                digits[..1].parse::<i32>().ok()?,
+                digits[1..].parse::<i32>().ok()?,
+            ),
+            4 => (
+                digits[..2].parse::<i32>().ok()?,
+                digits[2..].parse::<i32>().ok()?,
+            ),
+            _ => return None,
+        };
+        if hours > 14 || minutes >= 60 {
+            return None;
+        }
+        let total = sign * (hours * 60 + minutes);
+        let posix = -total;
+        let p_sign = if posix >= 0 { '+' } else { '-' };
+        let abs = posix.abs();
+        let label_sign = if sign > 0 { '+' } else { '-' };
+        return Some(format!(
+            "<{label_sign}{:02}{:02}>{p_sign}{:02}:{:02}",
+            hours,
+            minutes,
+            abs / 60,
+            abs % 60
+        ));
+    }
+    let valid = value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-'));
+    if valid {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+fn guest_timezone() -> Option<String> {
+    std::env::var("DARKY_ANDROID_TIMEZONE")
+        .ok()
+        .and_then(|value| normalize_timezone_id(&value))
+        .or_else(|| {
+            std::env::var("TZ")
+                .ok()
+                .and_then(|value| normalize_timezone_id(&value))
+        })
+}
+
 pub fn android_guest_env(term: &str, colorfgbg: &str, shell: &str) -> Vec<(String, String)> {
     let shell = if shell.trim().is_empty() {
         "/bin/bash"
     } else {
         shell.trim()
     };
-    vec![
+    let mut env = vec![
         ("HOME".to_string(), GUEST_HOME.to_string()),
         ("PREFIX".to_string(), GUEST_PREFIX.to_string()),
         (
@@ -303,7 +378,11 @@ pub fn android_guest_env(term: &str, colorfgbg: &str, shell: &str) -> Vec<(Strin
             "DARKY_ANDROID_SOCKET".to_string(),
             "/run/darky/am.sock".to_string(),
         ),
-    ]
+    ];
+    if let Some(zone) = guest_timezone() {
+        env.push(("TZ".to_string(), zone));
+    }
+    env
 }
 
 pub fn android_guest_bind_args() -> Vec<OsString> {
@@ -1278,5 +1357,25 @@ mod tests {
             elapsed < Duration::from_millis(900),
             "close_all took {elapsed:?}; sessions were reaped sequentially"
         );
+    }
+    #[test]
+    fn timezone_id_normalisation_handles_iana_and_fixed_offsets() {
+        assert_eq!(
+            normalize_timezone_id("Asia/Tehran").as_deref(),
+            Some("Asia/Tehran")
+        );
+        assert_eq!(
+            normalize_timezone_id("GMT+03:30").as_deref(),
+            Some("<+0330>-03:30")
+        );
+        assert_eq!(
+            normalize_timezone_id("GMT-05:00").as_deref(),
+            Some("<-0500>+05:00")
+        );
+        assert_eq!(normalize_timezone_id("UTC").as_deref(), Some("UTC"));
+        assert_eq!(normalize_timezone_id("UTC+0330").as_deref(), Some("<+0330>-03:30"));
+        assert_eq!(normalize_timezone_id("../etc/passwd"), None);
+        assert_eq!(normalize_timezone_id(""), None);
+        assert_eq!(normalize_timezone_id("GMT+bad"), None);
     }
 }

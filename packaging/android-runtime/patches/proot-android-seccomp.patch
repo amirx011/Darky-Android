@@ -1,19 +1,6 @@
-diff --git a/src/GNUmakefile b/src/GNUmakefile
-index 168a044..5064772 100644
---- a/src/GNUmakefile
-+++ b/src/GNUmakefile
-@@ -58,6 +58,7 @@ OBJECTS += \
- 	tracee/mem.o		\
- 	tracee/reg.o		\
- 	tracee/event.o		\
-+	tracee/android_seccomp.o	\
- 	ptrace/ptrace.o		\
- 	ptrace/user.o		\
- 	ptrace/wait.o		\
 diff --git a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symlink/link2symlink.c
-index 3484da5..f3d728b 100644
---- a/src/extension/link2symlink/link2symlink.c
-+++ b/src/extension/link2symlink/link2symlink.c
+--- a/src/extension/link2symlink/link2symlink.c	2023-05-13 10:38:11.000000000 +0330
++++ b/src/extension/link2symlink/link2symlink.c	2026-12-24 01:12:38.365430749 +0330
 @@ -1,20 +1,27 @@
  #include <stdio.h>     /* rename(2), */
 +#include <stdarg.h>
@@ -42,7 +29,7 @@ index 3484da5..f3d728b 100644
  
  #define PREFIX ".l2s."
  #define DELETED_SUFFIX " (deleted)"
-@@ -29,7 +36,7 @@ static int my_readlink(const char symlink[PATH_MAX], char value[PATH_MAX])
+@@ -29,7 +36,7 @@
  
  	size = readlink(symlink, value, PATH_MAX);
  	if (size < 0)
@@ -51,7 +38,7 @@ index 3484da5..f3d728b 100644
  	if (size >= PATH_MAX)
  		return -ENAMETOOLONG;
  	value[size] = '\0';
-@@ -68,7 +75,7 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg)
+@@ -68,7 +75,7 @@
  	/* Sanity check: directories can't be linked.  */
  	status = lstat(original, &statl);
  	if (status < 0)
@@ -60,7 +47,7 @@ index 3484da5..f3d728b 100644
  	if (S_ISDIR(statl.st_mode))
  		return -EPERM;
  
-@@ -116,17 +123,17 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg)
+@@ -116,17 +123,17 @@
  		strcat(final, ".0002");
  		status = rename(original, final);
  		if (status < 0)
@@ -83,7 +70,7 @@ index 3484da5..f3d728b 100644
  	} else {
  		/*Move the original content to new location, by incrementing count at end of path. */
  		size = my_readlink(intermediate, final);
-@@ -141,15 +148,15 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg)
+@@ -141,15 +148,15 @@
  
  		status = rename(final, new_final);
  		if (status < 0)
@@ -102,7 +89,7 @@ index 3484da5..f3d728b 100644
  	}
  
  	status = set_sysarg_path(tracee, intermediate, sysarg);
-@@ -220,27 +227,307 @@ static int decrement_link_count(Tracee *tracee, Reg sysarg)
+@@ -220,28 +227,308 @@
  
  		status = rename(final, new_final);
  		if (status < 0)
@@ -301,7 +288,7 @@ index 3484da5..f3d728b 100644
 +	if (dirent64) {
 +		reclen_offset = 16;
 +		name_offset = 19;
- 	}
++	}
 +	else {
 +		reclen_offset = 2 * sizeof_word(tracee);
 +		name_offset = reclen_offset + 2;
@@ -408,14 +395,15 @@ index 3484da5..f3d728b 100644
 +				    kept - first_modified);
 +		if (status < 0)
 +			return 0;
-+	}
-+
+ 	}
+ 
 +	if (kept != length)
 +		poke_reg(tracee, SYSARG_RESULT, kept);
- 
++
  	return 0;
  }
-@@ -255,6 +542,9 @@ static int handle_sysexit_end(Tracee *tracee)
+ 
+@@ -255,6 +542,9 @@
  
  	sysnum = get_sysnum(tracee, ORIGINAL);
  
@@ -425,7 +413,7 @@ index 3484da5..f3d728b 100644
  	switch (sysnum) {
  
  	case PR_fstatat64:                 //int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags);
-@@ -342,7 +632,7 @@ static int handle_sysexit_end(Tracee *tracee)
+@@ -342,7 +632,7 @@
  
  		final_proc: status = lstat(final,&finalStat);
  		if (status < 0)
@@ -434,7 +422,7 @@ index 3484da5..f3d728b 100644
  
  		finalStat.st_nlink = atoi(final + strlen(final) - 4);
  
-@@ -354,7 +644,36 @@ static int handle_sysexit_end(Tracee *tracee)
+@@ -354,7 +644,36 @@
  		else
  			sysarg_stat = SYSARG_2;
  
@@ -472,7 +460,7 @@ index 3484da5..f3d728b 100644
  		if (status < 0)
  			return status;
  
-@@ -370,13 +689,27 @@ static int handle_sysexit_end(Tracee *tracee)
+@@ -370,13 +689,27 @@
   * When @translated_path is a faked hard-link, replace it with the
   * point it (internally) points to.
   */
@@ -501,16 +489,77 @@ index 3484da5..f3d728b 100644
  	status = my_readlink(translated_path, path);
  	if (status < 0)
  		return;
-@@ -435,6 +768,8 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
+@@ -411,6 +744,30 @@
+  * Handler for this @extension.  It is triggered each time an @event
+  * occurred.  See ExtensionEvent for the meaning of @data1 and @data2.
+  */
++/**
++ * Rewrite the current link()/linkat() syscall into symlink()/symlinkat().
++ * @oldpath_reg holds the already-translated target path (the intermediate
++ * ".l2s." symlink), and @newpath_reg holds the translated new link path.
++ * Architectures without the legacy symlink(2) syscall (arm64) must use
++ * symlinkat(2) with AT_FDCWD.
++ */
++static void replace_link_with_symlink(Tracee *tracee, Reg oldpath_reg, Reg newpath_reg)
++{
++	word_t target = peek_reg(tracee, CURRENT, oldpath_reg);
++	word_t linkpath = peek_reg(tracee, CURRENT, newpath_reg);
++
++	if (detranslate_sysnum(get_abi(tracee), PR_symlink) == SYSCALL_AVOIDER) {
++		set_sysnum(tracee, PR_symlinkat);
++		poke_reg(tracee, SYSARG_1, target);
++		poke_reg(tracee, SYSARG_2, AT_FDCWD);
++		poke_reg(tracee, SYSARG_3, linkpath);
++	} else {
++		set_sysnum(tracee, PR_symlink);
++		poke_reg(tracee, SYSARG_1, target);
++		poke_reg(tracee, SYSARG_2, linkpath);
++	}
++}
++
+ int link2symlink_callback(Extension *extension, ExtensionEvent event,
+ 			intptr_t data1, intptr_t data2 UNUSED)
+ {
+@@ -435,6 +792,9 @@
  			{ PR_stat64,		FILTER_SYSEXIT },
  			{ PR_rename,		FILTER_SYSEXIT },
  			{ PR_renameat,		FILTER_SYSEXIT },
++			{ PR_renameat2,		FILTER_SYSEXIT },
 +			{ PR_getdents,		FILTER_SYSEXIT },
 +			{ PR_getdents64,	FILTER_SYSEXIT },
  			FILTERED_SYSNUM_END,
  		};
  		extension->filtered_sysnums = filtered_sysnums;
-@@ -548,7 +883,7 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
+@@ -457,6 +817,7 @@
+ 			break;
+ 
+ 		case PR_renameat:
++		case PR_renameat2:
+ 			/*int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
+ 			 *If newpath is a psuedo hard link decrement the link count.
+ 			 */
+@@ -507,7 +868,7 @@
+ 			if (status < 0)
+ 				return status;
+ 
+-			set_sysnum(tracee, PR_symlink);
++			replace_link_with_symlink(tracee, SYSARG_1, SYSARG_2);
+ 			break;
+ 
+ 		case PR_linkat:
+@@ -531,10 +892,7 @@
+ 			if (status < 0)
+ 				return status;
+ 
+-			poke_reg(tracee, SYSARG_1, peek_reg(tracee, CURRENT, SYSARG_2));
+-			poke_reg(tracee, SYSARG_2, peek_reg(tracee, CURRENT, SYSARG_4));
+-
+-			set_sysnum(tracee, PR_symlink);
++			replace_link_with_symlink(tracee, SYSARG_2, SYSARG_4);
+ 			break;
+ 
+ 		default:
+@@ -548,7 +906,7 @@
  	}
  
  	case TRANSLATED_PATH:
@@ -519,10 +568,20 @@ index 3484da5..f3d728b 100644
  		return 0;
  
  	default:
+diff --git a/src/GNUmakefile b/src/GNUmakefile
+--- a/src/GNUmakefile	2023-05-13 10:38:11.000000000 +0330
++++ b/src/GNUmakefile	2026-12-24 01:07:59.386315801 +0330
+@@ -58,6 +58,7 @@
+ 	tracee/mem.o		\
+ 	tracee/reg.o		\
+ 	tracee/event.o		\
++	tracee/android_seccomp.o	\
+ 	ptrace/ptrace.o		\
+ 	ptrace/user.o		\
+ 	ptrace/wait.o		\
 diff --git a/src/syscall/enter.c b/src/syscall/enter.c
-index 6bee61a..df8c956 100644
---- a/src/syscall/enter.c
-+++ b/src/syscall/enter.c
+--- a/src/syscall/enter.c	2023-05-13 10:38:11.000000000 +0330
++++ b/src/syscall/enter.c	2026-12-24 01:07:59.387043588 +0330
 @@ -28,6 +28,8 @@
  #include <limits.h>      /* PATH_MAX, */
  #include <string.h>      /* strcpy */
@@ -532,7 +591,7 @@ index 6bee61a..df8c956 100644
  #include "syscall/syscall.h"
  #include "syscall/sysnum.h"
  #include "syscall/socket.h"
-@@ -580,6 +582,26 @@ int translate_syscall_enter(Tracee *tracee)
+@@ -580,6 +582,26 @@
  			status = 0;
  		}
  		break;
@@ -560,10 +619,9 @@ index 6bee61a..df8c956 100644
  
  end:
 diff --git a/src/syscall/syscall.c b/src/syscall/syscall.c
-index 8991a40..9e15a3b 100644
---- a/src/syscall/syscall.c
-+++ b/src/syscall/syscall.c
-@@ -111,16 +111,27 @@ void translate_syscall(Tracee *tracee)
+--- a/src/syscall/syscall.c	2023-05-13 10:38:11.000000000 +0330
++++ b/src/syscall/syscall.c	2026-12-24 01:07:59.387119712 +0330
+@@ -111,16 +111,27 @@
  		return;
  
  	if (is_enter_stage) {
@@ -592,7 +650,7 @@ index 8991a40..9e15a3b 100644
  			save_current_regs(tracee, ORIGINAL);
  			status = translate_syscall_enter(tracee);
  			save_current_regs(tracee, MODIFIED);
-@@ -166,6 +177,7 @@ void translate_syscall(Tracee *tracee)
+@@ -166,6 +177,7 @@
  
  		/* Reset the tracee's status. */
  		tracee->status = 0;
@@ -601,10 +659,8 @@ index 8991a40..9e15a3b 100644
  		/* Insert the next chained syscall, if any.  */
  		if (tracee->chain.syscalls != NULL)
 diff --git a/src/tracee/android_seccomp.c b/src/tracee/android_seccomp.c
-new file mode 100644
-index 0000000..c8ad239
---- /dev/null
-+++ b/src/tracee/android_seccomp.c
+--- a/src/tracee/android_seccomp.c	1970-01-01 03:30:00.000000000 +0330
++++ b/src/tracee/android_seccomp.c	2026-12-24 01:07:59.387266341 +0330
 @@ -0,0 +1,493 @@
 +/* -*- c-set-style: "K&R"; c-basic-offset: 8 -*-
 + *
@@ -1100,10 +1156,8 @@ index 0000000..c8ad239
 +	return 0;
 +}
 diff --git a/src/tracee/android_seccomp.h b/src/tracee/android_seccomp.h
-new file mode 100644
-index 0000000..eb18789
---- /dev/null
-+++ b/src/tracee/android_seccomp.h
+--- a/src/tracee/android_seccomp.h	1970-01-01 03:30:00.000000000 +0330
++++ b/src/tracee/android_seccomp.h	2026-12-24 01:07:59.387331287 +0330
 @@ -0,0 +1,12 @@
 +/* Outer (Android app) seccomp policy compatibility. */
 +#ifndef TRACEE_ANDROID_SECCOMP_H
@@ -1118,9 +1172,8 @@ index 0000000..eb18789
 +
 +#endif /* TRACEE_ANDROID_SECCOMP_H */
 diff --git a/src/tracee/event.c b/src/tracee/event.c
-index ce59f07..8e5ebd7 100644
---- a/src/tracee/event.c
-+++ b/src/tracee/event.c
+--- a/src/tracee/event.c	2023-05-13 10:38:11.000000000 +0330
++++ b/src/tracee/event.c	2026-12-24 01:07:59.387420141 +0330
 @@ -38,6 +38,7 @@
  #include <linux/version.h> /* KERNEL_VERSION, */
  
@@ -1129,7 +1182,7 @@ index ce59f07..8e5ebd7 100644
  #include "cli/note.h"
  #include "path/path.h"
  #include "path/binding.h"
-@@ -546,9 +547,17 @@ static int handle_tracee_event_kernel_4_8(Tracee *tracee, int tracee_status)
+@@ -546,9 +547,17 @@
  					tracee->sysexit_pending = false;
  				}
  				/* Fall through.  */
@@ -1148,7 +1201,7 @@ index ce59f07..8e5ebd7 100644
  				/* This syscall has disabled seccomp.  */
  				if (tracee->seccomp == DISABLING) {
  					tracee->restart_how = PTRACE_SYSCALL;
-@@ -556,6 +565,7 @@ static int handle_tracee_event_kernel_4_8(Tracee *tracee, int tracee_status)
+@@ -556,6 +565,7 @@
  				}
  
  				break;
@@ -1156,7 +1209,7 @@ index ce59f07..8e5ebd7 100644
  
  			case DISABLING:
  				/* Seccomp was disabled by the
-@@ -601,6 +611,43 @@ static int handle_tracee_event_kernel_4_8(Tracee *tracee, int tracee_status)
+@@ -601,6 +611,43 @@
  			}
  			break;
  
@@ -1200,7 +1253,7 @@ index ce59f07..8e5ebd7 100644
  		default:
  			/* Deliver this signal as-is.  */
  			break;
-@@ -734,9 +781,17 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
+@@ -734,9 +781,17 @@
  					tracee->sysexit_pending = false;
  				}
  				/* Fall through.  */
@@ -1219,7 +1272,7 @@ index ce59f07..8e5ebd7 100644
  				/* This syscall has disabled seccomp.  */
  				if (tracee->seccomp == DISABLING) {
  					tracee->restart_how = PTRACE_SYSCALL;
-@@ -744,6 +799,7 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
+@@ -744,6 +799,7 @@
  				}
  
  				break;
@@ -1227,7 +1280,7 @@ index ce59f07..8e5ebd7 100644
  
  			case DISABLING:
  				/* Seccomp was disabled by the
-@@ -830,6 +886,43 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
+@@ -830,6 +886,43 @@
  			}
  			break;
  
@@ -1272,10 +1325,9 @@ index ce59f07..8e5ebd7 100644
  			/* Deliver this signal as-is.  */
  			break;
 diff --git a/src/tracee/reg.c b/src/tracee/reg.c
-index a0c1784..9589e40 100644
---- a/src/tracee/reg.c
-+++ b/src/tracee/reg.c
-@@ -267,15 +267,21 @@ int fetch_regs(Tracee *tracee)
+--- a/src/tracee/reg.c	2023-05-13 10:38:11.000000000 +0330
++++ b/src/tracee/reg.c	2026-12-24 01:07:59.387542363 +0330
+@@ -267,15 +267,21 @@
   * back to the process, if necessary.  This function returns -errno if
   * an error occured, 0 otherwise.
   */
@@ -1299,7 +1351,7 @@ index a0c1784..9589e40 100644
  			/* Restore the sysarg register only if it is
  			 * not the same as the result register.  Note:
  			 * it's never the case on x86 architectures,
-@@ -283,13 +289,18 @@ int push_regs(Tracee *tracee)
+@@ -283,13 +289,18 @@
  			 * would introduce useless complexity because
  			 * of the multiple ABI support.  */
  #if defined(ARCH_X86) || defined(ARCH_X86_64)
@@ -1321,7 +1373,7 @@ index a0c1784..9589e40 100644
  			RESTORE(SYSARG_1);
  			RESTORE(SYSARG_2);
  			RESTORE(SYSARG_3);
-@@ -306,7 +317,7 @@ int push_regs(Tracee *tracee)
+@@ -306,7 +317,7 @@
  		/* Update syscall number if needed.  On arm64, a new
  		 * subcommand has been added to PTRACE_{S,G}ETREGSET
  		 * to allow write/read of current sycall number.  */
@@ -1330,7 +1382,7 @@ index a0c1784..9589e40 100644
  			regs.iov_base = &current_sysnum;
  			regs.iov_len = sizeof(current_sysnum);
  			status = ptrace(PTRACE_SETREGSET, tracee->pid, NT_ARM_SYSTEM_CALL, &regs);
-@@ -325,7 +336,7 @@ int push_regs(Tracee *tracee)
+@@ -325,7 +336,7 @@
  		 * change effectively the syscall number during a
  		 * ptrace-stop.  */
  		word_t current_sysnum = REG(tracee, CURRENT, SYSARG_NUM);
@@ -1339,7 +1391,7 @@ index a0c1784..9589e40 100644
  			status = ptrace(PTRACE_SET_SYSCALL, tracee->pid, 0, current_sysnum);
  			if (status < 0)
  				note(tracee, WARNING, SYSTEM, "can't set the syscall number");
-@@ -340,3 +351,8 @@ int push_regs(Tracee *tracee)
+@@ -340,3 +351,8 @@
  
  	return 0;
  }
@@ -1349,10 +1401,9 @@ index a0c1784..9589e40 100644
 +	return push_specific_regs(tracee, true);
 +}
 diff --git a/src/tracee/reg.h b/src/tracee/reg.h
-index 1656b67..98fb358 100644
---- a/src/tracee/reg.h
-+++ b/src/tracee/reg.h
-@@ -44,6 +44,7 @@ typedef enum {
+--- a/src/tracee/reg.h	2023-05-13 10:38:11.000000000 +0330
++++ b/src/tracee/reg.h	2026-12-24 01:07:59.387612580 +0330
+@@ -44,6 +44,7 @@
  
  extern int fetch_regs(Tracee *tracee);
  extern int push_regs(Tracee *tracee);
@@ -1361,10 +1412,9 @@ index 1656b67..98fb358 100644
  extern word_t peek_reg(const Tracee *tracee, RegVersion version, Reg reg);
  extern void poke_reg(Tracee *tracee, Reg reg, word_t value);
 diff --git a/src/tracee/tracee.h b/src/tracee/tracee.h
-index 3e71e7d..c6ab82b 100644
---- a/src/tracee/tracee.h
-+++ b/src/tracee/tracee.h
-@@ -44,6 +44,7 @@ typedef enum {
+--- a/src/tracee/tracee.h	2023-05-13 10:38:11.000000000 +0330
++++ b/src/tracee/tracee.h	2026-12-24 01:07:59.387675661 +0330
+@@ -44,6 +44,7 @@
  	CURRENT  = 0,
  	ORIGINAL = 1,
  	MODIFIED = 2,
@@ -1372,7 +1422,7 @@ index 3e71e7d..c6ab82b 100644
  	NB_REG_VERSION
  } RegVersion;
  
-@@ -159,6 +160,27 @@ typedef struct tracee {
+@@ -159,6 +160,27 @@
  	struct user_regs_struct _regs[NB_REG_VERSION];
  	bool _regs_were_changed;
  	bool restore_original_regs;
@@ -1400,3 +1450,12 @@ index 3e71e7d..c6ab82b 100644
  
  	/* State for the special handling of SIGSTOP.  */
  	enum {
+diff --git a/src/syscall/sysnums-arm64.h b/src/syscall/sysnums-arm64.h
+--- a/src/syscall/sysnums-arm64.h
++++ b/src/syscall/sysnums-arm64.h
+@@ -276,4 +276,5 @@ static const Sysnum sysnums_arm64[] = {
+ 	[ 275 ] = PR_sched_getattr,
+ 	[ 276 ] = PR_renameat2,
+ 	[ 291 ] = PR_statx,
++	[ 439 ] = PR_faccessat2,
+ };

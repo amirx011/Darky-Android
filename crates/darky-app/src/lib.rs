@@ -359,7 +359,6 @@ pub struct TabInfo<'a> {
 }
 
 type PtyQueue = Arc<Mutex<VecDeque<(usize, PtyEvent)>>>;
-type ShellInstallSlot = Arc<Mutex<Option<(String, Result<std::path::PathBuf, String>)>>>;
 type StarshipInstallSlot = Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>;
 
 /// Pixels scrolled per wheel notch in the settings panel.
@@ -1000,7 +999,6 @@ struct App {
     scene: Scene,
     pty: Arc<PtyManager>,
     pty_events: PtyQueue,
-    shell_install_slot: ShellInstallSlot,
     starship_install_slot: StarshipInstallSlot,
     starship_installing: bool,
     tabs: Vec<Tab>,
@@ -1365,7 +1363,6 @@ impl App {
             scene: Scene::new(),
             pty: Arc::new(PtyManager::new()),
             pty_events: Arc::new(Mutex::new(VecDeque::new())),
-            shell_install_slot: Arc::new(Mutex::new(None)),
             starship_install_slot: Arc::new(Mutex::new(None)),
             starship_installing: false,
             tabs: Vec::new(),
@@ -4813,7 +4810,6 @@ impl App {
         self.ui.settings_open = !self.ui.settings_open;
         self.ui.theme_menu_open = false;
         self.ui.starship_menu_open = false;
-        self.ui.shell_pending = None;
         self.ui.android_help = false;
         self.ui.settings_scroll = 0.0;
         self.ui.settings_notice = None;
@@ -4825,92 +4821,10 @@ impl App {
         self.ui.settings_open = false;
         self.ui.theme_menu_open = false;
         self.ui.starship_menu_open = false;
-        self.ui.shell_pending = None;
         self.ui.android_help = false;
         self.ui.settings_scroll = 0.0;
         self.ui.settings_notice = None;
         self.ui.drag_slider = None;
-        self.request_redraw();
-    }
-
-    fn select_shell(&mut self, id: &str) {
-        let msg = messages(self.lang);
-        if id == "system" {
-            self.config.shell.clear();
-            darky_core::pty::set_android_guest_shell(None);
-            self.ui.shell_pending = None;
-            self.ui.settings_notice = Some((fmt_arg(msg.shell_selected, msg.shell_system), false));
-            self.schedule_save();
-            self.request_redraw();
-            return;
-        }
-        match integrations::find_shell(id) {
-            Some(path) => {
-                self.config.shell = path.to_string_lossy().into_owned();
-                darky_core::pty::set_android_guest_shell(Some(&self.config.shell));
-                self.ui.shell_pending = None;
-                self.ui.settings_notice = Some((
-                    fmt_arg(msg.shell_selected, integrations::shell_display_name(id)),
-                    false,
-                ));
-                if integrations::find_starship().is_some() {
-                    let _ = integrations::enable_starship_prompt(&self.config.shell);
-                }
-                self.schedule_save();
-            }
-            None => {
-                // Never install without explicit permission: show the prompt.
-                self.ui.shell_pending = Some(id.to_string());
-            }
-        }
-        self.request_redraw();
-    }
-
-    fn confirm_shell_install(&mut self) {
-        let Some(shell) = self.ui.shell_pending.take() else {
-            return;
-        };
-        self.ui.shell_installing = Some(shell.clone());
-        self.ui.settings_notice = None;
-        let slot = Arc::clone(&self.shell_install_slot);
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            let outcome = integrations::install_shell(&shell);
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some((shell, outcome));
-            }
-            proxy.wake_up();
-        });
-        self.request_redraw();
-    }
-
-    fn poll_shell_install(&mut self) {
-        let result = self
-            .shell_install_slot
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        let Some((shell, outcome)) = result else {
-            return;
-        };
-        self.ui.shell_installing = None;
-        let msg = messages(self.lang);
-        let display = integrations::shell_display_name(&shell);
-        match outcome {
-            Ok(path) => {
-                self.config.shell = path.to_string_lossy().into_owned();
-                darky_core::pty::set_android_guest_shell(Some(&self.config.shell));
-                self.ui.settings_notice = Some((fmt_arg(msg.shell_installed, display), false));
-                if integrations::find_starship().is_some() {
-                    let _ = integrations::enable_starship_prompt(&self.config.shell);
-                }
-                self.schedule_save();
-            }
-            Err(err) => {
-                let prefix = fmt_arg(msg.shell_install_failed, display);
-                self.ui.settings_notice = Some((format!("{prefix}{err}"), true));
-            }
-        }
         self.request_redraw();
     }
 
@@ -5007,20 +4921,6 @@ impl App {
         let (min, max) = kind.range();
         let raw = min + (max - min) * t;
         match kind {
-            SliderKind::Opacity => {
-                let value = ((raw * 100.0).round() / 100.0).clamp(0.6, 1.0);
-                self.config.opacity = value;
-                self.config.preset = self
-                    .presets
-                    .looks
-                    .iter()
-                    .find(|(_, look)| (look.opacity - value).abs() < 0.005)
-                    .map(|(id, _)| id.clone())
-                    .unwrap_or_else(|| "custom".to_string());
-            }
-            SliderKind::BackgroundBlur => {
-                self.config.background_blur = ((raw * 100.0).round() / 100.0).clamp(0.0, 1.0);
-            }
             SliderKind::FontSize => {
                 self.config.font_size = raw.round().clamp(10.0, 22.0);
             }
@@ -5147,6 +5047,14 @@ impl App {
             HitAction::SelectTab(index) => self.select_group(index),
             HitAction::SettingsToggle => self.toggle_settings(),
             HitAction::SettingsClose => self.close_settings(),
+            HitAction::SettingsTab(tab) => {
+                self.ui.settings_tab = tab;
+                self.ui.settings_scroll = 0.0;
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                        self.ui.drag_slider = None;
+                self.request_redraw();
+            }
             HitAction::WinMin => {
                 if let Some(window) = &self.window {
                     window.set_minimized(true);
@@ -5189,42 +5097,13 @@ impl App {
                     self.schedule_save();
                 }
             }
-            HitAction::OpenLink(url) => open_url(&url),
             HitAction::StarshipPick(palette) => {
                 self.ui.starship_menu_open = false;
                 self.pick_starship_theme(&palette);
             }
-            HitAction::Look(id) => {
-                if let Some(look) = self.presets.looks.get(&id) {
-                    self.config.preset = id;
-                    self.config.opacity = look.opacity;
-                    self.apply_config();
-                    self.schedule_save();
-                }
-            }
             HitAction::Slider(kind) => {
                 self.ui.drag_slider = Some(kind);
                 self.update_slider(kind, hit.rect, _x);
-            }
-            HitAction::FontFamily => {
-                if !cfg!(target_os = "android") {
-                    const FONTS: [&str; 3] =
-                        ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
-                    let current = self.config.font_family.as_str();
-                    let next = match FONTS.iter().position(|f| *f == current) {
-                        Some(i) => FONTS[(i + 1) % FONTS.len()],
-                        None => "JetBrainsMono Nerd Font",
-                    };
-                    self.config.font_family = next.to_string();
-                    self.apply_config();
-                    self.schedule_save();
-                }
-            }
-            HitAction::ShellSelect(id) => self.select_shell(&id),
-            HitAction::ShellInstallConfirm => self.confirm_shell_install(),
-            HitAction::ShellInstallCancel => {
-                self.ui.shell_pending = None;
-                self.request_redraw();
             }
             HitAction::Noop => {}
             HitAction::RestoreSessionToggle => {
@@ -5768,18 +5647,6 @@ impl App {
             }
             return;
         }
-        if self.ui.shell_pending.is_some() {
-            if event.state == ElementState::Pressed
-                && matches!(event.logical_key, Key::Named(NamedKey::Escape))
-            {
-                self.ui.shell_pending = None;
-                self.request_redraw();
-            }
-            return;
-        }
-        if self.ui.shell_installing.is_some() {
-            return;
-        }
         if self.ui.theme_menu_open || self.ui.starship_menu_open {
             if event.state == ElementState::Pressed
                 && matches!(event.logical_key, Key::Named(NamedKey::Escape))
@@ -5885,9 +5752,7 @@ impl App {
 
     fn handle_ime_commit(&mut self, text: &str) {
         self.ui.preedit.clear();
-        if self.ui.shell_pending.is_some()
-            || self.ui.shell_installing.is_some()
-            || self.ui.theme_menu_open
+        if self.ui.theme_menu_open
             || self.ui.starship_menu_open
             || self.pending_paste.is_some()
             || self.pending_clipboard_read.is_some()
@@ -6265,6 +6130,13 @@ impl App {
                     }
                     return;
                 }
+                if self.ui.settings_open
+                    && !self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
+                    && !self.ui.android_help
+                {
+                    self.close_settings();
+                    return;
+                }
                 if button == Some(MouseButton::Left) {
                     if let Some(kind) = self.ui.hit_at(x, y).and_then(|hit| match &hit.action {
                         HitAction::SelectionHandle(_) => self.selection_handle_at(x, y),
@@ -6553,6 +6425,15 @@ impl App {
         }
         match state {
             ElementState::Pressed => {
+                // A tap outside the settings panel dismisses it without
+                // activating the control underneath.
+                if self.ui.settings_open
+                    && !self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
+                    && !self.ui.android_help
+                {
+                    self.close_settings();
+                    return true;
+                }
                 // Touch controls defer activation to release so a drag
                 // anywhere on the settings panel scrolls it. Sliders are the
                 // exception: they need immediate press-and-drag adjustment.
@@ -7077,8 +6958,6 @@ impl App {
         if self.pending_paste.is_some()
             || self.pending_clipboard_read.is_some()
             || self.palette_open
-            || self.ui.shell_pending.is_some()
-            || self.ui.shell_installing.is_some()
         {
             return;
         }
@@ -8210,7 +8089,6 @@ impl ApplicationHandler for App {
         for id in crate::android::take_notification_clicks() {
             self.notification_clicked(&id);
         }
-        self.poll_shell_install();
         self.poll_starship_install();
         if self.config.close_on_exit && self.tabs.is_empty() {
             event_loop.exit();
@@ -8418,7 +8296,6 @@ impl ApplicationHandler for App {
         self.drain_rc_requests();
         self.poll_zmodem_pick();
         self.finish_zmodem_if_done();
-        self.poll_shell_install();
         self.poll_starship_install();
         if let Some(system_light) = self.appearance.poll() {
             self.update_system_light(system_light);

@@ -561,8 +561,8 @@ mod tests {
         assert_eq!(cfg.shell, "");
         assert_eq!(p.defaults.starship_theme, "darky-blue");
         // Dark themes were darkened for the new UI; light themes stay light.
-        assert_eq!(p.themes["blue"].background, "#10161D");
-        assert_eq!(p.themes["purple"].background, "#1F212C");
+        assert_eq!(p.themes["blue"].background, "#090B0F");
+        assert_eq!(p.themes["purple"].background, "#0B090F");
         assert_eq!(p.themes["blue-light"].background, "#F4F7FC");
     }
 
@@ -618,7 +618,7 @@ mod tests {
     fn modes_resolve_dark_light_and_system_tables() {
         let p = presets();
         let dark = resolve_theme(&p, "teal", "dark", Some(true)).unwrap();
-        assert_eq!(dark.background, "#0E181A");
+        assert_eq!(dark.background, "#060D0C");
         assert!(!dark.light);
         let light = resolve_theme(&p, "teal", "light", Some(false)).unwrap();
         assert_eq!(light.background, "#F1FBFA");
@@ -626,7 +626,7 @@ mod tests {
         let sys_light = resolve_theme(&p, "rose", "system", Some(true)).unwrap();
         assert_eq!(sys_light.background, "#FDF3F8");
         let sys_dark = resolve_theme(&p, "rose", "system", Some(false)).unwrap();
-        assert_eq!(sys_dark.background, "#1A1016");
+        assert_eq!(sys_dark.background, "#0F070B");
         // Unknown system preference falls back to dark.
         let sys_unknown = resolve_theme(&p, "rose", "system", None).unwrap();
         assert!(!sys_unknown.light);
@@ -685,7 +685,7 @@ mod tests {
         let raw = cfg.to_json();
         assert!(raw.contains("\"lineHeight\":1.2"), "{raw}");
         assert!(raw.contains("\"opacity\":0.88"), "{raw}");
-        assert!(raw.contains("\"fontSize\":13"), "{raw}");
+        assert!(raw.contains("\"fontSize\":11"), "{raw}");
         assert!(!raw.contains("13.0"), "{raw}");
         assert!(!raw.contains("1.2000"), "{raw}");
         assert!(raw.contains("\"starshipTheme\":\"darky-blue\""), "{raw}");

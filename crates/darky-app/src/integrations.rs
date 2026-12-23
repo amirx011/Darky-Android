@@ -1,8 +1,8 @@
-//! Shell selection helpers and Starship palette syncing.
+//! Shell rc helpers and Starship palette syncing.
 //!
-//! These live inside the app so the settings panel can switch shells (with
-//! an explicit, permission-gated install flow) and rewrite the Starship
-//! palette without shelling out to the legacy installer.
+//! These live inside the app so the settings panel can rewrite the Starship
+//! palette and enable Starship in the configured shell without shelling out
+//! to the legacy installer.
 
 use darky_core::config as app_config;
 use darky_render::theme::STARSHIP_THEMES;
@@ -10,35 +10,12 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STARSHIP_TEMPLATE: &str = include_str!("../../../legacy/starship.toml");
 
-pub const SHELL_IDS: [&str; 3] = ["bash", "zsh", "fish"];
-
-pub fn shell_display_name(id: &str) -> &'static str {
-    match id {
-        "bash" => "Bash",
-        "zsh" => "Zsh",
-        "fish" => "Fish",
-        _ => "System",
-    }
-}
-
-/// Map the persisted `shell` path back to one of the selector buttons.
-pub fn shell_id_from_config(shell: &str) -> Option<&'static str> {
-    let trimmed = shell.trim();
-    if trimmed.is_empty() {
-        return Some("system");
-    }
-    let name = Path::new(trimmed)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(trimmed);
-    SHELL_IDS.iter().copied().find(|id| *id == name)
-}
+pub const SHELL_IDS: [&str; 1] = ["bash"];
 
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -49,82 +26,6 @@ fn is_executable(path: &Path) -> bool {
 
 fn guest_bin_path(name: &str) -> PathBuf {
     PathBuf::from(format!("{}/bin/{name}", darky_core::pty::GUEST_PREFIX))
-}
-
-fn guest_shell_path(shell_id: &str) -> Option<PathBuf> {
-    if !SHELL_IDS.contains(&shell_id) {
-        return None;
-    }
-    for guest in [
-        format!("{}/bin/{shell_id}", darky_core::pty::GUEST_PREFIX),
-        format!("/bin/{shell_id}"),
-    ] {
-        if is_executable(&darky_core::pty::guest_to_host(&guest)) {
-            return Some(PathBuf::from(guest));
-        }
-    }
-    None
-}
-
-static APT_LISTS_UPDATED: AtomicBool = AtomicBool::new(false);
-
-/// Run `apt-get update` at most once per app install session before
-/// installing packages with `--no-install-recommends`.
-fn android_guest_apt_install(package: &str) -> Result<(), String> {
-    if package.is_empty() || package.starts_with('-') || package.contains('/') {
-        return Err(format!("invalid package name: {package}"));
-    }
-    let env = guest_bin_path("env");
-    let apt = guest_bin_path("apt-get");
-    if !APT_LISTS_UPDATED.load(Ordering::SeqCst) {
-        let update = darky_core::pty::run_android_guest(&[
-            env.to_string_lossy().into_owned(),
-            "DEBIAN_FRONTEND=noninteractive".to_string(),
-            apt.to_string_lossy().into_owned(),
-            "update".to_string(),
-        ])?;
-        if !update.status.success() {
-            return Err(short_error(&update));
-        }
-        APT_LISTS_UPDATED.store(true, Ordering::SeqCst);
-    }
-    let output = darky_core::pty::run_android_guest(&[
-        env.to_string_lossy().into_owned(),
-        "DEBIAN_FRONTEND=noninteractive".to_string(),
-        apt.to_string_lossy().into_owned(),
-        "install".to_string(),
-        "-y".to_string(),
-        "--no-install-recommends".to_string(),
-        package.to_string(),
-    ])?;
-    if !output.status.success() {
-        return Err(short_error(&output));
-    }
-    Ok(())
-}
-
-/// Debian's zsh package creates `/etc/zsh/zshrc`; append the Darky hook
-/// include after installation so OSC 7 works without re-extracting rootfs.
-fn ensure_guest_zsh_osc7() -> Result<(), String> {
-    if !darky_core::pty::android_guest_active() {
-        return Ok(());
-    }
-    let zshrc = darky_core::pty::guest_to_host("/etc/zsh/zshrc");
-    if !zshrc.is_file() {
-        return Ok(());
-    }
-    let mut text = fs::read_to_string(&zshrc)
-        .map_err(|err| format!("could not read /etc/zsh/zshrc: {err}"))?;
-    if text.contains("Darky shell integration") || text.contains("00-darky-osc7.zsh") {
-        return Ok(());
-    }
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(
-        "# Darky shell integration: 00-darky-osc7.zsh\nfor __darky_hook in /etc/zsh/zshrc.d/*.zsh; do\n  [ -r \"$__darky_hook\" ] && source \"$__darky_hook\"\ndone\nunset __darky_hook\n",
-    );
-    fs::write(&zshrc, text).map_err(|err| format!("could not update /etc/zsh/zshrc: {err}"))
 }
 
 /// Search `PATH` (plus optional extra directories) for an executable.
@@ -165,16 +66,6 @@ pub fn find_in_env(binary: &str) -> Option<PathBuf> {
     let path_env = std::env::var("PATH").ok();
     let extra = common_bin_dirs();
     find_executable(binary, path_env.as_deref(), &extra)
-}
-
-pub fn find_shell(shell_id: &str) -> Option<PathBuf> {
-    if !SHELL_IDS.contains(&shell_id) {
-        return None;
-    }
-    if darky_core::pty::android_guest_active() {
-        return guest_shell_path(shell_id);
-    }
-    find_in_env(shell_id)
 }
 
 /// Palette key (`blue`, `purple`, ...) for a `darky-*` Starship palette.
@@ -347,16 +238,7 @@ pub fn shell_id_from_path(path: &str) -> Option<&'static str> {
 pub fn shell_rc_path(home: &Path, shell_id: &str) -> Option<PathBuf> {
     match shell_id {
         "bash" => Some(home.join(".bashrc")),
-        "zsh" => Some(home.join(".zshrc")),
-        "fish" => Some(home.join(".config/fish/config.fish")),
         _ => None,
-    }
-}
-
-fn rc_path_with_config_base(home: &Path, shell_id: &str, config_base: &Path) -> Option<PathBuf> {
-    match shell_id {
-        "fish" => Some(config_base.join("fish/config.fish")),
-        _ => shell_rc_path(home, shell_id),
     }
 }
 
@@ -371,8 +253,6 @@ fn has_active_line(text: &str, needle: &str) -> bool {
 pub fn starship_init_line(shell_id: &str) -> Option<&'static str> {
     match shell_id {
         "bash" => Some("eval \"$(starship init bash)\"  # Darky"),
-        "zsh" => Some("eval \"$(starship init zsh)\"  # Darky"),
-        "fish" => Some("starship init fish | source  # Darky"),
         _ => None,
     }
 }
@@ -393,12 +273,7 @@ pub fn ensure_starship_init(rc: &Path, shell_id: &str) -> Result<bool, String> {
     let existing = fs::read_to_string(rc).unwrap_or_default();
     let mut next = existing.clone();
     if !has_active_line(&next, ".local/bin") {
-        let path_line = if shell_id == "fish" {
-            "fish_add_path \"$HOME/.local/bin\"  # Darky"
-        } else {
-            "export PATH=\"$HOME/.local/bin:$PATH\"  # Darky"
-        };
-        append_rc_line(&mut next, path_line);
+        append_rc_line(&mut next, "export PATH=\"$HOME/.local/bin:$PATH\"  # Darky");
     }
     if !has_active_line(&next, "starship init") {
         append_rc_line(&mut next, init);
@@ -431,18 +306,9 @@ pub fn enable_starship_for_shells(
     if ids.is_empty() {
         return Err("no supported shell found for Starship init".to_string());
     }
-    let actual_home = home_dir().ok();
-    let config_base = if darky_core::pty::android_guest_active() {
-        home.join(".config")
-    } else if actual_home.as_deref() == Some(home) {
-        app_config::config_base()
-    } else {
-        home.join(".config")
-    };
     let mut changed = Vec::new();
     for id in ids {
-        let rc = rc_path_with_config_base(home, id, &config_base)
-            .ok_or_else(|| format!("no rc file for shell: {id}"))?;
+        let rc = shell_rc_path(home, id).ok_or_else(|| format!("no rc file for shell: {id}"))?;
         if ensure_starship_init(&rc, id)? {
             changed.push(rc);
         }
@@ -795,126 +661,6 @@ fn install_starship_android_guest(home: &Path) -> Result<PathBuf, String> {
 
 // ─── Shell installation ─────────────────────────────────────────────
 
-pub fn manager_from_os_release(text: &str) -> Option<&'static str> {
-    let mut id = String::new();
-    let mut like = String::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(value) = line.strip_prefix("ID=") {
-            id = value.trim_matches('"').to_ascii_lowercase();
-        } else if let Some(value) = line.strip_prefix("ID_LIKE=") {
-            like = value.trim_matches('"').to_ascii_lowercase();
-        }
-    }
-    let tokens: Vec<&str> = id
-        .split_whitespace()
-        .chain(like.split_whitespace())
-        .collect();
-    for token in tokens {
-        let manager = match token {
-            "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "ol" => Some("dnf"),
-            "debian" | "ubuntu" | "linuxmint" | "pop" | "kali" | "raspbian" => Some("apt-get"),
-            "arch" | "manjaro" | "endeavouros" | "garuda" => Some("pacman"),
-            "opensuse" | "opensuse-leap" | "opensuse-tumbleweed" | "suse" | "sles" => {
-                Some("zypper")
-            }
-            "alpine" => Some("apk"),
-            "gentoo" | "funtoo" => Some("emerge"),
-            "void" => Some("xbps-install"),
-            "solus" => Some("eopkg"),
-            _ => None,
-        };
-        if manager.is_some() {
-            return manager;
-        }
-    }
-    None
-}
-
-pub fn package_install_args(manager: &str, shell: &str) -> Option<Vec<String>> {
-    if !SHELL_IDS.contains(&shell) {
-        return None;
-    }
-    let args: &[&str] = match manager {
-        "dnf" => &["install", "-y", shell],
-        "pacman" => &["-S", "--needed", "--noconfirm", shell],
-        "apt-get" => &["install", "-y", shell],
-        "zypper" => &["--non-interactive", "install", shell],
-        "apk" => &["add", shell],
-        "emerge" => &[shell],
-        "xbps-install" => &["-y", shell],
-        "eopkg" => &["install", "-y", shell],
-        _ => return None,
-    };
-    Some(args.iter().map(|arg| arg.to_string()).collect())
-}
-
-fn detect_manager() -> Option<&'static str> {
-    let os_release = std::env::var("DARKY_OS_RELEASE")
-        .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .or_else(|| fs::read_to_string("/etc/os-release").ok())
-        .unwrap_or_default();
-    if let Some(manager) = manager_from_os_release(&os_release) {
-        return Some(manager);
-    }
-    [
-        "dnf",
-        "apt-get",
-        "pacman",
-        "zypper",
-        "apk",
-        "emerge",
-        "xbps-install",
-        "eopkg",
-    ]
-    .into_iter()
-    .find(|manager| find_in_env(manager).is_some())
-}
-
-fn is_root() -> bool {
-    Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "0")
-        .unwrap_or(false)
-}
-
-/// Build the elevated package-manager command. Returns the command and the
-/// program display name for error messages.
-fn shell_install_command(shell: &str) -> Result<Command, String> {
-    let manager =
-        detect_manager().ok_or_else(|| "no supported package manager found".to_string())?;
-    let args = package_install_args(manager, shell)
-        .ok_or_else(|| format!("unsupported shell: {shell}"))?;
-    let manager_path = find_in_env(manager)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| manager.to_string());
-    let mut cmd = if is_root() {
-        Command::new(&manager_path)
-    } else if let Some(pkexec) = find_in_env("pkexec") {
-        let mut c = Command::new(pkexec);
-        c.arg(&manager_path);
-        c
-    } else if let Some(sudo) = find_in_env("sudo") {
-        let mut c = Command::new(sudo);
-        c.arg("-n");
-        c.arg(&manager_path);
-        c
-    } else {
-        return Err("no way to request administrator permission (pkexec/sudo missing)".into());
-    };
-    cmd.args(&args);
-    if manager == "apt-get" {
-        cmd.env("DEBIAN_FRONTEND", "noninteractive");
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    Ok(cmd)
-}
-
 fn short_error(output: &std::process::Output) -> String {
     let text = if output.stderr.is_empty() {
         String::from_utf8_lossy(&output.stdout).into_owned()
@@ -935,39 +681,6 @@ fn short_error(output: &std::process::Output) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     }
-}
-
-/// Install a shell package after the user granted permission. Returns the
-/// installed shell path on success.
-pub fn install_shell(shell: &str) -> Result<PathBuf, String> {
-    if !SHELL_IDS.contains(&shell) {
-        return Err(format!("unsupported shell: {shell}"));
-    }
-    if darky_core::pty::android_guest_active() {
-        android_guest_apt_install(shell)?;
-        if shell == "zsh" {
-            ensure_guest_zsh_osc7()?;
-        }
-        return find_shell(shell)
-            .ok_or_else(|| format!("{shell} was installed but could not be found"));
-    }
-    let mut cmd = shell_install_command(shell)?;
-    let output = cmd
-        .output()
-        .map_err(|err| format!("could not run installer: {err}"))?;
-    if !output.status.success() {
-        return Err(short_error(&output));
-    }
-    if let Some(path) = find_shell(shell) {
-        return Ok(path);
-    }
-    for dir in common_bin_dirs() {
-        let candidate = dir.join(shell);
-        if is_executable(&candidate) {
-            return Ok(candidate);
-        }
-    }
-    Err(format!("{shell} was installed but could not be found"))
 }
 
 #[cfg(test)]
@@ -1037,16 +750,6 @@ mod tests {
     }
 
     #[test]
-    fn shell_id_maps_paths_and_system() {
-        assert_eq!(shell_id_from_config(""), Some("system"));
-        assert_eq!(shell_id_from_config("   "), Some("system"));
-        assert_eq!(shell_id_from_config("/usr/bin/fish"), Some("fish"));
-        assert_eq!(shell_id_from_config("zsh"), Some("zsh"));
-        assert_eq!(shell_id_from_config("/opt/bin/bash"), Some("bash"));
-        assert_eq!(shell_id_from_config("/opt/bin/tcsh"), None);
-    }
-
-    #[test]
     fn executable_search_respects_path_order_and_permissions() {
         let dir = temp_dir("find-exe");
         let first = dir.join("first");
@@ -1070,17 +773,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_unsupported_shells_are_reported_without_installing() {
-        assert_eq!(SHELL_IDS, ["bash", "zsh", "fish"]);
-        assert_eq!(find_executable("darky-no-such-shell", Some(""), &[]), None);
-        assert_eq!(find_shell("sh"), None);
-        assert_eq!(find_shell("bash; rm -rf /"), None);
-        // Unsupported names are rejected before any package manager is touched.
-        assert!(install_shell("sh").is_err());
-        assert!(install_shell("bash; rm -rf /").is_err());
-    }
-
-    #[test]
     fn every_starship_palette_exists_in_the_shipped_template() {
         for palette in STARSHIP_THEMES {
             assert!(
@@ -1101,69 +793,57 @@ mod tests {
     fn shell_rc_paths_and_starship_init_lines_cover_supported_shells() {
         let home = Path::new("/tmp/example-home");
         assert_eq!(shell_rc_path(home, "bash"), Some(home.join(".bashrc")));
-        assert_eq!(shell_rc_path(home, "zsh"), Some(home.join(".zshrc")));
-        assert_eq!(
-            shell_rc_path(home, "fish"),
-            Some(home.join(".config/fish/config.fish"))
-        );
+        assert_eq!(shell_rc_path(home, "zsh"), None);
+        assert_eq!(shell_rc_path(home, "fish"), None);
         assert_eq!(shell_rc_path(home, "sh"), None);
-        assert_eq!(shell_id_from_path("/usr/bin/zsh"), Some("zsh"));
-        assert_eq!(shell_id_from_path("fish"), Some("fish"));
+        assert_eq!(shell_id_from_path("/usr/bin/bash"), Some("bash"));
+        assert_eq!(shell_id_from_path("/usr/bin/zsh"), None);
+        assert_eq!(shell_id_from_path("fish"), None);
         assert_eq!(shell_id_from_path(""), None);
         assert_eq!(shell_id_from_path("/bin/tcsh"), None);
         assert_eq!(
-            starship_init_line("zsh"),
-            Some("eval \"$(starship init zsh)\"  # Darky")
+            starship_init_line("bash"),
+            Some("eval \"$(starship init bash)\"  # Darky")
         );
-        assert_eq!(
-            starship_init_line("fish"),
-            Some("starship init fish | source  # Darky")
-        );
+        assert_eq!(starship_init_line("zsh"), None);
+        assert_eq!(starship_init_line("fish"), None);
         assert_eq!(starship_init_line("tcsh"), None);
     }
 
     #[test]
     fn ensure_starship_init_appends_path_and_init_once() {
         let dir = temp_dir("starship-rc");
-        let zshrc = dir.join(".zshrc");
-        fs::write(&zshrc, "export EDITOR=nano").unwrap();
-        assert!(ensure_starship_init(&zshrc, "zsh").unwrap());
-        let first = fs::read_to_string(&zshrc).unwrap();
+        let bashrc = dir.join(".bashrc");
+        fs::write(&bashrc, "export EDITOR=nano").unwrap();
+        assert!(ensure_starship_init(&bashrc, "bash").unwrap());
+        let first = fs::read_to_string(&bashrc).unwrap();
         assert!(first.contains("export EDITOR=nano\n"));
         assert!(first.contains("export PATH=\"$HOME/.local/bin:$PATH\"  # Darky"));
-        assert!(first.contains("eval \"$(starship init zsh)\"  # Darky"));
-        assert!(!ensure_starship_init(&zshrc, "zsh").unwrap());
-        assert_eq!(fs::read_to_string(&zshrc).unwrap(), first);
-
-        let fish = dir.join(".config/fish/config.fish");
-        assert!(ensure_starship_init(&fish, "fish").unwrap());
-        let fish_text = fs::read_to_string(&fish).unwrap();
-        assert!(fish_text.contains("fish_add_path \"$HOME/.local/bin\"  # Darky"));
-        assert!(fish_text.contains("starship init fish | source  # Darky"));
-        assert!(ensure_starship_init(&fish, "fish").is_ok());
+        assert!(first.contains("eval \"$(starship init bash)\"  # Darky"));
+        assert!(!ensure_starship_init(&bashrc, "bash").unwrap());
+        assert_eq!(fs::read_to_string(&bashrc).unwrap(), first);
+        assert!(ensure_starship_init(&dir.join(".zshrc"), "zsh").is_err());
+        assert!(ensure_starship_init(&dir.join(".config/fish/config.fish"), "fish").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn enable_starship_updates_configured_and_login_shells() {
         let dir = temp_dir("starship-enable");
-        fs::create_dir_all(dir.join(".config/fish")).unwrap();
-        fs::write(dir.join(".config/fish/config.fish"), "# fish\n").unwrap();
-        fs::write(dir.join(".zshrc"), "# zsh\n").unwrap();
+        fs::write(dir.join(".bashrc"), "# bash\n").unwrap();
         let changed =
-            enable_starship_for_shells("/usr/bin/fish", Some("/usr/bin/zsh"), &dir).unwrap();
-        assert_eq!(changed.len(), 2);
-        assert!(fs::read_to_string(dir.join(".config/fish/config.fish"))
+            enable_starship_for_shells("/usr/bin/bash", Some("/usr/bin/bash"), &dir).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert!(fs::read_to_string(dir.join(".bashrc"))
             .unwrap()
-            .contains("starship init fish | source  # Darky"));
-        assert!(fs::read_to_string(dir.join(".zshrc"))
-            .unwrap()
-            .contains("starship init zsh"));
+            .contains("starship init bash"));
         // Same shell twice keeps one set of lines.
         let changed =
-            enable_starship_for_shells("/usr/bin/zsh", Some("/usr/bin/zsh"), &dir).unwrap();
+            enable_starship_for_shells("/usr/bin/bash", Some("/usr/bin/bash"), &dir).unwrap();
         assert!(changed.is_empty());
         assert!(enable_starship_for_shells("", None, &dir).is_err());
+        assert!(enable_starship_for_shells("/usr/bin/zsh", None, &dir).is_err());
+        assert!(enable_starship_for_shells("/usr/bin/fish", None, &dir).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1219,37 +899,6 @@ mod tests {
             None
         );
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn package_manager_mapping_covers_common_distros() {
-        assert_eq!(
-            manager_from_os_release("ID=fedora\nVERSION_ID=45\n"),
-            Some("dnf")
-        );
-        assert_eq!(
-            manager_from_os_release("ID=ubuntu\nID_LIKE=debian\n"),
-            Some("apt-get")
-        );
-        assert_eq!(
-            manager_from_os_release("ID=endeavouros\nID_LIKE=arch\n"),
-            Some("pacman")
-        );
-        assert_eq!(
-            manager_from_os_release("ID=\"opensuse-tumbleweed\"\n"),
-            Some("zypper")
-        );
-        assert_eq!(manager_from_os_release("ID=unknown\n"), None);
-        assert_eq!(
-            package_install_args("dnf", "zsh").unwrap(),
-            vec!["install", "-y", "zsh"]
-        );
-        assert_eq!(
-            package_install_args("pacman", "fish").unwrap(),
-            vec!["-S", "--needed", "--noconfirm", "fish"]
-        );
-        assert!(package_install_args("dnf", "sh").is_none());
-        assert_eq!(palette_short("darky-blue-light"), "blue-light");
     }
 
     #[test]

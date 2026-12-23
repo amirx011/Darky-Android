@@ -23,7 +23,7 @@ SHMEM_LICENSE="BSD-3-Clause"
 SHMEM_DIR="$ROOT/packaging/android-runtime/libandroid-shmem"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1797465600}"
 MIN_SDK=26
-RUNTIME_REVISION=5
+RUNTIME_REVISION=7
 
 CACHE="${DARKY_ANDROID_CACHE:-$HOME/.cache/darky/android}"
 OUT="$ROOT/target/android/runtime"

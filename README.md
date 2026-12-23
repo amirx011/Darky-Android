@@ -92,6 +92,9 @@ adb install -r /tmp/darky-debug.apk
 # Release build for phones; repeat --target to pack several ABIs in one APK
 bash scripts/build-android.sh --release --target aarch64-linux-android \
   --out packaging/out/darky-android.apk
+
+# Shortcut wrapper for a stripped release build (no debug info)
+bash scripts/build-android-release.sh --out packaging/out/darky-android.apk
 ```
 
 Supported Android ABIs are `aarch64` (`arm64-v8a`) and `x86_64` (`x86_64`);
@@ -173,6 +176,7 @@ packaging/
 └── android-runtime/ # libandroid-shmem shim, NOTICE and upstream patches
 scripts/
 ├── build-android.sh          # cross-build + package + sign Android APK
+├── build-android-release.sh  # stripped release build wrapper (no debug info)
 ├── build-android-runtime.sh  # cross-build pinned proot/talloc/shmem runtime
 ├── build-android-helper.sh   # cross-build static guest `darky` helper
 └── android-rootfs.py         # Debian 13 rootfs + runtime/helper asset builder

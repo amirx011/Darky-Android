@@ -1,14 +1,12 @@
 //! Scene construction for the native Darky UI and terminal viewport.
 
-use crate::i18n::{
-    fmt_arg, fmt_percent, fmt_px, fmt_ratio, look_label, messages, theme_label, Lang,
-};
+use crate::i18n::{fmt_px, fmt_ratio, messages, theme_label, Lang};
 use crate::icons::{
     ICON_FLAG_CLOSE, ICON_FLAG_MAX, ICON_FLAG_MIN, ICON_FLAG_RESTORE, LOGO_SMALL_ID,
     WIN_CLOSE_HOVER_ID, WIN_CLOSE_ID, WIN_MAX_HOVER_ID, WIN_MAX_ID, WIN_MIN_HOVER_ID, WIN_MIN_ID,
     WIN_RESTORE_HOVER_ID, WIN_RESTORE_ID,
 };
-use crate::integrations::{palette_short, shell_display_name, shell_id_from_config};
+use crate::integrations::palette_short;
 use crate::{cell_in_selection, Selection, SelectionMode, TabInfo};
 use darky_render::theme::{theme_for_color, COLOR_THEMES, MODES, STARSHIP_THEMES};
 use darky_render::{
@@ -21,9 +19,6 @@ use darky_term::{
 };
 use std::collections::HashMap;
 use unicode_bidi::{BidiClass, BidiInfo};
-
-/// Archived desktop edition of Darky, linked from settings.
-pub const LEGACY_REPO_URL: &str = "https://github.com/amirx011/Darky-legacy";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -168,8 +163,6 @@ fn collect_placeholders(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliderKind {
-    Opacity,
-    BackgroundBlur,
     FontSize,
     LineHeight,
     Padding,
@@ -178,8 +171,6 @@ pub enum SliderKind {
 impl SliderKind {
     pub fn range(self) -> (f32, f32) {
         match self {
-            SliderKind::Opacity => (0.6, 1.0),
-            SliderKind::BackgroundBlur => (0.0, 1.0),
             SliderKind::FontSize => (10.0, 22.0),
             SliderKind::LineHeight => (1.0, 1.6),
             SliderKind::Padding => (0.0, 28.0),
@@ -237,6 +228,7 @@ pub enum HitAction {
     SelectTab(usize),
     SettingsToggle,
     SettingsClose,
+    SettingsTab(SettingsTab),
     RestoreSessionToggle,
     WinMin,
     WinMax,
@@ -244,15 +236,9 @@ pub enum HitAction {
     Theme(String),
     ThemeMenuToggle,
     Mode(String),
-    OpenLink(String),
     StarshipPick(String),
     StarshipMenuToggle,
-    Look(String),
     Slider(SliderKind),
-    FontFamily,
-    ShellSelect(String),
-    ShellInstallConfirm,
-    ShellInstallCancel,
     Noop,
     Reset,
     PaletteItem(usize),
@@ -322,17 +308,21 @@ pub struct GridGeom {
     pub clip: Rect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    Terminal,
+}
+
 #[derive(Default)]
 pub struct UiState {
     pub settings_open: bool,
+    pub settings_tab: SettingsTab,
     pub settings_scroll: f32,
     pub max_settings_scroll: f32,
     pub theme_menu_open: bool,
     pub starship_menu_open: bool,
-    /// Shell waiting for the user's install permission.
-    pub shell_pending: Option<String>,
-    /// Shell currently being installed in the background.
-    pub shell_installing: Option<String>,
     /// Small status line at the bottom of the settings body: (text, is_error).
     pub settings_notice: Option<(String, bool)>,
     pub android_help: bool,
@@ -504,7 +494,9 @@ fn panel_and_term_rects(
 ) -> (bool, Option<Rect>, Rect) {
     let (title_h, tool_h) = topbar_heights(scale);
     let topbar_h = title_h + tool_h;
-    let keybar_h = if cfg!(target_os = "android") {
+    // The shortcut keybar is hidden while settings are open so the panel
+    // owns the full body height and is never cut off by the bar.
+    let keybar_h = if cfg!(target_os = "android") && !settings_open {
         KEYBAR_BASE_H * scale
     } else {
         0.0
@@ -575,7 +567,11 @@ pub fn compute_layout(
     let (settings_overlay, panel, term) =
         panel_and_term_rects(width, height, scale, settings_open, rtl, insets);
     let mobile = cfg!(target_os = "android");
-    let keybar_h = if mobile { KEYBAR_BASE_H * scale } else { 0.0 };
+    let keybar_h = if mobile && !settings_open {
+        KEYBAR_BASE_H * scale
+    } else {
+        0.0
+    };
     let content_x = insets.left;
     let content_w = (width - insets.left - insets.right).max(1.0);
     Layout {
@@ -656,7 +652,6 @@ struct Colors {
     track: [f32; 4],
     muted: [f32; 4],
     accent_bg: [f32; 4],
-    window_border: [f32; 4],
 }
 
 impl Colors {
@@ -703,11 +698,6 @@ impl Colors {
             },
             muted: col(fg, 0.64),
             accent_bg: col(accent, 0.14),
-            window_border: if light {
-                col([0, 0, 0], 0.14)
-            } else {
-                col([255, 255, 255], 0.14)
-            },
         }
     }
 }
@@ -973,6 +963,12 @@ struct DropdownItem {
     label: String,
     sub: String,
     swatches: [String; 4],
+}
+
+#[derive(Default)]
+struct SettingsAnchors {
+    theme: Option<Rect>,
+    starship: Option<Rect>,
 }
 
 /// Place a dropdown menu below its button, flipping above when the body is
@@ -1372,11 +1368,6 @@ impl<'a> FrameBuilder<'a> {
         if self.overlays.clipboard_read_confirm {
             self.draw_clipboard_read_modal();
         }
-        if self.ui.shell_pending.is_some() || self.ui.shell_installing.is_some() {
-            self.overlay_layer = true;
-            self.draw_shell_modal(full);
-            self.overlay_layer = false;
-        }
         if self.ui.android_help {
             self.overlay_layer = true;
             self.draw_android_help_modal(full);
@@ -1385,14 +1376,6 @@ impl<'a> FrameBuilder<'a> {
         self.draw_tooltip();
         self.draw_toast();
         self.ui_layer = false;
-        // Rounded window outline.
-        let border_w = 1.0 * self.s();
-        let radius = self.layout.corner_radius;
-        self.scene.overlay(
-            Quad::rect(0.0, 0.0, self.layout.width, self.layout.height, [0.0; 4])
-                .rounded(radius)
-                .bordered(border_w, self.colors.window_border),
-        );
         self.ui.hits = std::mem::take(&mut self.new_hits);
     }
 
@@ -1414,13 +1397,9 @@ impl<'a> FrameBuilder<'a> {
         if !mobile {
             self.quad(ox, top, w, title_h, col(c.bg, self.layout.bg_alpha));
         }
-        // Second bar: tools, settings and tabs sit on a slightly lighter strip.
-        let tool_bg = if c.light {
-            mix_rgb(c.bg, [255, 255, 255], 0.35)
-        } else {
-            mix_rgb(c.bg, [255, 255, 255], 0.075)
-        };
-        self.quad(ox, tool_y, w, tool_h, col(tool_bg, self.layout.bg_alpha));
+        // Second bar shares the terminal background; only the bottom border
+        // separates it from the viewport.
+        self.quad(ox, tool_y, w, tool_h, col(c.bg, self.layout.bg_alpha));
         self.quad(ox, top + h - 1.0 * s, w, 1.0 * s, c.control_border);
 
         let margin = 10.0 * s;
@@ -3550,6 +3529,24 @@ impl<'a> FrameBuilder<'a> {
         }
     }
 
+    /// Safe area for centered overlays (palette, list): keeps clear of the
+    /// top bar, Android keybar and IME insets.
+    fn overlay_area(&self) -> Rect {
+        let s = self.s();
+        let margin = if self.layout.mobile {
+            8.0 * s
+        } else {
+            16.0 * s
+        };
+        let term = self.layout.term;
+        Rect::new(
+            term.x + margin,
+            term.y + margin,
+            (term.w - margin * 2.0).max(1.0),
+            (term.h - margin * 2.0).max(1.0),
+        )
+    }
+
     fn draw_list_overlay(&mut self) {
         let Some(list) = self.overlays.list.as_ref() else {
             return;
@@ -3567,12 +3564,16 @@ impl<'a> FrameBuilder<'a> {
         let area = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.35]);
         self.register(area, HitAction::OverlayClose, None);
-        let w = (560.0 * s).min((self.layout.width - 32.0 * s).max(200.0));
+        let avail = self.overlay_area();
+        let w = (560.0 * s).min(avail.w);
         let row_h = 40.0 * s;
-        let max_rows = items.len().clamp(1, 8);
-        let h = 82.0 * s + max_rows as f32 * row_h + 26.0 * s;
-        let x = (self.layout.width - w) * 0.5;
-        let y = (self.layout.height * 0.14).max(24.0 * s);
+        let extra_h = 82.0 * s + 26.0 * s;
+        let max_rows = (((avail.h - extra_h) / row_h).floor() as i32).clamp(1, 8) as usize;
+        let visible_rows = items.len().clamp(1, max_rows);
+        let h = extra_h + visible_rows as f32 * row_h;
+        let x = ((self.layout.width - w) * 0.5).clamp(avail.x, (avail.right() - w).max(avail.x));
+        let preferred_y = (self.layout.height * 0.14).max(24.0 * s);
+        let y = preferred_y.clamp(avail.y, (avail.bottom() - h).max(avail.y));
         self.bordered(
             x,
             y,
@@ -3636,8 +3637,12 @@ impl<'a> FrameBuilder<'a> {
             );
             return;
         }
-        let first = if selected >= 8 { selected + 1 - 8 } else { 0 };
-        let visible = items.len().saturating_sub(first).min(8);
+        let first = if selected >= visible_rows {
+            selected + 1 - visible_rows
+        } else {
+            0
+        };
+        let visible = items.len().saturating_sub(first).min(visible_rows);
         for row in 0..visible {
             let index = first + row;
             let (label, sub) = &items[index];
@@ -3678,7 +3683,7 @@ impl<'a> FrameBuilder<'a> {
             }
             self.register(rect, HitAction::OverlayItem(index), None);
         }
-        if items.len() > 8 {
+        if items.len() > visible_rows {
             let status = format!(
                 "{} / {}   {}",
                 selected + 1,
@@ -3983,12 +3988,30 @@ impl<'a> FrameBuilder<'a> {
         let rename = palette.rename;
         let area = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.35]);
-        let w = (560.0 * s).min((self.layout.width - 32.0 * s).max(200.0));
+        let avail = self.overlay_area();
+        let w = (560.0 * s).min(avail.w);
         let row_h = 32.0 * s;
-        let max_rows = items.len().clamp(1, 8);
-        let h = 52.0 * s + max_rows as f32 * row_h + 10.0 * s;
-        let x = (self.layout.width - w) * 0.5;
-        let y = (self.layout.height * 0.18).max(24.0 * s);
+        let header_h = 52.0 * s;
+        let base_pad = 10.0 * s;
+        let footer_extra = 20.0 * s;
+        let fit_plain = (((avail.h - header_h - base_pad) / row_h).floor() as i32)
+            .clamp(1, 8) as usize;
+        let visible_rows = if items.len() <= fit_plain {
+            items.len().clamp(1, 8)
+        } else {
+            let fit_footer = (((avail.h - header_h - base_pad - footer_extra) / row_h)
+                .floor() as i32)
+                .clamp(1, 8) as usize;
+            items.len().min(fit_footer)
+        };
+        let has_footer = items.len() > visible_rows;
+        let h = header_h
+            + visible_rows as f32 * row_h
+            + base_pad
+            + if has_footer { footer_extra } else { 0.0 };
+        let x = ((self.layout.width - w) * 0.5).clamp(avail.x, (avail.right() - w).max(avail.x));
+        let preferred_y = (self.layout.height * 0.18).max(24.0 * s);
+        let y = preferred_y.clamp(avail.y, (avail.bottom() - h).max(avail.y));
         self.bordered(
             x,
             y,
@@ -4050,8 +4073,12 @@ impl<'a> FrameBuilder<'a> {
             );
             return;
         }
-        let first = if selected >= 8 { selected + 1 - 8 } else { 0 };
-        let visible = items.len().saturating_sub(first).min(8);
+        let first = if selected >= visible_rows {
+            selected + 1 - visible_rows
+        } else {
+            0
+        };
+        let visible = items.len().saturating_sub(first).min(visible_rows);
         for row in 0..visible {
             let index = first + row;
             let label = items[index].clone();
@@ -4080,7 +4107,7 @@ impl<'a> FrameBuilder<'a> {
             );
             self.register(rect, HitAction::PaletteItem(index), None);
         }
-        if items.len() > 8 {
+        if has_footer {
             let status = format!(
                 "{} / {}   {}",
                 selected + 1,
@@ -4470,10 +4497,122 @@ impl<'a> FrameBuilder<'a> {
         self.register(rect, action, Some(clip));
     }
 
+    fn settings_card(&mut self, x: f32, y: f32, w: f32, h: f32) -> (Rect, Rect) {
+        let s = self.s();
+        let outer = Rect::new(x, y, w, h);
+        self.push_quad(
+            Quad::rect(x, y, w, h, self.colors.control_bg)
+                .rounded(12.0 * s)
+                .bordered(1.0 * s, self.colors.control_border),
+        );
+        let px = 12.0 * s;
+        let py = 12.0 * s;
+        let inner = Rect::new(
+            x + px,
+            y + py,
+            (w - 2.0 * px).max(10.0),
+            (h - 2.0 * py).max(1.0),
+        );
+        (inner, outer)
+    }
+
+    fn card_heading(&mut self, x: f32, y: f32, rtl: bool, text: &str, size: f32, clip: Rect) {
+        let w = self.measure_w(text, FontFamily::Ui, size);
+        let tx = if rtl { x - w } else { x };
+        self.text(
+            tx,
+            y,
+            size,
+            col(self.colors.fg, 0.95),
+            FontFamily::Ui,
+            text,
+            true,
+            Some(clip.tuple()),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn card_hint(&mut self, x: f32, y: f32, w: f32, rtl: bool, text: &str, size: f32, clip: Rect) {
+        let shown = self.elide(text, FontFamily::Ui, size, w);
+        let tw = self.measure_w(&shown, FontFamily::Ui, size);
+        let tx = if rtl { x - tw } else { x };
+        self.text(
+            tx,
+            y,
+            size,
+            self.colors.muted,
+            FontFamily::Ui,
+            &shown,
+            false,
+            Some(clip.tuple()),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn segmented(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rtl: bool,
+        options: &[(&str, bool, HitAction)],
+        clip: Rect,
+    ) {
+        let s = self.s();
+        let n = options.len();
+        if n == 0 {
+            return;
+        }
+        let gap = 4.0 * s;
+        let item_w = (w - gap * (n as f32 - 1.0)) / n as f32;
+        let accent = self.colors.accent;
+        let fg = col(self.colors.fg, 1.0);
+        for (idx, (label, active, action)) in options.iter().enumerate() {
+            let bx = if rtl {
+                x + w - (idx as f32 + 1.0) * item_w - idx as f32 * gap
+            } else {
+                x + idx as f32 * (item_w + gap)
+            };
+            let rect = Rect::new(bx, y, item_w, h);
+            let hovered = self.hovered(&rect);
+            let bg = if *active {
+                self.colors.accent_bg
+            } else if hovered {
+                self.colors.control_bg_hover
+            } else {
+                [0.0, 0.0, 0.0, 0.0]
+            };
+            let border = if *active {
+                col(accent, 0.6)
+            } else {
+                self.colors.control_border
+            };
+            self.bordered(rect.x, rect.y, rect.w, rect.h, 8.0 * s, bg, 1.0 * s, border);
+            let shown = self.elide(
+                label,
+                FontFamily::Ui,
+                10.5 * s,
+                (item_w - 8.0 * s).max(10.0),
+            );
+            self.text_aligned(
+                rect,
+                &shown,
+                10.5 * s,
+                if *active { col(accent, 1.0) } else { fg },
+                FontFamily::Ui,
+                *active,
+                Align::Center,
+                Some(clip.tuple()),
+            );
+            self.register(rect, action.clone(), Some(clip));
+        }
+    }
+
     fn draw_settings(&mut self, panel: Rect) {
         let s = self.s();
         let c_bg = self.colors.panel_bg;
-        let panel_alpha = if self.colors.light { 0.90 } else { 0.86 };
+        let panel_alpha = if self.colors.light { 0.94 } else { 0.92 };
         self.quad_clip = None;
         self.quad(panel.x, panel.y, panel.w, panel.h, col(c_bg, panel_alpha));
         let border_x = if self.layout.rtl {
@@ -4487,9 +4626,6 @@ impl<'a> FrameBuilder<'a> {
         let rtl = self.layout.rtl;
         let lang = self.lang;
         let msg = self.msg();
-        let heading_size = 10.0 * s;
-        let body_size = 11.5 * s;
-        let small_size = 9.5 * s;
         let fg = col(self.colors.fg, 1.0);
         let muted = self.colors.muted;
         let accent = self.colors.accent;
@@ -4554,6 +4690,286 @@ impl<'a> FrameBuilder<'a> {
                 })
             })
             .collect();
+        let starship_current = starship_items
+            .iter()
+            .find(|item| item.id == self.config.starship_theme)
+            .or_else(|| starship_items.first());
+        let (starship_label, starship_sub, starship_swatches) = match starship_current {
+            Some(item) => (item.label.clone(), item.sub.clone(), item.swatches.clone()),
+            None => (
+                "Darky Blue".to_string(),
+                msg.theme_dark.to_string(),
+                [
+                    "#090B0F".to_string(),
+                    "#94B9F8".to_string(),
+                    "#8CD2A0".to_string(),
+                    "#F3F7FD".to_string(),
+                ],
+            ),
+        };
+
+        // Fixed header and tab bar; only the tab body below scrolls.
+        let header_h = 48.0 * s;
+        let tabs_h = 34.0 * s;
+        let body_y = panel.y + header_h + tabs_h + 12.0 * s;
+        let header_clip = Rect::new(panel.x, panel.y, panel.w, header_h);
+        let body = Rect::new(panel.x, body_y, panel.w, (panel.bottom() - body_y).max(1.0));
+        let clip = body;
+        self.quad_clip = Some(body);
+
+        let mut anchors = SettingsAnchors::default();
+        let mut y = body.y + 14.0 * s - self.ui.settings_scroll;
+        match self.ui.settings_tab {
+            SettingsTab::Appearance => {
+                self.draw_settings_appearance(&mut y, inner_x, inner_w, clip, &mut anchors)
+            }
+            SettingsTab::Terminal => self.draw_settings_terminal(
+                &mut y,
+                inner_x,
+                inner_w,
+                clip,
+                &mut anchors,
+                &starship_label,
+                &starship_sub,
+                &starship_swatches,
+            ),
+        }
+        y += 8.0 * s;
+
+        let content_h = y + self.ui.settings_scroll - body.y;
+        let max_scroll = (content_h - body.h).max(0.0);
+        self.ui.max_settings_scroll = max_scroll;
+        if self.ui.settings_scroll > max_scroll {
+            self.ui.settings_scroll = max_scroll;
+        }
+        self.quad_clip = None;
+
+        // Scrollbar.
+        if max_scroll > 0.0 {
+            let bar_w = 3.0 * s;
+            let bar_x = if rtl {
+                panel.x + 3.0 * s
+            } else {
+                panel.right() - 6.0 * s
+            };
+            let bar_y = body.y + 6.0 * s;
+            let bar_h = (body.h - 12.0 * s).max(1.0);
+            self.rounded(
+                bar_x,
+                bar_y,
+                bar_w,
+                bar_h,
+                bar_w * 0.5,
+                col(self.colors.fg, 0.08),
+            );
+            let thumb_h = (bar_h * (body.h / content_h)).clamp(24.0 * s, bar_h);
+            let thumb_y = bar_y + (bar_h - thumb_h) * (self.ui.settings_scroll / max_scroll);
+            self.rounded(
+                bar_x,
+                thumb_y,
+                bar_w,
+                thumb_h,
+                bar_w * 0.5,
+                col(self.colors.fg, 0.28),
+            );
+        }
+
+        // Fixed header: title and close button.
+        let title_size = 15.0 * s;
+        let title = msg.settings_title;
+        let title_w = self.measure_w(title, FontFamily::Ui, title_size);
+        let title_x = if rtl { label_x - title_w } else { label_x };
+        self.text(
+            title_x,
+            panel.y + 14.0 * s,
+            title_size,
+            fg,
+            FontFamily::Ui,
+            title,
+            true,
+            Some(header_clip.tuple()),
+        );
+        let close_sz = 26.0 * s;
+        let close_rect = Rect::new(
+            if rtl {
+                inner_x
+            } else {
+                inner_x + inner_w - close_sz
+            },
+            panel.y + 10.0 * s,
+            close_sz,
+            close_sz,
+        );
+        let close_hover = self.hovered(&close_rect);
+        if close_hover {
+            self.rounded(
+                close_rect.x,
+                close_rect.y,
+                close_rect.w,
+                close_rect.h,
+                7.0 * s,
+                self.colors.control_bg_hover,
+            );
+        }
+        self.text_aligned(
+            close_rect,
+            "×",
+            14.0 * s,
+            if close_hover { fg } else { muted },
+            FontFamily::Ui,
+            false,
+            Align::Center,
+            None,
+        );
+        if close_hover {
+            self.tooltip_under(close_rect, msg.close_settings);
+        }
+        self.register(close_rect, HitAction::SettingsClose, Some(header_clip));
+
+        // Tab bar: segmented pill switcher.
+        let track = Rect::new(inner_x, panel.y + header_h, inner_w, tabs_h);
+        self.bordered(
+            track.x,
+            track.y,
+            track.w,
+            track.h,
+            10.0 * s,
+            self.colors.control_bg,
+            1.0 * s,
+            self.colors.control_border,
+        );
+        let tab_pad = 3.0 * s;
+        let tab_w = (track.w - tab_pad * 2.0) / 2.0;
+        let tabs = [
+            (SettingsTab::Appearance, msg.tab_appearance),
+            (SettingsTab::Terminal, msg.tab_terminal),
+        ];
+        for (idx, (tab, label)) in tabs.iter().enumerate() {
+            let tx = if rtl {
+                track.right() - tab_pad - (idx as f32 + 1.0) * tab_w
+            } else {
+                track.x + tab_pad + idx as f32 * tab_w
+            };
+            let rect = Rect::new(
+                tx,
+                track.y + tab_pad,
+                tab_w,
+                (track.h - tab_pad * 2.0).max(1.0),
+            );
+            let active = self.ui.settings_tab == *tab;
+            let hovered = self.hovered(&rect);
+            if active {
+                self.bordered(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    8.0 * s,
+                    self.colors.accent_bg,
+                    1.0 * s,
+                    col(accent, 0.55),
+                );
+            } else if hovered {
+                self.rounded(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    8.0 * s,
+                    self.colors.control_bg_hover,
+                );
+            }
+            let shown = self.elide(label, FontFamily::Ui, 10.5 * s, (tab_w - 8.0 * s).max(10.0));
+            self.text_aligned(
+                rect,
+                &shown,
+                10.5 * s,
+                if active {
+                    col(accent, 1.0)
+                } else {
+                    col(self.colors.fg, 0.85)
+                },
+                FontFamily::Ui,
+                active,
+                Align::Center,
+                Some(track.tuple()),
+            );
+            self.register(rect, HitAction::SettingsTab(*tab), None);
+        }
+
+        // Open dropdown menus are painted last so they cover the body and
+        // their hit boxes win over the controls underneath.
+        self.overlay_layer = true;
+        if self.ui.theme_menu_open {
+            if let Some(theme_btn) = anchors.theme {
+                let selected = self.config.theme.clone();
+                self.draw_dropdown_menu(theme_btn, &theme_items, &selected, body, true);
+            }
+        }
+        if self.ui.starship_menu_open {
+            if let Some(starship_btn) = anchors.starship {
+                let selected = self.config.starship_theme.clone();
+                self.draw_dropdown_menu(starship_btn, &starship_items, &selected, body, false);
+            }
+        }
+        self.overlay_layer = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_settings_appearance(
+        &mut self,
+        y: &mut f32,
+        inner_x: f32,
+        inner_w: f32,
+        clip: Rect,
+        anchors: &mut SettingsAnchors,
+    ) {
+        let s = self.s();
+        let rtl = self.layout.rtl;
+        let lang = self.lang;
+        let msg = self.msg();
+        let title_size = 11.5 * s;
+        let small_size = 9.5 * s;
+        let title_h = 16.0 * s;
+        let hint_h = small_size * 1.35;
+        let seg_h = 34.0 * s;
+        let select_h = 40.0 * s;
+        let pad_y = 12.0 * s;
+        let gap = 12.0 * s;
+
+        // ── Appearance mode ──────────────────────────
+        let card_h = pad_y * 2.0 + title_h + 10.0 * s + seg_h + 8.0 * s + hint_h;
+        let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
+        let tx = if rtl { card.x + card.w } else { card.x };
+        let mut cy = card.y;
+        self.card_heading(tx, cy, rtl, msg.appearance_mode, title_size, clip);
+        cy += title_h + 10.0 * s;
+        let mode_options: Vec<(&str, bool, HitAction)> = MODES
+            .iter()
+            .map(|id| {
+                let label = match *id {
+                    "light" => msg.mode_light,
+                    "dark" => msg.mode_dark,
+                    _ => msg.mode_system,
+                };
+                (
+                    label,
+                    self.config.mode == *id,
+                    HitAction::Mode((*id).to_string()),
+                )
+            })
+            .collect();
+        self.segmented(card.x, cy, card.w, seg_h, rtl, &mode_options, clip);
+        cy += seg_h + 8.0 * s;
+        self.card_hint(tx, cy, card.w, rtl, msg.mode_hint, small_size, clip);
+        *y += card_h + gap;
+
+        // ── Color theme ──────────────────────────────
+        let card_h = pad_y * 2.0 + title_h + 10.0 * s + select_h;
+        let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
+        let tx = if rtl { card.x + card.w } else { card.x };
+        self.card_heading(tx, card.y, rtl, msg.color_theme, title_size, clip);
+        let btn_rect = Rect::new(card.x, card.y + title_h + 10.0 * s, card.w, select_h);
         let current_theme_label = theme_label(lang, &self.config.theme, &self.theme.name);
         let current_theme_sub = if self.theme.light {
             msg.theme_light
@@ -4570,399 +4986,183 @@ impl<'a> FrameBuilder<'a> {
                 .unwrap_or_else(|| self.theme.foreground.clone()),
             self.theme.foreground.clone(),
         ];
-        let starship_current = starship_items
-            .iter()
-            .find(|item| item.id == self.config.starship_theme)
-            .or_else(|| starship_items.first());
-        let (starship_label, starship_sub, starship_swatches) = match starship_current {
-            Some(item) => (item.label.clone(), item.sub.clone(), item.swatches.clone()),
-            None => (
-                "Darky Blue".to_string(),
-                msg.theme_dark.to_string(),
-                [
-                    "#10161D".to_string(),
-                    "#94B9F8".to_string(),
-                    "#8CD2A0".to_string(),
-                    "#F3F7FD".to_string(),
-                ],
-            ),
-        };
-        let active_shell = shell_id_from_config(&self.config.shell);
-
-        // Fixed header; only the body below scrolls.
-        let header_h = 62.0 * s;
-        let header_clip = Rect::new(panel.x, panel.y, panel.w, header_h);
-        let body = Rect::new(
-            panel.x,
-            panel.y + header_h,
-            panel.w,
-            (panel.h - header_h).max(1.0),
-        );
-        let clip = body;
-        self.quad_clip = Some(body);
-
-        let mut y = body.y + 18.0 * s - self.ui.settings_scroll;
-
-        // ── Appearance mode (segmented control) ──────
-        self.section_heading(
-            y,
-            label_x,
-            inner_w,
-            rtl,
-            msg.appearance_mode,
-            heading_size,
-            clip,
-        );
-        y += 18.0 * s;
-        let mode_gap = 4.0 * s;
-        let mode_w = (inner_w - 2.0 * mode_gap) / 3.0;
-        let mode_h = 32.0 * s;
-        for (idx, id) in MODES.iter().enumerate() {
-            let mx = if rtl {
-                inner_x + inner_w - (idx as f32 + 1.0) * mode_w - idx as f32 * mode_gap
-            } else {
-                inner_x + idx as f32 * (mode_w + mode_gap)
-            };
-            let rect = Rect::new(mx, y, mode_w, mode_h);
-            let active = self.config.mode == *id;
-            let hovered = self.hovered(&rect);
-            let bg = if active {
-                col(accent, 0.18)
-            } else if hovered {
-                self.colors.control_bg_hover
-            } else {
-                self.colors.control_bg
-            };
-            let border = if active {
-                col(accent, 0.6)
-            } else {
-                self.colors.control_border
-            };
-            self.bordered(rect.x, rect.y, rect.w, rect.h, 8.0 * s, bg, 1.0 * s, border);
-            let label = match *id {
-                "light" => msg.mode_light,
-                "dark" => msg.mode_dark,
-                _ => msg.mode_system,
-            };
-            let shown = self.elide(
-                label,
-                FontFamily::Ui,
-                10.5 * s,
-                (mode_w - 8.0 * s).max(10.0),
-            );
-            self.text_aligned(
-                rect,
-                &shown,
-                10.5 * s,
-                if active { col(accent, 1.0) } else { fg },
-                FontFamily::Ui,
-                active,
-                Align::Center,
-                Some(clip.tuple()),
-            );
-            self.register(rect, HitAction::Mode((*id).to_string()), Some(clip));
-        }
-        y += mode_h + 6.0 * s;
-        let mode_hint = self.elide(msg.mode_hint, FontFamily::Ui, small_size, inner_w);
-        let mode_hint_w = self.measure_w(&mode_hint, FontFamily::Ui, small_size);
-        let mode_hint_x = if rtl { label_x - mode_hint_w } else { inner_x };
-        self.text(
-            mode_hint_x,
-            y,
-            small_size,
-            muted,
-            FontFamily::Ui,
-            &mode_hint,
-            false,
-            Some(clip.tuple()),
-        );
-        y += small_size * 1.35 + 10.0 * s;
-        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
-
-        // ── Color theme (dropdown) ───────────────────
-        self.section_heading(
-            y,
-            label_x,
-            inner_w,
-            rtl,
-            msg.color_theme,
-            heading_size,
-            clip,
-        );
-        y += 18.0 * s;
-        let btn_h = 34.0 * s;
-        let theme_btn = Rect::new(inner_x, y, inner_w, btn_h);
-        let theme_open = self.ui.theme_menu_open;
         self.draw_select_button(
-            theme_btn,
+            btn_rect,
             &current_theme_label,
             current_theme_sub,
             &current_theme_swatches,
-            theme_open,
+            self.ui.theme_menu_open,
             clip,
             HitAction::ThemeMenuToggle,
         );
-        y += btn_h + 14.0 * s;
-        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
+        anchors.theme = Some(btn_rect);
+        *y += card_h + gap;
 
-        // ── Surface ─────────────────────────────────
-        self.section_heading(y, label_x, inner_w, rtl, msg.surface, heading_size, clip);
-        y += 18.0 * s;
-        let look_ids = ["glass", "matte", "solid"];
-        let look_gap = 6.0 * s;
-        let look_w = (inner_w - 2.0 * look_gap) / 3.0;
-        let look_h = 40.0 * s;
-        for (idx, id) in look_ids.iter().enumerate() {
-            let Some(look) = self.presets.looks.get(*id) else {
-                continue;
-            };
-            let lx = if rtl {
-                inner_x + inner_w - (idx as f32 + 1.0) * look_w - idx as f32 * look_gap
-            } else {
-                inner_x + idx as f32 * (look_w + look_gap)
-            };
-            let rect = Rect::new(lx, y, look_w, look_h);
-            self.draw_look_card(rect, id, look, clip, inner_x, inner_w, lang, msg);
-        }
-        y += look_h + 12.0 * s;
+        self.draw_settings_reset(y, inner_x, inner_w, clip);
+    }
 
-        let opacity = self.config.opacity;
-        self.slider(
-            &mut y,
-            inner_x,
-            inner_w,
-            label_x,
-            rtl,
-            msg.opacity,
-            &fmt_percent(lang, opacity),
-            SliderKind::Opacity,
-            opacity,
-            clip,
-            panel,
-        );
-        if !self.ui.transparent {
-            let hint = self.elide(msg.opacity_unavailable, FontFamily::Ui, small_size, inner_w);
-            let hint_w = self.measure_w(&hint, FontFamily::Ui, small_size);
-            let hint_x = if rtl { label_x - hint_w } else { inner_x };
-            self.text(
-                hint_x,
-                y - 6.0 * s,
-                small_size,
-                muted,
-                FontFamily::Ui,
-                &hint,
-                false,
-                Some(clip.tuple()),
-            );
-            y += small_size * 1.35 + 4.0 * s;
-        }
-        if !self.config.background_image.trim().is_empty() {
-            let blur = self.config.background_blur.clamp(0.0, 1.0);
-            self.slider(
-                &mut y,
-                inner_x,
-                inner_w,
-                label_x,
-                rtl,
-                msg.background_blur,
-                &fmt_percent(lang, blur),
-                SliderKind::BackgroundBlur,
-                blur,
-                clip,
-                panel,
-            );
-        }
-        y = self.section_divider(y, 10.0 * s, inner_x, inner_w, s);
-
-        // ── Typography ──────────────────────────────
-        self.section_heading(y, label_x, inner_w, rtl, msg.typography, heading_size, clip);
-        y += 18.0 * s;
+    #[allow(clippy::too_many_arguments)]
+    fn draw_settings_terminal(
+        &mut self,
+        y: &mut f32,
+        inner_x: f32,
+        inner_w: f32,
+        clip: Rect,
+        anchors: &mut SettingsAnchors,
+        starship_label: &str,
+        starship_sub: &str,
+        starship_swatches: &[String; 4],
+    ) {
+        let s = self.s();
+        let rtl = self.layout.rtl;
+        let lang = self.lang;
+        let msg = self.msg();
+        let title_size = 11.5 * s;
+        let small_size = 9.5 * s;
+        let title_h = 16.0 * s;
+        let hint_h = small_size * 1.35;
+        let seg_h = 32.0 * s;
+        let select_h = 40.0 * s;
+        let slider_h = 42.0 * s;
         let row_h = 32.0 * s;
-        let label_w = 120.0 * s;
-        if !cfg!(target_os = "android") {
-            let font_label = msg.font_family;
-            self.row_label(
-                y, label_x, rtl, font_label, body_size, fg, small_size, clip, row_h,
-            );
-            let btn_w = (inner_w - label_w).max(80.0 * s);
-            let btn_x = if rtl {
-                inner_x
-            } else {
-                inner_x + inner_w - btn_w
-            };
-            let ff_rect = Rect::new(btn_x, y, btn_w, row_h);
-            let ff_raw = if self.config.font_family == "monospace" {
-                msg.font_system.to_string()
-            } else {
-                self.config.font_family.clone()
-            };
-            let ff_text = self.elide(
-                &ff_raw,
-                FontFamily::Ui,
-                11.0 * s,
-                (btn_w - 34.0 * s).max(10.0),
-            );
-            let ff_hover = self.hovered(&ff_rect);
-            self.bordered(
-                ff_rect.x,
-                ff_rect.y,
-                ff_rect.w,
-                ff_rect.h,
-                8.0 * s,
-                if ff_hover {
-                    self.colors.control_bg_hover
-                } else {
-                    self.colors.control_bg
-                },
-                1.0 * s,
-                self.colors.control_border,
-            );
-            let ff_inner = ff_rect.inset(9.0 * s, 0.0);
-            let ff_clip = ff_rect.inset(4.0 * s, 0.0);
-            self.text_aligned(
-                ff_inner,
-                &ff_text,
-                11.0 * s,
-                fg,
-                FontFamily::Ui,
-                false,
-                if rtl { Align::End } else { Align::Start },
-                Some(ff_clip.tuple()),
-            );
-            self.text_aligned(
-                ff_rect,
-                "▾",
-                10.0 * s,
-                muted,
-                FontFamily::Ui,
-                false,
-                if rtl { Align::Start } else { Align::End },
-                Some(ff_clip.tuple()),
-            );
-            self.register(ff_rect, HitAction::FontFamily, Some(clip));
-            y += row_h + 6.0 * s;
-        }
+        let label_h = 15.0 * s;
+        let pad_y = 12.0 * s;
+        let gap = 12.0 * s;
+        let fg = col(self.colors.fg, 1.0);
+        let accent = self.colors.accent;
 
+        // ── Typography ───────────────────────────────
+        let card_h = pad_y * 2.0 + title_h + 8.0 * s + slider_h * 3.0;
+        let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
+        let tx = if rtl { card.x + card.w } else { card.x };
+        let mut cy = card.y;
+        self.card_heading(tx, cy, rtl, msg.typography, title_size, clip);
+        cy += title_h + 8.0 * s;
         self.slider(
-            &mut y,
-            inner_x,
-            inner_w,
-            label_x,
+            &mut cy,
+            card.x,
+            card.w,
+            tx,
             rtl,
             msg.font_size,
             &fmt_px(lang, self.config.font_size),
             SliderKind::FontSize,
             self.config.font_size,
             clip,
-            panel,
+            card,
         );
         self.slider(
-            &mut y,
-            inner_x,
-            inner_w,
-            label_x,
+            &mut cy,
+            card.x,
+            card.w,
+            tx,
             rtl,
             msg.line_height,
             &fmt_ratio(lang, self.config.line_height),
             SliderKind::LineHeight,
             self.config.line_height,
             clip,
-            panel,
+            card,
         );
         self.slider(
-            &mut y,
-            inner_x,
-            inner_w,
-            label_x,
+            &mut cy,
+            card.x,
+            card.w,
+            tx,
             rtl,
             msg.padding,
             &fmt_px(lang, self.config.padding),
             SliderKind::Padding,
             self.config.padding,
             clip,
-            panel,
+            card,
         );
-        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
+        *y += card_h + gap;
 
-        // ── Terminal behaviour ──────────────────────
-        self.section_heading(
-            y,
-            label_x,
-            inner_w,
-            rtl,
-            msg.terminal_section,
-            heading_size,
+        // ── Starship theme ───────────────────────────
+        let notice = self.ui.settings_notice.clone();
+        let notice_h = if notice.is_some() {
+            6.0 * s + hint_h
+        } else {
+            0.0
+        };
+        let card_h =
+            pad_y * 2.0 + title_h + 10.0 * s + select_h + 8.0 * s + hint_h + notice_h;
+        let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
+        let tx = if rtl { card.x + card.w } else { card.x };
+        let mut cy = card.y;
+        self.card_heading(tx, cy, rtl, msg.starship, title_size, clip);
+        cy += title_h + 10.0 * s;
+        let starship_btn = Rect::new(card.x, cy, card.w, select_h);
+        self.draw_select_button(
+            starship_btn,
+            starship_label,
+            starship_sub,
+            starship_swatches,
+            self.ui.starship_menu_open,
             clip,
+            HitAction::StarshipMenuToggle,
         );
-        y += 18.0 * s;
-        let row_h = 32.0 * s;
+        anchors.starship = Some(starship_btn);
+        cy += select_h + 8.0 * s;
+        self.card_hint(tx, cy, card.w, rtl, msg.starship_hint, small_size, clip);
+        cy += hint_h;
+        if let Some((text, is_error)) = notice {
+            cy += 6.0 * s;
+            let color = if is_error {
+                [0.95, 0.5, 0.5, 1.0]
+            } else {
+                col(accent, 1.0)
+            };
+            let shown = self.elide(&text, FontFamily::Ui, small_size, card.w);
+            let tw = self.measure_w(&shown, FontFamily::Ui, small_size);
+            let nx = if rtl { card.x + card.w - tw } else { card.x };
+            self.text(
+                nx,
+                cy,
+                small_size,
+                color,
+                FontFamily::Ui,
+                &shown,
+                false,
+                Some(clip.tuple()),
+            );
+        }
+        *y += card_h + gap;
+
+        // ── Terminal behaviour ───────────────────────
+        let behavior_inner_h =
+            title_h + 10.0 * s + label_h + 4.0 * s + seg_h + 8.0 * s + row_h * 6.0 + 8.0 * s + hint_h;
+        let card_h = pad_y * 2.0 + behavior_inner_h;
+        let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
+        let tx = if rtl { card.x + card.w } else { card.x };
+        let mut cy = card.y;
+        self.card_heading(tx, cy, rtl, msg.terminal_section, title_size, clip);
+        cy += title_h + 10.0 * s;
         self.row_label(
-            y,
-            label_x,
+            cy,
+            tx,
             rtl,
             msg.cursor_style,
-            body_size,
+            10.5 * s,
             fg,
             small_size,
             clip,
-            row_h,
+            label_h,
         );
-        y += row_h;
-        let style_gap = 4.0 * s;
-        let style_w = (inner_w - style_gap * 2.0) / 3.0;
-        let style_h = 30.0 * s;
-        for (idx, (id, label)) in [
-            ("block", msg.cursor_block),
-            ("bar", msg.cursor_bar),
-            ("underline", msg.cursor_underline),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let bx = if rtl {
-                inner_x + inner_w - (idx as f32 + 1.0) * style_w - idx as f32 * style_gap
-            } else {
-                inner_x + idx as f32 * (style_w + style_gap)
-            };
-            let rect = Rect::new(bx, y, style_w, style_h);
-            let active = self.config.cursor_style == *id;
-            let hovered = self.hovered(&rect);
-            let bg = if active {
-                col(accent, 0.16)
-            } else if hovered {
-                self.colors.control_bg_hover
-            } else {
-                self.colors.control_bg
-            };
-            let border = if active {
-                col(accent, 0.55)
-            } else {
-                self.colors.control_border
-            };
-            self.bordered(rect.x, rect.y, rect.w, rect.h, 7.0 * s, bg, 1.0 * s, border);
-            let shown = self.elide(label, FontFamily::Ui, 10.0 * s, (style_w - 8.0 * s).max(10.0));
-            self.text_aligned(
-                rect,
-                &shown,
-                10.0 * s,
-                if active { col(accent, 1.0) } else { fg },
-                FontFamily::Ui,
-                active,
-                Align::Center,
-                Some(clip.tuple()),
-            );
-            self.register(
-                rect,
-                HitAction::CursorStyle((*id).to_string()),
-                Some(clip),
-            );
-        }
-        y += style_h + 8.0 * s;
+        cy += label_h + 4.0 * s;
+        let cursor_options = [
+            (msg.cursor_block, self.config.cursor_style == "block", HitAction::CursorStyle("block".to_string())),
+            (msg.cursor_bar, self.config.cursor_style == "bar", HitAction::CursorStyle("bar".to_string())),
+            (msg.cursor_underline, self.config.cursor_style == "underline", HitAction::CursorStyle("underline".to_string())),
+        ];
+        self.segmented(card.x, cy, card.w, seg_h, rtl, &cursor_options, clip);
+        cy += seg_h + 8.0 * s;
         self.draw_toggle_row(
-            y,
-            inner_x,
-            inner_w,
-            label_x,
+            cy,
+            card.x,
+            card.w,
+            tx,
             rtl,
             msg.cursor_blink,
             self.config.cursor_blink,
@@ -4970,12 +5170,12 @@ impl<'a> FrameBuilder<'a> {
             clip,
             row_h,
         );
-        y += row_h + 2.0 * s;
+        cy += row_h;
         self.draw_toggle_row(
-            y,
-            inner_x,
-            inner_w,
-            label_x,
+            cy,
+            card.x,
+            card.w,
+            tx,
             rtl,
             msg.close_on_exit,
             self.config.close_on_exit,
@@ -4983,12 +5183,12 @@ impl<'a> FrameBuilder<'a> {
             clip,
             row_h,
         );
-        y += row_h + 2.0 * s;
+        cy += row_h;
         self.draw_toggle_row(
-            y,
-            inner_x,
-            inner_w,
-            label_x,
+            cy,
+            card.x,
+            card.w,
+            tx,
             rtl,
             msg.confirm_paste,
             self.config.confirm_paste,
@@ -4996,12 +5196,12 @@ impl<'a> FrameBuilder<'a> {
             clip,
             row_h,
         );
-        y += row_h + 2.0 * s;
+        cy += row_h;
         self.draw_toggle_row(
-            y,
-            inner_x,
-            inner_w,
-            label_x,
+            cy,
+            card.x,
+            card.w,
+            tx,
             rtl,
             msg.allow_osc52,
             self.config.allow_osc52,
@@ -5009,17 +5209,17 @@ impl<'a> FrameBuilder<'a> {
             clip,
             row_h,
         );
-        y += row_h + 8.0 * s;
+        cy += row_h;
         let policy_label = match self.config.osc52_read_policy.as_str() {
             "ask" => msg.osc52_read_ask,
             "on" => msg.osc52_read_on,
             _ => msg.osc52_read_off,
         };
         self.draw_cycle_row(
-            y,
-            inner_x,
-            inner_w,
-            label_x,
+            cy,
+            card.x,
+            card.w,
+            tx,
             rtl,
             msg.osc52_read_policy,
             policy_label,
@@ -5027,106 +5227,41 @@ impl<'a> FrameBuilder<'a> {
             clip,
             row_h,
         );
-        y += row_h + 8.0 * s;
-        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
-
-        // ── Shell selector ──────────────────────────
-        self.section_heading(y, label_x, inner_w, rtl, msg.shell, heading_size, clip);
-        y += 18.0 * s;
-        let shell_gap = 4.0 * s;
-        let shell_ids = ["system", "bash", "zsh", "fish"];
-        let shell_w = (inner_w - shell_gap * 3.0) / 4.0;
-        let shell_h = 30.0 * s;
-        for (idx, id) in shell_ids.iter().enumerate() {
-            let bx = if rtl {
-                inner_x + inner_w - (idx as f32 + 1.0) * shell_w - idx as f32 * shell_gap
-            } else {
-                inner_x + idx as f32 * (shell_w + shell_gap)
-            };
-            let rect = Rect::new(bx, y, shell_w, shell_h);
-            let active = active_shell == Some(*id);
-            let hovered = self.hovered(&rect);
-            let bg = if active {
-                col(accent, 0.16)
-            } else if hovered {
-                self.colors.control_bg_hover
-            } else {
-                self.colors.control_bg
-            };
-            let border = if active {
-                col(accent, 0.55)
-            } else {
-                self.colors.control_border
-            };
-            self.bordered(rect.x, rect.y, rect.w, rect.h, 7.0 * s, bg, 1.0 * s, border);
-            let label = if *id == "system" {
-                msg.shell_system.to_string()
-            } else {
-                shell_display_name(id).to_string()
-            };
-            let shown = self.elide(
-                &label,
-                FontFamily::Ui,
-                10.0 * s,
-                (shell_w - 8.0 * s).max(10.0),
-            );
-            self.text_aligned(
-                rect,
-                &shown,
-                10.0 * s,
-                if active { col(accent, 1.0) } else { fg },
-                FontFamily::Ui,
-                active,
-                Align::Center,
-                Some(clip.tuple()),
-            );
-            self.register(rect, HitAction::ShellSelect((*id).to_string()), Some(clip));
-        }
-        y += shell_h + 7.0 * s;
-        let shell_hint = msg.shell_hint;
-        let hint_w = self.measure_w(shell_hint, FontFamily::Ui, small_size);
-        let hint_x = if rtl { label_x - hint_w } else { inner_x };
-        self.text(
-            hint_x,
-            y,
-            small_size,
-            muted,
-            FontFamily::Ui,
-            shell_hint,
-            false,
-            Some(clip.tuple()),
+        cy += row_h + 4.0 * s;
+        self.draw_toggle_row(
+            cy,
+            card.x,
+            card.w,
+            tx,
+            rtl,
+            msg.restore_session,
+            self.config.restore_session,
+            HitAction::RestoreSessionToggle,
+            clip,
+            row_h,
         );
-        y += small_size * 1.35 + 7.0 * s;
-        if let Some(notice) = self.ui.settings_notice.clone() {
-            let (text, is_error) = notice;
-            let color = if is_error {
-                [0.95, 0.5, 0.5, 1.0]
-            } else {
-                col(accent, 1.0)
-            };
-            let shown = self.elide(&text, FontFamily::Ui, 10.0 * s, inner_w);
-            let text_w = self.measure_w(&shown, FontFamily::Ui, 10.0 * s);
-            let nx = if rtl { label_x - text_w } else { inner_x };
-            self.text(
-                nx,
-                y,
-                10.0 * s,
-                color,
-                FontFamily::Ui,
-                &shown,
-                false,
-                Some(clip.tuple()),
-            );
-            y += 10.0 * s * 1.35 + 7.0 * s;
-        }
-        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
+        cy += row_h + 4.0 * s;
+        self.card_hint(
+            tx,
+            cy,
+            card.w,
+            rtl,
+            msg.restore_session_hint,
+            small_size,
+            clip,
+        );
+        *y += card_h + gap;
 
         // ── Profiles ────────────────────────────────
-        self.section_heading(y, label_x, inner_w, rtl, msg.profiles, heading_size, clip);
-        y += 18.0 * s;
         let prof_gap = 6.0 * s;
-        let prof_w = (inner_w - prof_gap) * 0.5;
         let prof_h = 32.0 * s;
+        let card_h = pad_y * 2.0 + title_h + 10.0 * s + prof_h;
+        let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
+        let prof_w = (card.w - prof_gap) * 0.5;
+        let tx = if rtl { card.x + card.w } else { card.x };
+        let mut cy = card.y;
+        self.card_heading(tx, cy, rtl, msg.profiles, title_size, clip);
+        cy += title_h + 10.0 * s;
         let prof_labels = [
             (
                 "new_tab_profile",
@@ -5140,11 +5275,11 @@ impl<'a> FrameBuilder<'a> {
         ];
         for (idx, (id, label)) in prof_labels.iter().enumerate() {
             let bx = if rtl {
-                inner_x + inner_w - (idx as f32 + 1.0) * prof_w - idx as f32 * prof_gap
+                card.x + card.w - (idx as f32 + 1.0) * prof_w - idx as f32 * prof_gap
             } else {
-                inner_x + idx as f32 * (prof_w + prof_gap)
+                card.x + idx as f32 * (prof_w + prof_gap)
             };
-            let rect = Rect::new(bx, y, prof_w, prof_h);
+            let rect = Rect::new(bx, cy, prof_w, prof_h);
             let hovered = self.hovered(&rect);
             self.bordered(
                 rect.x,
@@ -5171,149 +5306,20 @@ impl<'a> FrameBuilder<'a> {
                 Align::Center,
                 Some(clip.tuple()),
             );
-            self.register(
-                rect,
-                HitAction::PaletteCommand((*id).to_string()),
-                Some(clip),
-            );
+            self.register(rect, HitAction::PaletteCommand((*id).to_string()), Some(clip));
         }
-        y += prof_h + 14.0 * s;
-        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
-
-        // ── Starship prompt theme ───────────────────
-        self.section_heading(y, label_x, inner_w, rtl, msg.starship, heading_size, clip);
-        y += 18.0 * s;
-        let starship_btn = Rect::new(inner_x, y, inner_w, btn_h);
-        let starship_open = self.ui.starship_menu_open;
-        let starship_menu = Some((starship_btn, starship_open));
-        self.draw_select_button(
-            starship_btn,
-            &starship_label,
-            &starship_sub,
-            &starship_swatches,
-            starship_open,
-            clip,
-            HitAction::StarshipMenuToggle,
-        );
-        y += btn_h + 6.0 * s;
-        let starship_hint = msg.starship_hint;
-        let shint_w = self.measure_w(starship_hint, FontFamily::Ui, small_size);
-        let shint_x = if rtl { label_x - shint_w } else { inner_x };
-        self.text(
-            shint_x,
-            y,
-            small_size,
-            muted,
-            FontFamily::Ui,
-            starship_hint,
-            false,
-            Some(clip.tuple()),
-        );
-        y += small_size * 1.35 + 14.0 * s;
-        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
-
-        // ── Restore previous session toggle ──────────
-        let restore_rect = Rect::new(inner_x, y, inner_w, row_h);
-        let restore_hover = self.hovered(&restore_rect);
-        if restore_hover {
-            self.rounded(
-                restore_rect.x,
-                restore_rect.y,
-                restore_rect.w,
-                restore_rect.h,
-                7.0 * s,
-                self.colors.control_bg_hover,
-            );
-        }
-        let restore_on = self.config.restore_session;
-        self.row_label(
-            y,
-            label_x,
-            rtl,
-            msg.restore_session,
-            body_size,
-            fg,
-            small_size,
-            clip,
-            row_h,
-        );
-        let restore_sw_w = 36.0 * s;
-        let restore_sw_h = 20.0 * s;
-        let restore_sw_x = if rtl {
-            inner_x
-        } else {
-            inner_x + inner_w - restore_sw_w
-        };
-        let restore_sw_y = y + (row_h - restore_sw_h) * 0.5;
-        let restore_sw_bg = if restore_on {
-            col(accent, 0.85)
-        } else {
-            self.colors.control_bg
-        };
-        self.bordered(
-            restore_sw_x,
-            restore_sw_y,
-            restore_sw_w,
-            restore_sw_h,
-            10.0 * s,
-            restore_sw_bg,
-            1.0 * s,
-            if restore_on {
-                col(accent, 0.9)
-            } else {
-                self.colors.control_border
-            },
-        );
-        let restore_knob = 14.0 * s;
-        let restore_knob_x = if restore_on {
-            restore_sw_x + restore_sw_w - restore_knob - 3.0 * s
-        } else {
-            restore_sw_x + 3.0 * s
-        };
-        self.rounded(
-            restore_knob_x,
-            restore_sw_y + 3.0 * s,
-            restore_knob,
-            restore_knob,
-            restore_knob * 0.5,
-            col([255, 255, 255], 0.95),
-        );
-        self.register(restore_rect, HitAction::RestoreSessionToggle, Some(clip));
-        y += row_h + 2.0 * s;
-        let restore_hint = msg.restore_session_hint;
-        let restore_hint_w = self.measure_w(restore_hint, FontFamily::Ui, small_size);
-        let restore_hint_x = if rtl {
-            label_x - restore_hint_w
-        } else {
-            inner_x
-        };
-        self.text(
-            restore_hint_x,
-            y,
-            small_size,
-            muted,
-            FontFamily::Ui,
-            restore_hint,
-            false,
-            Some(clip.tuple()),
-        );
-        y += small_size * 1.35 + 12.0 * s;
-        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
+        *y += card_h + gap;
 
         // ── Android background survival guide ───────
         #[cfg(target_os = "android")]
         {
-            self.section_heading(
-                y,
-                label_x,
-                inner_w,
-                rtl,
-                msg.android_section,
-                heading_size,
-                clip,
-            );
-            y += 18.0 * s;
-            let guide_rect = Rect::new(inner_x, y, inner_w, 34.0 * s);
+            let card_h = pad_y * 2.0 + title_h + 10.0 * s + 34.0 * s + 6.0 * s + hint_h;
+            let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
+            let tx = if rtl { card.x + card.w } else { card.x };
+            let mut cy = card.y;
+            self.card_heading(tx, cy, rtl, msg.android_section, title_size, clip);
+            cy += title_h + 10.0 * s;
+            let guide_rect = Rect::new(card.x, cy, card.w, 34.0 * s);
             let guide_hover = self.hovered(&guide_rect);
             self.bordered(
                 guide_rect.x,
@@ -5333,7 +5339,12 @@ impl<'a> FrameBuilder<'a> {
                     self.colors.control_border
                 },
             );
-            let guide_shown = self.elide(msg.android_guide_open, FontFamily::Ui, 11.5 * s, inner_w - 20.0 * s);
+            let guide_shown = self.elide(
+                msg.android_guide_open,
+                FontFamily::Ui,
+                11.5 * s,
+                (card.w - 20.0 * s).max(10.0),
+            );
             self.text_aligned(
                 guide_rect,
                 &guide_shown,
@@ -5345,33 +5356,36 @@ impl<'a> FrameBuilder<'a> {
                 Some(clip.tuple()),
             );
             self.register(guide_rect, HitAction::AndroidGuide, Some(clip));
-            y += 34.0 * s + 6.0 * s;
-            let guide_hint = self.elide(msg.android_guide_hint, FontFamily::Ui, small_size, inner_w);
-            let guide_hint_w = self.measure_w(&guide_hint, FontFamily::Ui, small_size);
-            let guide_hint_x = if rtl { label_x - guide_hint_w } else { inner_x };
-            self.text(
-                guide_hint_x,
-                y,
+            cy += 34.0 * s + 6.0 * s;
+            self.card_hint(
+                tx,
+                cy,
+                card.w,
+                rtl,
+                msg.android_guide_hint,
                 small_size,
-                muted,
-                FontFamily::Ui,
-                &guide_hint,
-                false,
-                Some(clip.tuple()),
+                clip,
             );
-            y += small_size * 1.35 + 12.0 * s;
-            y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
+            *y += card_h + gap;
         }
+    }
 
-        // Reset button.
-        let reset_rect = Rect::new(inner_x, y, inner_w, 34.0 * s);
+    fn draw_settings_reset(&mut self, y: &mut f32, inner_x: f32, inner_w: f32, clip: Rect) {
+        let s = self.s();
+        let msg = self.msg();
+        let fg = col(self.colors.fg, 1.0);
+        let accent = self.colors.accent;
+        let btn_h = 38.0 * s;
+        let gap = 10.0 * s;
+
+        let reset_rect = Rect::new(inner_x, *y, inner_w, btn_h);
         let reset_hover = self.hovered(&reset_rect);
         self.bordered(
             reset_rect.x,
             reset_rect.y,
             reset_rect.w,
             reset_rect.h,
-            9.0 * s,
+            10.0 * s,
             if reset_hover {
                 self.colors.control_bg_hover
             } else {
@@ -5379,7 +5393,7 @@ impl<'a> FrameBuilder<'a> {
             },
             1.0 * s,
             if reset_hover {
-                col(accent, 0.35)
+                col(accent, 0.4)
             } else {
                 self.colors.control_border
             },
@@ -5395,205 +5409,7 @@ impl<'a> FrameBuilder<'a> {
             Some(clip.tuple()),
         );
         self.register(reset_rect, HitAction::Reset, Some(clip));
-        y += 34.0 * s + 10.0 * s;
-
-        // Link to the archived desktop edition on GitHub.
-        let link_rect = Rect::new(inner_x, y, inner_w, 32.0 * s);
-        let link_hover = self.hovered(&link_rect);
-        self.bordered(
-            link_rect.x,
-            link_rect.y,
-            link_rect.w,
-            link_rect.h,
-            9.0 * s,
-            if link_hover {
-                self.colors.control_bg_hover
-            } else {
-                self.colors.control_bg
-            },
-            1.0 * s,
-            if link_hover {
-                col(accent, 0.4)
-            } else {
-                self.colors.control_border
-            },
-        );
-        let arrow_w = 20.0 * s;
-        let arrow_rect = Rect::new(
-            if rtl {
-                link_rect.x + 6.0 * s
-            } else {
-                link_rect.right() - arrow_w - 6.0 * s
-            },
-            link_rect.y,
-            arrow_w,
-            link_rect.h,
-        );
-        let (link_text_x, link_text_w) = if rtl {
-            (
-                arrow_rect.right() + 4.0 * s,
-                (link_rect.right() - arrow_rect.right() - 12.0 * s).max(1.0),
-            )
-        } else {
-            (
-                link_rect.x + 12.0 * s,
-                (arrow_rect.x - link_rect.x - 16.0 * s).max(1.0),
-            )
-        };
-        let link_shown = self.elide(msg.legacy_repo, FontFamily::Ui, 11.0 * s, link_text_w);
-        self.text_aligned(
-            Rect::new(link_text_x, link_rect.y, link_text_w, link_rect.h),
-            &link_shown,
-            11.0 * s,
-            if link_hover { col(accent, 1.0) } else { fg },
-            FontFamily::Ui,
-            false,
-            if rtl { Align::End } else { Align::Start },
-            Some(clip.tuple()),
-        );
-        self.text_aligned(
-            arrow_rect,
-            "↗",
-            11.0 * s,
-            col(accent, 1.0),
-            FontFamily::Ui,
-            true,
-            Align::Center,
-            Some(clip.tuple()),
-        );
-        self.register(
-            link_rect,
-            HitAction::OpenLink(LEGACY_REPO_URL.to_string()),
-            Some(clip),
-        );
-        y += 32.0 * s + 18.0 * s;
-
-        let content_h = y + self.ui.settings_scroll - body.y;
-        let max_scroll = (content_h - body.h).max(0.0);
-        self.ui.max_settings_scroll = max_scroll;
-        if self.ui.settings_scroll > max_scroll {
-            self.ui.settings_scroll = max_scroll;
-        }
-        self.quad_clip = None;
-
-        // Scrollbar.
-        if max_scroll > 0.0 {
-            let bar_w = 3.0 * s;
-            let bar_x = if rtl {
-                panel.x + 3.0 * s
-            } else {
-                panel.right() - 6.0 * s
-            };
-            let bar_y = body.y + 6.0 * s;
-            let bar_h = body.h - 12.0 * s;
-            self.rounded(
-                bar_x,
-                bar_y,
-                bar_w,
-                bar_h,
-                bar_w * 0.5,
-                col(self.colors.fg, 0.08),
-            );
-            let thumb_h = (bar_h * (body.h / content_h)).clamp(24.0 * s, bar_h);
-            let thumb_y = bar_y + (bar_h - thumb_h) * (self.ui.settings_scroll / max_scroll);
-            self.rounded(
-                bar_x,
-                thumb_y,
-                bar_w,
-                thumb_h,
-                bar_w * 0.5,
-                col(self.colors.fg, 0.28),
-            );
-        }
-
-        // Fixed header: title, subtitle, close button and divider.
-        let title_size = 15.0 * s;
-        let title = msg.appearance;
-        let title_w = self.measure_w(title, FontFamily::Ui, title_size);
-        let title_x = if rtl { label_x - title_w } else { label_x };
-        self.text(
-            title_x,
-            panel.y + 16.0 * s,
-            title_size,
-            fg,
-            FontFamily::Ui,
-            title,
-            true,
-            Some(header_clip.tuple()),
-        );
-        let sub = msg.appearance_subtitle;
-        let sub_size = 11.0 * s;
-        let sub_w = self.measure_w(sub, FontFamily::Ui, sub_size);
-        let sub_x = if rtl { label_x - sub_w } else { label_x };
-        self.text(
-            sub_x,
-            panel.y + 38.0 * s,
-            sub_size,
-            muted,
-            FontFamily::Ui,
-            sub,
-            false,
-            Some(header_clip.tuple()),
-        );
-        let close_sz = 26.0 * s;
-        let close_rect = Rect::new(
-            if rtl {
-                inner_x
-            } else {
-                inner_x + inner_w - close_sz
-            },
-            panel.y + 12.0 * s,
-            close_sz,
-            close_sz,
-        );
-        let close_hover = self.hovered(&close_rect);
-        if close_hover {
-            self.rounded(
-                close_rect.x,
-                close_rect.y,
-                close_rect.w,
-                close_rect.h,
-                7.0 * s,
-                self.colors.control_bg_hover,
-            );
-        }
-        self.text_aligned(
-            close_rect,
-            "×",
-            14.0 * s,
-            if close_hover { fg } else { muted },
-            FontFamily::Ui,
-            false,
-            Align::Center,
-            None,
-        );
-        self.quad(
-            inner_x,
-            panel.y + header_h - 1.0 * s,
-            inner_w,
-            1.0 * s,
-            self.colors.control_border,
-        );
-        if close_hover {
-            let label = msg.close_settings;
-            self.tooltip_under(close_rect, label);
-        }
-        self.register(close_rect, HitAction::SettingsClose, Some(header_clip));
-
-        // Open dropdown menus are painted last so they cover the body and
-        // their hit boxes win over the controls underneath.
-        self.overlay_layer = true;
-        if theme_open {
-            let selected = self.config.theme.clone();
-            self.draw_dropdown_menu(theme_btn, &theme_items, &selected, body, true);
-        }
-        if let Some((starship_btn, starship_open)) = starship_menu {
-            if starship_open {
-                let selected = self.config.starship_theme.clone();
-                self.draw_dropdown_menu(starship_btn, &starship_items, &selected, body, false);
-            }
-        }
-        self.overlay_layer = false;
+        *y += btn_h + gap;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5975,269 +5791,6 @@ impl<'a> FrameBuilder<'a> {
         );
     }
 
-    fn draw_shell_modal(&mut self, full: Rect) {
-        let pending = self.ui.shell_pending.clone();
-        let installing_id = self.ui.shell_installing.clone();
-        let Some(shell_id) = pending.clone().or_else(|| installing_id.clone()) else {
-            return;
-        };
-        let installing = installing_id.is_some();
-        let s = self.s();
-        let c = self.colors;
-        let msg = self.msg();
-        let rtl = self.layout.rtl;
-        let accent_fg = if c.accent.iter().map(|v| *v as u32).sum::<u32>() > 3 * 165 {
-            col([12, 18, 26], 1.0)
-        } else {
-            [1.0, 1.0, 1.0, 1.0]
-        };
-        self.quad_clip = None;
-        self.quad(full.x, full.y, full.w, full.h, [0.0, 0.0, 0.0, 0.42]);
-        self.register(
-            full,
-            if installing {
-                HitAction::Noop
-            } else {
-                HitAction::ShellInstallCancel
-            },
-            None,
-        );
-        let card_w = (420.0 * s).min((full.w - 28.0 * s).max(120.0));
-        let card_h = (if installing { 158.0 } else { 196.0 }) * s;
-        let card = Rect::new(
-            full.center_x() - card_w * 0.5,
-            full.center_y() - card_h * 0.5,
-            card_w,
-            card_h,
-        );
-        let card_bg = mix_rgb(c.panel_bg, [0, 0, 0], 0.12);
-        self.bordered(
-            card.x,
-            card.y,
-            card.w,
-            card.h,
-            14.0 * s,
-            col(card_bg, 1.0),
-            1.0 * s,
-            col(c.fg, 0.14),
-        );
-        self.register(card, HitAction::Noop, None);
-        let pad = 20.0 * s;
-        let content_x = card.x + pad;
-        let content_w = (card.w - 2.0 * pad).max(10.0);
-        let align = if rtl { Align::End } else { Align::Start };
-        self.text_aligned(
-            Rect::new(content_x, card.y + 18.0 * s, content_w, 22.0 * s),
-            msg.shell_not_installed_title,
-            14.0 * s,
-            col(c.fg, 1.0),
-            FontFamily::Ui,
-            true,
-            align,
-            Some(card.tuple()),
-        );
-        let name = shell_display_name(&shell_id);
-        if installing {
-            self.ui.shell_pending = None;
-            let line = fmt_arg(msg.shell_installing, name);
-            let shown = self.elide(&line, FontFamily::Ui, 12.0 * s, content_w);
-            self.text_aligned(
-                Rect::new(content_x, card.y + 64.0 * s, content_w, 22.0 * s),
-                &shown,
-                12.0 * s,
-                col(c.fg, 0.88),
-                FontFamily::Ui,
-                false,
-                align,
-                Some(card.tuple()),
-            );
-            return;
-        }
-        let line1 = fmt_arg(msg.shell_not_installed, name);
-        self.text_aligned(
-            Rect::new(content_x, card.y + 58.0 * s, content_w, 20.0 * s),
-            &line1,
-            12.5 * s,
-            col(c.fg, 0.95),
-            FontFamily::Ui,
-            false,
-            align,
-            Some(card.tuple()),
-        );
-        let line2 = self.elide(
-            msg.shell_install_question,
-            FontFamily::Ui,
-            11.5 * s,
-            content_w,
-        );
-        self.text_aligned(
-            Rect::new(content_x, card.y + 84.0 * s, content_w, 18.0 * s),
-            &line2,
-            11.5 * s,
-            self.colors.muted,
-            FontFamily::Ui,
-            false,
-            align,
-            Some(card.tuple()),
-        );
-        let btn_h = 34.0 * s;
-        let btn_w = (116.0 * s).min((content_w - 10.0 * s) * 0.5).max(60.0 * s);
-        let by = card.bottom() - pad - btn_h;
-        let (install_x, cancel_x) = if rtl {
-            (content_x, content_x + btn_w + 10.0 * s)
-        } else {
-            (
-                content_x + content_w - btn_w,
-                content_x + content_w - 2.0 * btn_w - 10.0 * s,
-            )
-        };
-        let install_rect = Rect::new(install_x, by, btn_w, btn_h);
-        let install_hover = self.hovered(&install_rect);
-        self.rounded(
-            install_rect.x,
-            install_rect.y,
-            install_rect.w,
-            install_rect.h,
-            9.0 * s,
-            col(c.accent, if install_hover { 1.0 } else { 0.88 }),
-        );
-        self.text_aligned(
-            install_rect,
-            msg.shell_install,
-            11.5 * s,
-            accent_fg,
-            FontFamily::Ui,
-            true,
-            Align::Center,
-            None,
-        );
-        self.register(install_rect, HitAction::ShellInstallConfirm, None);
-        let cancel_rect = Rect::new(cancel_x, by, btn_w, btn_h);
-        let cancel_hover = self.hovered(&cancel_rect);
-        self.bordered(
-            cancel_rect.x,
-            cancel_rect.y,
-            cancel_rect.w,
-            cancel_rect.h,
-            9.0 * s,
-            if cancel_hover {
-                self.colors.control_bg_hover
-            } else {
-                self.colors.control_bg
-            },
-            1.0 * s,
-            self.colors.control_border,
-        );
-        self.text_aligned(
-            cancel_rect,
-            msg.shell_cancel,
-            11.5 * s,
-            col(c.fg, 0.95),
-            FontFamily::Ui,
-            false,
-            Align::Center,
-            None,
-        );
-        self.register(cancel_rect, HitAction::ShellInstallCancel, None);
-    }
-
-    fn section_divider(&mut self, y: f32, gap: f32, x: f32, w: f32, s: f32) -> f32 {
-        let top = y + gap * 0.5;
-        self.quad(x, top, w, 1.0 * s, self.colors.control_border);
-        top + gap
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn section_heading(
-        &mut self,
-        y: f32,
-        label_x: f32,
-        _inner_w: f32,
-        rtl: bool,
-        text: &str,
-        size: f32,
-        clip: Rect,
-    ) {
-        let w = self.measure_w(text, FontFamily::Ui, size);
-        let x = if rtl { label_x - w } else { label_x };
-        self.text(
-            x,
-            y,
-            size,
-            self.colors.muted,
-            FontFamily::Ui,
-            text,
-            true,
-            Some(clip.tuple()),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_look_card(
-        &mut self,
-        rect: Rect,
-        id: &str,
-        look: &darky_render::theme::LookDef,
-        clip: Rect,
-        _inner_x: f32,
-        _inner_w: f32,
-        lang: Lang,
-        msg: &crate::i18n::Msg,
-    ) {
-        let s = self.s();
-        let active = self.config.preset == id;
-        let hovered = self.hovered(&rect);
-        let bg = if active {
-            self.colors.accent_bg
-        } else if hovered {
-            self.colors.control_bg_hover
-        } else {
-            self.colors.control_bg
-        };
-        let border = if active {
-            col(self.colors.accent, 0.72)
-        } else {
-            self.colors.control_border
-        };
-        self.bordered(rect.x, rect.y, rect.w, rect.h, 9.0 * s, bg, 1.0 * s, border);
-        if let Some(text_clip) = rect.intersect(&clip) {
-            let label = look_label(lang, id, msg);
-            let label_rect = Rect::new(
-                rect.x + 4.0 * s,
-                rect.y + 7.0 * s,
-                rect.w - 8.0 * s,
-                14.0 * s,
-            );
-            self.text_aligned(
-                label_rect,
-                &label,
-                10.5 * s,
-                col(self.colors.fg, 1.0),
-                FontFamily::Ui,
-                active,
-                Align::Center,
-                Some(text_clip.tuple()),
-            );
-            let pct_rect = Rect::new(
-                rect.x + 4.0 * s,
-                rect.y + 22.0 * s,
-                rect.w - 8.0 * s,
-                12.0 * s,
-            );
-            self.text_aligned(
-                pct_rect,
-                &fmt_percent(lang, look.opacity),
-                9.0 * s,
-                self.colors.muted,
-                FontFamily::Ui,
-                false,
-                Align::Center,
-                Some(text_clip.tuple()),
-            );
-        }
-        self.register(rect, HitAction::Look(id.to_string()), Some(clip));
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn row_label(
         &mut self,
@@ -6282,12 +5835,7 @@ impl<'a> FrameBuilder<'a> {
         _panel: Rect,
     ) {
         let s = self.s();
-        let disabled = matches!(kind, SliderKind::Opacity) && !self.ui.transparent;
-        let label_color = if disabled {
-            col(self.colors.fg, 0.42)
-        } else {
-            col(self.colors.fg, 0.92)
-        };
+        let label_color = col(self.colors.fg, 0.92);
         let size = 11.5 * s;
         let label_w = self.measure_w(label, FontFamily::Ui, size);
         let val_w = self.measure_w(value_text, FontFamily::Ui, size);
@@ -6356,11 +5904,7 @@ impl<'a> FrameBuilder<'a> {
             fill_w.min(track.w),
             track.h,
             2.0 * s,
-            if disabled {
-                col(self.colors.accent, 0.3)
-            } else {
-                col(self.colors.accent, 0.95)
-            },
+            col(self.colors.accent, 0.95),
         );
         let knob_size = 12.0 * s;
         let knob_x = (track.x + track.w * t - knob_size * 0.5).clamp(
@@ -6374,15 +5918,9 @@ impl<'a> FrameBuilder<'a> {
             knob_size,
             knob_size,
             knob_size * 0.5,
-            if disabled {
-                col(self.colors.fg, 0.4)
-            } else {
-                col(self.colors.fg, 1.0)
-            },
+            col(self.colors.fg, 1.0),
         );
-        if !disabled {
-            self.register(full_track, HitAction::Slider(kind), Some(clip));
-        }
+        self.register(full_track, HitAction::Slider(kind), Some(clip));
         *y += 42.0 * s;
     }
 }

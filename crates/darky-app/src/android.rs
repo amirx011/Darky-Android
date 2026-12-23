@@ -185,6 +185,30 @@ fn android_locale() -> Option<String> {
     .filter(|value| !value.trim().is_empty())
 }
 
+fn android_timezone() -> Option<String> {
+    with_activity(|env, _| {
+        let tz_class = env.find_class(jni_str!("java/util/TimeZone"))?;
+        let tz = env
+            .call_static_method(
+                &tz_class,
+                jni_str!("getDefault"),
+                jni_sig!("()Ljava/util/TimeZone;"),
+                &[],
+            )?
+            .l()?;
+        let id = env
+            .call_method(
+                &tz,
+                jni_str!("getID"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        java_string(env, &id)
+    })
+    .filter(|value| !value.trim().is_empty())
+}
+
 /// Show the soft keyboard even if winit already believes IME is enabled
 /// (e.g. Android hid it with the system Back gesture).
 pub fn show_soft_keyboard() {
@@ -737,6 +761,11 @@ fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
     let _ = fs::remove_file(&paths.fail_marker);
 
     let sdk_int = android_sdk_int();
+    if let Some(zone) = android_timezone()
+        .and_then(|value| darky_core::pty::normalize_timezone_id(&value))
+    {
+        std::env::set_var("DARKY_ANDROID_TIMEZONE", zone);
+    }
     let locale = android_locale().unwrap_or_else(|| "en_US".to_string());
     let lang = if locale.contains('.') {
         locale
@@ -1037,44 +1066,8 @@ fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), String> {
 }
 
 const APT_SOURCES: &str = "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: http://deb.debian.org/debian-security\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n";
-const APT_CONF: &str = "APT::Sandbox::User \"root\";\nAcquire::Retries \"3\";\nDPkg::Options { \"--force-confdef\"; \"--force-confold\"; };\nDPkg::Post-Invoke { \"/usr/local/sbin/darky-dpkg-hook\"; };\n";
+const APT_CONF: &str = "APT::Sandbox::User \"root\";\nAcquire::Retries \"3\";\nDPkg::Options { \"--force-confdef\"; \"--force-confold\"; };\n";
 const POLICY_RC_D: &str = "#!/bin/sh\nexit 101\n";
-const DPKG_HOOK_SH: &str = r#"#!/bin/sh
-# Darky: keep the zsh OSC 7 hook included after apt/dpkg installs or upgrades.
-zshrc=/etc/zsh/zshrc
-hook_dir=/etc/zsh/zshrc.d
-hook="$hook_dir/00-darky-osc7.zsh"
-if [ -f "$zshrc" ] && ! grep -q 'Darky shell integration' "$zshrc"; then
-  {
-    printf '\n# Darky shell integration: 00-darky-osc7.zsh\n'
-    printf 'for __darky_hook in /etc/zsh/zshrc.d/*.zsh; do\n'
-    printf '  [ -r "$__darky_hook" ] && source "$__darky_hook"\n'
-    printf 'done\n'
-    printf 'unset __darky_hook\n'
-  } >>"$zshrc"
-fi
-if [ -d "$hook_dir" ] && [ ! -e "$hook" ]; then
-  cat >"$hook" <<'ZSH'
-# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
-__darky_precmd() {
-  local __darky_status=$?
-  printf '\033]133;D;%s\033\\' "$__darky_status"
-  printf '\033]7;file://%s\033\\' "$PWD"
-  printf '\033]133;A\033\\'
-}
-__darky_preexec() {
-  printf '\033]133;B\033\\\033]133;C\033\\'
-}
-if [ -z "${__darky_zsh_hooked-}" ]; then
-  __darky_zsh_hooked=1
-  autoload -Uz add-zsh-hook 2>/dev/null
-  add-zsh-hook precmd __darky_precmd
-  add-zsh-hook preexec __darky_preexec
-fi
-ZSH
-fi
-exit 0
-"#;
 const OSC7_SH: &str = r#"# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
 __darky_precmd() {
   local __darky_status=$?
@@ -1095,40 +1088,7 @@ if [ -n "${BASH_VERSION-}" ]; then
     *) PROMPT_COMMAND="__darky_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
   esac
   trap '__darky_preexec' DEBUG
-elif [ -n "${ZSH_VERSION-}" ] && [ -z "${__darky_zsh_hooked-}" ]; then
-  __darky_zsh_hooked=1
-  autoload -Uz add-zsh-hook 2>/dev/null
-  add-zsh-hook precmd __darky_precmd
-  add-zsh-hook preexec __darky_preexec
 fi
-"#;
-const OSC7_ZSH: &str = r#"# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
-__darky_precmd() {
-  local __darky_status=$?
-  printf '\033]133;D;%s\033\\' "$__darky_status"
-  printf '\033]7;file://%s\033\\' "$PWD"
-  printf '\033]133;A\033\\'
-}
-__darky_preexec() {
-  printf '\033]133;B\033\\\033]133;C\033\\'
-}
-if [ -z "${__darky_zsh_hooked-}" ]; then
-  __darky_zsh_hooked=1
-  autoload -Uz add-zsh-hook 2>/dev/null
-  add-zsh-hook precmd __darky_precmd
-  add-zsh-hook preexec __darky_preexec
-fi
-"#;
-const OSC7_FISH: &str = r#"# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
-function __darky_precmd --on-event fish_prompt
-    set -l __darky_status $status
-    printf '\e]133;D;%s\e\\' $__darky_status
-    printf '\e]7;file://%s\e\\' $PWD
-    printf '\e]133;A\e\\'
-end
-function __darky_preexec --on-event fish_preexec
-    printf '\e]133;B\e\\\e]133;C\e\\'
-end
 "#;
 
 fn write_guest_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
@@ -1166,8 +1126,6 @@ fn apply_runtime_overrides(staging: &Path, version: &str) -> Result<(), String> 
         "usr/local/sbin",
         "etc/darky",
         "etc/profile.d",
-        "etc/fish/conf.d",
-        "etc/zsh/zshrc.d",
         "etc/apt/apt.conf.d",
         "etc/apt/sources.list.d",
     ] {
@@ -1187,11 +1145,9 @@ fn apply_runtime_overrides(staging: &Path, version: &str) -> Result<(), String> 
         0o644,
     )?;
     write_guest_file(&staging.join("usr/sbin/policy-rc.d"), POLICY_RC_D, 0o755)?;
-    write_guest_file(
-        &staging.join("usr/local/sbin/darky-dpkg-hook"),
-        DPKG_HOOK_SH,
-        0o755,
-    )?;
+    let _ = fs::remove_file(staging.join("usr/local/sbin/darky-dpkg-hook"));
+    let _ = fs::remove_file(staging.join("etc/zsh/zshrc.d/00-darky-osc7.zsh"));
+    let _ = fs::remove_file(staging.join("etc/fish/conf.d/darky-osc7.fish"));
     write_guest_file(
         &staging.join("etc/resolv.conf"),
         "# Written by Darky at runtime.\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n",
@@ -1211,30 +1167,6 @@ fn apply_runtime_overrides(staging: &Path, version: &str) -> Result<(), String> 
         OSC7_SH,
         0o644,
     )?;
-    write_guest_file(
-        &staging.join("etc/zsh/zshrc.d/00-darky-osc7.zsh"),
-        OSC7_ZSH,
-        0o644,
-    )?;
-    write_guest_file(
-        &staging.join("etc/fish/conf.d/darky-osc7.fish"),
-        OSC7_FISH,
-        0o644,
-    )?;
-    let zshrc = staging.join("etc/zsh/zshrc");
-    if let Ok(text) = fs::read_to_string(&zshrc) {
-        let marker = "00-darky-osc7.zsh";
-        if !text.contains(marker) {
-            let mut next = text;
-            if !next.is_empty() && !next.ends_with('\n') {
-                next.push('\n');
-            }
-            next.push_str(
-                "# Darky shell integration: 00-darky-osc7.zsh\nfor __darky_hook in /etc/zsh/zshrc.d/*.zsh; do\n  [ -r \"$__darky_hook\" ] && source \"$__darky_hook\"\ndone\nunset __darky_hook\n",
-            );
-            write_guest_file(&zshrc, &next, 0o644)?;
-        }
-    }
 
     let helper = staging.join("usr/local/bin/darky");
     if !helper.is_file() {
@@ -1323,7 +1255,7 @@ fn cleanup_legacy_guest_data(paths: &AndroidGuestPaths) {
     if new_link.symlink_metadata().is_err() {
         if let Ok(target) = fs::read_link(&legacy_shell) {
             if let Some(name) = target.file_name().and_then(|name| name.to_str()) {
-                if ["bash", "zsh", "fish", "sh"].contains(&name) {
+                if ["bash", "sh"].contains(&name) {
                     let usr = format!("/usr/bin/{name}");
                     let bin = format!("/bin/{name}");
                     let guest = if darky_core::pty::guest_to_host(&usr).is_file() {
@@ -1362,6 +1294,29 @@ fn cleanup_legacy_guest_data(paths: &AndroidGuestPaths) {
     }
 }
 
+fn asset_version_rootfs_digest(version: &str) -> Option<&str> {
+    version
+        .split('+')
+        .find_map(|part| part.strip_prefix("rootfs."))
+}
+
+fn swap_runtime_tree(paths: &AndroidGuestPaths) -> Result<(), String> {
+    let old_runtime = paths.base.join("runtime-old");
+    let _ = fs::remove_dir_all(&old_runtime);
+    if paths.host_runtime.exists() {
+        fs::rename(&paths.host_runtime, &old_runtime)
+            .map_err(|err| format!("could not move old runtime aside: {err}"))?;
+    }
+    if let Err(err) = fs::rename(&paths.runtime_staging, &paths.host_runtime) {
+        if old_runtime.exists() && !paths.host_runtime.exists() {
+            let _ = fs::rename(&old_runtime, &paths.host_runtime);
+        }
+        return Err(format!("could not install extracted runtime: {err}"));
+    }
+    let _ = fs::remove_dir_all(&old_runtime);
+    Ok(())
+}
+
 fn extract_android_assets(
     manager: &ndk::asset::AssetManager,
     paths: &AndroidGuestPaths,
@@ -1375,15 +1330,55 @@ fn extract_android_assets(
     let current = fs::read_to_string(&paths.version_marker)
         .ok()
         .map(|value| value.trim().to_string());
-    let complete = paths.rootfs.join("etc/debian_version").is_file()
+    let rootfs_ready = paths.rootfs.join("etc/debian_version").is_file()
+        && paths.rootfs.join("usr/local/bin/darky").is_file();
+    let complete = rootfs_ready
         && paths.host_runtime.join("bin/proot").is_file()
-        && paths.rootfs.join("usr/local/bin/darky").is_file()
         && current.as_deref() == Some(version.as_str());
     if complete {
         cleanup_legacy_guest_data(paths);
         seed_guest_home(paths);
         let _ = write_guest_network_config(paths);
         let _ = fs::write(&paths.ready_marker, "ready\n");
+        return Ok(());
+    }
+
+    // When only the host runtime changed (for example a proot fix) keep the
+    // user's existing Debian rootfs and installed packages instead of
+    // replacing the whole guest tree.
+    let runtime_only = rootfs_ready
+        && current.as_deref().is_some_and(|old| {
+            match (
+                asset_version_rootfs_digest(old),
+                asset_version_rootfs_digest(&version),
+            ) {
+                (Some(old_rootfs), Some(new_rootfs)) => old_rootfs == new_rootfs,
+                _ => false,
+            }
+        });
+    if runtime_only {
+        log::info!("updating Debian guest runtime for {abi}");
+        let runtime_tmp = paths.base.join(".darky-guest-runtime.zip");
+        let result = (|| -> Result<(), String> {
+            let _ = fs::remove_dir_all(&paths.runtime_staging);
+            fs::create_dir_all(&paths.runtime_staging).map_err(|err| {
+                format!("could not create runtime staging directory: {err}")
+            })?;
+            open_asset_bytes(manager, &format!("android/{abi}/runtime.zip"), &runtime_tmp)?;
+            extract_zip(&runtime_tmp, &paths.runtime_staging)?;
+            swap_runtime_tree(paths)?;
+            apply_runtime_overrides(&paths.rootfs, &version)?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(&runtime_tmp);
+        let _ = fs::remove_dir_all(&paths.runtime_staging);
+        result?;
+        cleanup_legacy_guest_data(paths);
+        seed_guest_home(paths);
+        let _ = write_guest_network_config(paths);
+        fs::write(&paths.ready_marker, "ready\n")
+            .map_err(|err| format!("could not write ready marker: {err}"))?;
+        spawn_guest_package_repair();
         return Ok(());
     }
 
@@ -1419,6 +1414,70 @@ fn extract_android_assets(
     fs::write(&paths.ready_marker, "ready\n")
         .map_err(|err| format!("could not write ready marker: {err}"))?;
     Ok(())
+}
+
+/// After a runtime update, finish any dpkg transaction that was left
+/// half-configured by an older proot hard-link bug. Runs in the background
+/// once the guest is ready so it never delays app startup.
+fn run_guest_package_command(args: &[&str]) -> Result<std::process::Output, String> {
+    let mut argv = vec![
+        "/usr/bin/env".to_string(),
+        "DEBIAN_FRONTEND=noninteractive".to_string(),
+    ];
+    argv.extend(args.iter().map(|arg| (*arg).to_string()));
+    darky_core::pty::run_android_guest(&argv)
+}
+
+fn spawn_guest_package_repair() {
+    let spawn = thread::Builder::new()
+        .name("darky-guest-repair".into())
+        .spawn(|| {
+            let dpkg = darky_core::pty::guest_to_host("/usr/bin/dpkg");
+            if !dpkg.is_file() {
+                return;
+            }
+            match run_guest_package_command(&["/usr/bin/dpkg", "--audit"]) {
+                Ok(output) if output.status.success() && output.stdout.is_empty() => return,
+                Ok(output) if !output.status.success() => {
+                    log::warn!("guest package audit failed with status {}", output.status);
+                    return;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log::warn!("guest package audit failed: {err}");
+                    return;
+                }
+            }
+            let need_apt = match run_guest_package_command(&["/usr/bin/dpkg", "--configure", "-a"]) {
+                Ok(output) if output.status.success() => false,
+                Ok(output) => {
+                    log::warn!("guest dpkg configure failed with status {}", output.status);
+                    true
+                }
+                Err(err) => {
+                    log::warn!("guest package repair failed: {err}");
+                    true
+                }
+            };
+            if need_apt {
+                match run_guest_package_command(&[
+                    "/usr/bin/apt-get",
+                    "--fix-broken",
+                    "--yes",
+                    "install",
+                ]) {
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => log::warn!(
+                        "guest apt package repair failed with status {}",
+                        output.status
+                    ),
+                    Err(err) => log::warn!("guest apt package repair failed: {err}"),
+                }
+            }
+        });
+    if let Err(err) = spawn {
+        log::warn!("could not start guest package repair thread: {err}");
+    }
 }
 
 fn start_android_guest_setup(app: &AndroidApp, paths: AndroidGuestPaths) {
