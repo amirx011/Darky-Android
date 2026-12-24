@@ -308,6 +308,7 @@ fn build_android_font_system(
         include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.otf"),
         include_bytes!("../../../assets/fonts/JetBrainsMono-Bold.otf"),
         include_bytes!("../../../assets/fonts/JetBrainsMono-Italic.otf"),
+        include_bytes!("../../../assets/fonts/JetBrainsMono-BoldItalic.otf"),
         include_bytes!("../../../assets/fonts/Vazirmatn.ttf"),
     ];
     let mut db = fontdb::Database::new();

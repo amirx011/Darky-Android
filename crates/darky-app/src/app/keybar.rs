@@ -1,0 +1,534 @@
+use crate::*;
+use darky_term::terminal::{
+    KITTY_KEY_DELETE, KITTY_KEY_DOWN, KITTY_KEY_END, KITTY_KEY_ESCAPE, KITTY_KEY_F1,
+    KITTY_KEY_HOME, KITTY_KEY_INSERT, KITTY_KEY_LEFT, KITTY_KEY_PAGE_DOWN, KITTY_KEY_PAGE_UP,
+    KITTY_KEY_RIGHT, KITTY_KEY_TAB, KITTY_KEY_UP,
+};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Editable keybar layout loaded from `keybar.properties`.
+///
+/// The format mirrors Termux's `extra-keys` property closely enough that an
+/// existing two-row bar can be pasted in:
+///
+/// ```text
+/// extra-keys = [['ESC','CTRL','ALT','SHIFT','TAB'],['HOME','END','PGUP','PGDN']]
+/// ```
+///
+/// Each inner array is one visual row. A row wider than the screen becomes
+/// horizontally scrollable; otherwise keys stretch evenly across the bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeybarLayout {
+    pub pages: Vec<Vec<Vec<MobileKey>>>,
+}
+
+impl KeybarLayout {
+    pub fn default_layout() -> Self {
+        let k = MobileKey::Char;
+        Self {
+            pages: vec![
+                vec![
+                    vec![
+                        MobileKey::Esc,
+                        MobileKey::Ctrl,
+                        MobileKey::Alt,
+                        MobileKey::Shift,
+                        MobileKey::Tab,
+                        MobileKey::Left,
+                        MobileKey::Up,
+                        MobileKey::Down,
+                        MobileKey::Right,
+                        MobileKey::Keyboard,
+                    ],
+                    vec![
+                        MobileKey::Home,
+                        MobileKey::End,
+                        MobileKey::PgUp,
+                        MobileKey::PgDn,
+                        MobileKey::Delete,
+                        MobileKey::Insert,
+                        MobileKey::Copy,
+                        MobileKey::Paste,
+                        MobileKey::More,
+                    ],
+                ],
+                vec![
+                    vec![
+                        MobileKey::F1,
+                        MobileKey::F2,
+                        MobileKey::F3,
+                        MobileKey::F4,
+                        MobileKey::F5,
+                        MobileKey::F6,
+                        MobileKey::F7,
+                        MobileKey::F8,
+                        MobileKey::F9,
+                        MobileKey::F10,
+                        MobileKey::F11,
+                        MobileKey::F12,
+                    ],
+                    vec![
+                        MobileKey::Super,
+                        MobileKey::Hints,
+                        MobileKey::Zoom,
+                        MobileKey::Broadcast,
+                        MobileKey::ReadOnly,
+                        MobileKey::Pipe,
+                        MobileKey::Slash,
+                        MobileKey::Tilde,
+                        MobileKey::Minus,
+                        MobileKey::Backslash,
+                    ],
+                ],
+                vec![
+                    vec![
+                        MobileKey::BraceOpen,
+                        MobileKey::BraceClose,
+                        MobileKey::Colon,
+                        k('"'),
+                        k('\''),
+                        k('$'),
+                        k('?'),
+                        k('&'),
+                        k(';'),
+                        k('@'),
+                    ],
+                    vec![
+                        MobileKey::Pipe,
+                        MobileKey::Slash,
+                        MobileKey::Tilde,
+                        MobileKey::Minus,
+                        MobileKey::Backslash,
+                        MobileKey::BraceOpen,
+                        MobileKey::BraceClose,
+                        MobileKey::Colon,
+                        k('_'),
+                        k('#'),
+                    ],
+                ],
+            ],
+        }
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len().max(1)
+    }
+
+    pub fn page_index(&self, page: u8) -> usize {
+        (page as usize) % self.page_count()
+    }
+
+    pub fn rows_for_page(&self, page: u8) -> &[Vec<MobileKey>] {
+        self.pages
+            .get(self.page_index(page))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Maximum number of rows in any page, used to reserve keybar height.
+    pub fn max_rows(&self) -> usize {
+        self.pages
+            .iter()
+            .map(|page| page.len())
+            .max()
+            .unwrap_or(1)
+            .clamp(1, 4)
+    }
+}
+
+pub fn keybar_config_path() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("DARKY_KEYBAR_CONFIG") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    app_config::config_path().with_file_name("keybar.properties")
+}
+
+pub fn load_keybar_layout() -> KeybarLayout {
+    let path = keybar_config_path();
+    match fs::read_to_string(&path) {
+        Ok(text) => parse_keybar_properties(&text).unwrap_or_else(|| {
+            eprintln!("darky: ignoring invalid keybar config {}", path.display());
+            KeybarLayout::default_layout()
+        }),
+        Err(_) => KeybarLayout::default_layout(),
+    }
+}
+
+pub fn parse_keybar_properties(text: &str) -> Option<KeybarLayout> {
+    let mut rows: Option<Vec<Vec<MobileKey>>> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        if !matches!(
+            key.as_str(),
+            "extra-keys" | "keybar.extra-keys" | "keybar"
+        ) {
+            continue;
+        }
+        let parsed = parse_extra_keys(value.trim())?;
+        if !parsed.is_empty() {
+            rows = Some(parsed);
+        }
+    }
+    let rows = rows?;
+    if rows.is_empty() {
+        return None;
+    }
+    Some(KeybarLayout { pages: vec![rows] })
+}
+
+fn parse_extra_keys(value: &str) -> Option<Vec<Vec<MobileKey>>> {
+    let mut chars = value.chars().peekable();
+    // Skip whitespace up to the outer `[`.
+    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        chars.next();
+    }
+    if chars.next()? != '[' {
+        return None;
+    }
+    let mut rows = Vec::new();
+    loop {
+        skip_ws(&mut chars);
+        match chars.peek().copied() {
+            Some(']') => {
+                chars.next();
+                break;
+            }
+            Some(',') => {
+                chars.next();
+                continue;
+            }
+            Some('[') => {
+                chars.next();
+                let mut row = Vec::new();
+                loop {
+                    skip_ws(&mut chars);
+                    match chars.peek().copied() {
+                        Some(']') => {
+                            chars.next();
+                            break;
+                        }
+                        Some(',') => {
+                            chars.next();
+                            continue;
+                        }
+                        Some('\'') | Some('"') => {
+                            let quote = chars.next()?;
+                            let token = read_quoted(&mut chars, quote)?;
+                            if let Some(key) = token_to_key(&token) {
+                                row.push(key);
+                            }
+                        }
+                        Some(_) => {
+                            let token = read_bare(&mut chars);
+                            if let Some(key) = token_to_key(&token) {
+                                row.push(key);
+                            }
+                        }
+                        None => return None,
+                    }
+                }
+                if !row.is_empty() {
+                    rows.push(row);
+                }
+            }
+            Some(_) => {
+                chars.next();
+            }
+            None => return None,
+        }
+    }
+    Some(rows)
+}
+
+fn skip_ws(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        chars.next();
+    }
+}
+
+fn read_quoted(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: char,
+) -> Option<String> {
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => return None,
+            }
+        } else if ch == quote {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn read_bare(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut out = String::new();
+    while let Some(&ch) = chars.peek() {
+        if matches!(ch, ',' | ']' | '[') || ch.is_whitespace() {
+            break;
+        }
+        out.push(ch);
+        chars.next();
+    }
+    out
+}
+
+pub fn token_to_key(token: &str) -> Option<MobileKey> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let key = match upper.as_str() {
+        "ESC" | "ESCAPE" => MobileKey::Esc,
+        "CTRL" | "CONTROL" => MobileKey::Ctrl,
+        "ALT" | "META" => MobileKey::Alt,
+        "SHIFT" => MobileKey::Shift,
+        "SUPER" | "WIN" | "CMD" => MobileKey::Super,
+        "TAB" => MobileKey::Tab,
+        "LEFT" => MobileKey::Left,
+        "UP" => MobileKey::Up,
+        "DOWN" => MobileKey::Down,
+        "RIGHT" => MobileKey::Right,
+        "HOME" => MobileKey::Home,
+        "END" => MobileKey::End,
+        "PGUP" | "PAGEUP" | "PAGE_UP" => MobileKey::PgUp,
+        "PGDN" | "PAGEDOWN" | "PAGE_DOWN" => MobileKey::PgDn,
+        "DEL" | "DELETE" => MobileKey::Delete,
+        "INS" | "INSERT" => MobileKey::Insert,
+        "COPY" => MobileKey::Copy,
+        "PASTE" => MobileKey::Paste,
+        "KEYBOARD" | "KBD" => MobileKey::Keyboard,
+        "PIPE" => MobileKey::Pipe,
+        "SLASH" => MobileKey::Slash,
+        "TILDE" => MobileKey::Tilde,
+        "MINUS" => MobileKey::Minus,
+        "BACKSLASH" => MobileKey::Backslash,
+        "BRACE_OPEN" | "LBRACE" => MobileKey::BraceOpen,
+        "BRACE_CLOSE" | "RBRACE" => MobileKey::BraceClose,
+        "COLON" => MobileKey::Colon,
+        "MORE" | "..." => MobileKey::More,
+        "HINTS" => MobileKey::Hints,
+        "ZOOM" => MobileKey::Zoom,
+        "BCAST" | "BROADCAST" => MobileKey::Broadcast,
+        "RO" | "READONLY" | "READ_ONLY" => MobileKey::ReadOnly,
+        "SPACE" => MobileKey::Char(' '),
+        "F1" => MobileKey::F1,
+        "F2" => MobileKey::F2,
+        "F3" => MobileKey::F3,
+        "F4" => MobileKey::F4,
+        "F5" => MobileKey::F5,
+        "F6" => MobileKey::F6,
+        "F7" => MobileKey::F7,
+        "F8" => MobileKey::F8,
+        "F9" => MobileKey::F9,
+        "F10" => MobileKey::F10,
+        "F11" => MobileKey::F11,
+        "F12" => MobileKey::F12,
+        _ => match trimmed {
+            "|" => MobileKey::Pipe,
+            "/" => MobileKey::Slash,
+            "~" => MobileKey::Tilde,
+            "-" => MobileKey::Minus,
+            "\\" => MobileKey::Backslash,
+            "{" => MobileKey::BraceOpen,
+            "}" => MobileKey::BraceClose,
+            ":" => MobileKey::Colon,
+            _ => {
+                let mut chars = trimmed.chars();
+                let first = chars.next()?;
+                if chars.next().is_some() {
+                    return None;
+                }
+                MobileKey::Char(first)
+            }
+        },
+    };
+    Some(key)
+}
+
+pub const KEYBAR_REPEAT_INTERVAL: Duration = Duration::from_millis(65);
+
+pub fn keybar_key_repeats(key: MobileKey) -> bool {
+    matches!(
+        key,
+        MobileKey::Left
+            | MobileKey::Right
+            | MobileKey::Up
+            | MobileKey::Down
+            | MobileKey::PgUp
+            | MobileKey::PgDn
+            | MobileKey::Home
+            | MobileKey::End
+            | MobileKey::Delete
+            | MobileKey::Insert
+    )
+}
+
+/// Key event (Kitty code + optional legacy text) for named keybar keys.
+pub fn mobile_key_event(key: MobileKey) -> Option<(u32, Option<String>)> {
+    let (code, text) = match key {
+        MobileKey::Esc => (KITTY_KEY_ESCAPE, Some("\x1b".to_string())),
+        MobileKey::Tab => (KITTY_KEY_TAB, Some("\t".to_string())),
+        MobileKey::Left => (KITTY_KEY_LEFT, None),
+        MobileKey::Up => (KITTY_KEY_UP, None),
+        MobileKey::Down => (KITTY_KEY_DOWN, None),
+        MobileKey::Right => (KITTY_KEY_RIGHT, None),
+        MobileKey::Home => (KITTY_KEY_HOME, None),
+        MobileKey::End => (KITTY_KEY_END, None),
+        MobileKey::PgUp => (KITTY_KEY_PAGE_UP, None),
+        MobileKey::PgDn => (KITTY_KEY_PAGE_DOWN, None),
+        MobileKey::Delete => (KITTY_KEY_DELETE, None),
+        MobileKey::Insert => (KITTY_KEY_INSERT, None),
+        MobileKey::F1 => (KITTY_KEY_F1, None),
+        MobileKey::F2 => (KITTY_KEY_F1 + 1, None),
+        MobileKey::F3 => (KITTY_KEY_F1 + 2, None),
+        MobileKey::F4 => (KITTY_KEY_F1 + 3, None),
+        MobileKey::F5 => (KITTY_KEY_F1 + 4, None),
+        MobileKey::F6 => (KITTY_KEY_F1 + 5, None),
+        MobileKey::F7 => (KITTY_KEY_F1 + 6, None),
+        MobileKey::F8 => (KITTY_KEY_F1 + 7, None),
+        MobileKey::F9 => (KITTY_KEY_F1 + 8, None),
+        MobileKey::F10 => (KITTY_KEY_F1 + 9, None),
+        MobileKey::F11 => (KITTY_KEY_F1 + 10, None),
+        MobileKey::F12 => (KITTY_KEY_F1 + 11, None),
+        _ => return None,
+    };
+    Some((code, text))
+}
+
+/// Display label for a keybar key. Copy/Paste are localized by the caller.
+pub fn mobile_key_label(key: MobileKey) -> String {
+    match key {
+        MobileKey::Esc => "Esc".into(),
+        MobileKey::Ctrl => "Ctrl".into(),
+        MobileKey::Alt => "Alt".into(),
+        MobileKey::Shift => "Shift".into(),
+        MobileKey::Super => "Super".into(),
+        MobileKey::Tab => "Tab".into(),
+        MobileKey::Left => "\u{2190}".into(),
+        MobileKey::Up => "\u{2191}".into(),
+        MobileKey::Down => "\u{2193}".into(),
+        MobileKey::Right => "\u{2192}".into(),
+        MobileKey::Home => "Home".into(),
+        MobileKey::End => "End".into(),
+        MobileKey::PgUp => "PgUp".into(),
+        MobileKey::PgDn => "PgDn".into(),
+        MobileKey::Delete => "Del".into(),
+        MobileKey::Insert => "Ins".into(),
+        MobileKey::Copy => "Copy".into(),
+        MobileKey::Paste => "Paste".into(),
+        MobileKey::Keyboard => "Kbd".into(),
+        MobileKey::Pipe => "|".into(),
+        MobileKey::Slash => "/".into(),
+        MobileKey::Tilde => "~".into(),
+        MobileKey::Minus => "-".into(),
+        MobileKey::Backslash => "\\".into(),
+        MobileKey::BraceOpen => "{".into(),
+        MobileKey::BraceClose => "}".into(),
+        MobileKey::Colon => ":".into(),
+        MobileKey::Char(c) => c.to_string(),
+        MobileKey::More => "\u{2022}\u{2022}\u{2022}".into(),
+        MobileKey::F1 => "F1".into(),
+        MobileKey::F2 => "F2".into(),
+        MobileKey::F3 => "F3".into(),
+        MobileKey::F4 => "F4".into(),
+        MobileKey::F5 => "F5".into(),
+        MobileKey::F6 => "F6".into(),
+        MobileKey::F7 => "F7".into(),
+        MobileKey::F8 => "F8".into(),
+        MobileKey::F9 => "F9".into(),
+        MobileKey::F10 => "F10".into(),
+        MobileKey::F11 => "F11".into(),
+        MobileKey::F12 => "F12".into(),
+        MobileKey::Hints => "Hints".into(),
+        MobileKey::Zoom => "Zoom".into(),
+        MobileKey::Broadcast => "Bcast".into(),
+        MobileKey::ReadOnly => "RO".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_layout_contains_new_mobile_keys() {
+        let layout = KeybarLayout::default_layout();
+        assert!(layout.page_count() >= 3);
+        assert!(layout.max_rows() >= 2);
+        let keys: Vec<MobileKey> = layout
+            .pages
+            .iter()
+            .flat_map(|page| page.iter())
+            .flat_map(|row| row.iter().copied())
+            .collect();
+        for key in [
+            MobileKey::Shift,
+            MobileKey::F7,
+            MobileKey::F8,
+            MobileKey::F9,
+            MobileKey::F10,
+            MobileKey::F11,
+            MobileKey::F12,
+            MobileKey::BraceOpen,
+            MobileKey::BraceClose,
+            MobileKey::Colon,
+            MobileKey::Backslash,
+        ] {
+            assert!(keys.contains(&key), "missing {key:?}");
+        }
+    }
+
+    #[test]
+    fn parses_termux_style_rows_and_symbols() {
+        let layout = parse_keybar_properties(
+            "# comment\nextra-keys = [['ESC','CTRL','SHIFT'], ['HOME','PGUP','F12','{','}',':','\\\\','|']]\n",
+        )
+        .expect("layout");
+        assert_eq!(layout.pages.len(), 1);
+        assert_eq!(
+            layout.pages[0][0],
+            vec![MobileKey::Esc, MobileKey::Ctrl, MobileKey::Shift]
+        );
+        assert_eq!(
+            layout.pages[0][1],
+            vec![
+                MobileKey::Home,
+                MobileKey::PgUp,
+                MobileKey::F12,
+                MobileKey::BraceOpen,
+                MobileKey::BraceClose,
+                MobileKey::Colon,
+                MobileKey::Backslash,
+                MobileKey::Pipe,
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_properties_fall_back() {
+        assert!(parse_keybar_properties("extra-keys = not-an-array").is_none());
+        assert!(parse_keybar_properties("other = value").is_none());
+        assert!(parse_keybar_properties("extra-keys = [['ESC'").is_none());
+    }
+}

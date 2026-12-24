@@ -181,6 +181,7 @@ impl App {
     }
 
     pub(crate) fn open_palette(&mut self) {
+        self.ui.tab_list_open = false;
         self.palette_open = true;
         self.palette_rename = false;
         self.search_open = false;

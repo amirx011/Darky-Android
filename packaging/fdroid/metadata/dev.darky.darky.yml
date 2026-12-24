@@ -1,0 +1,51 @@
+# F-Droid metadata template for Darky for Android.
+#
+# This file documents the intended upstream entry for dev.darky.darky. Darky
+# has no Gradle build: scripts/build-android.sh cross-compiles Rust with the
+# NDK, compiles the Java layer with javac/d8, stages the Debian guest with
+# scripts/android-rootfs.py and packages/signs the APK manually. Before an
+# upstream submission, verify the custom build on the F-Droid buildserver
+# (offline build constraints, cached/produced guest assets, qemu for arm64
+# staging and signing/reproducibility). See packaging/RELEASE.md.
+#
+# Update the Builds entry (versionName, versionCode, commit) for each release.
+# versionCode formula: major * 10000 + minor * 100 + patch.
+
+Categories:
+  - System
+  - Development
+
+License: MIT
+
+AuthorName: amirx011
+AuthorEmail: amirmz100101@gmail.com
+
+SourceCode: https://github.com/amirx011/Darky-Android
+IssueTracker: https://github.com/amirx011/Darky-Android/issues
+
+Summary: Native GPU terminal with a bundled Debian Linux guest
+Description: |
+  Darky for Android is a native Rust terminal emulator with a wgpu/glyphon
+  renderer, Kitty-compatible VT emulation and a bundled Debian 13 (trixie)
+  userland running through proot. The APK has no Gradle project and only a
+  thin manually compiled Java layer for the Android activity, foreground
+  service, notifications, share/SAF providers, receivers and widget.
+
+RepoType: git
+Repo: https://github.com/amirx011/Darky-Android.git
+
+Builds:
+  - versionName: '0.4.3'
+    versionCode: 403
+    commit: v0.4.3
+    subdir: .
+    # Template custom build; see packaging/RELEASE.md for prerequisites and
+    # buildserver caveats. F-Droid re-signs outputs after its own build step.
+    build:
+      - bash scripts/build-android.sh --release --allow-debug-sign --target aarch64-linux-android --target x86_64-linux-android --out darky-android.apk
+    output: darky-android.apk
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+CurrentVersion: '0.4.3'
+CurrentVersionCode: 403

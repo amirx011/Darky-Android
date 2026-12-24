@@ -92,6 +92,14 @@ pub const TOOLBAR_BASE_H: f32 = 40.0;
 
 pub const KEYBAR_BASE_H: f32 = 44.0;
 
+/// Height of the Android keybar for `rows` visual rows. One row keeps the
+/// historical 44dp height; extra rows add 37dp each so a two-row Termux-style
+/// bar does not squeeze terminal content.
+pub fn keybar_rows_height(rows: usize, scale: f32) -> f32 {
+    let rows = rows.max(1) as f32;
+    (KEYBAR_BASE_H * scale) + (rows - 1.0) * 37.0 * scale
+}
+
 /// Heights of the two top bars: the window title bar (same colour as the page)
 /// and the slightly lighter toolbar carrying tabs, new-tab and settings.
 /// Android is fullscreen so it keeps only the toolbar row.
@@ -123,6 +131,7 @@ pub(crate) fn titlebar_logo_rect(
     Rect::new(x, y, logo_sz, logo_sz)
 }
 
+#[cfg(test)]
 pub(crate) fn panel_and_term_rects(
     width: f32,
     height: f32,
@@ -131,12 +140,25 @@ pub(crate) fn panel_and_term_rects(
     rtl: bool,
     insets: Insets,
 ) -> (bool, Option<Rect>, Rect) {
+    panel_and_term_rects_rows(width, height, scale, settings_open, rtl, insets, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn panel_and_term_rects_rows(
+    width: f32,
+    height: f32,
+    scale: f32,
+    settings_open: bool,
+    rtl: bool,
+    insets: Insets,
+    keybar_rows: usize,
+) -> (bool, Option<Rect>, Rect) {
     let (title_h, tool_h) = topbar_heights(scale);
     let topbar_h = title_h + tool_h;
     // The shortcut keybar is hidden while settings are open so the panel
     // owns the full body height and is never cut off by the bar.
     let keybar_h = if cfg!(target_os = "android") && !settings_open {
-        KEYBAR_BASE_H * scale
+        keybar_rows_height(keybar_rows, scale)
     } else {
         0.0
     };
@@ -196,6 +218,7 @@ pub fn compute_layout(
     settings_open: bool,
     rtl: bool,
     insets: Insets,
+    keybar_rows: usize,
 ) -> Layout {
     let (titlebar_h, toolbar_h) = topbar_heights(scale);
     let topbar_h = titlebar_h + toolbar_h;
@@ -203,11 +226,18 @@ pub fn compute_layout(
     let probe = renderer.measure_text("M", FontFamily::Mono, font_px);
     let cell_w = snapped_cell_width(probe, font_px);
     let pad = config.padding * scale;
-    let (settings_overlay, panel, term) =
-        panel_and_term_rects(width, height, scale, settings_open, rtl, insets);
+    let (settings_overlay, panel, term) = panel_and_term_rects_rows(
+        width,
+        height,
+        scale,
+        settings_open,
+        rtl,
+        insets,
+        keybar_rows,
+    );
     let mobile = cfg!(target_os = "android");
     let keybar_h = if mobile && !settings_open {
-        KEYBAR_BASE_H * scale
+        keybar_rows_height(keybar_rows, scale)
     } else {
         0.0
     };
@@ -335,6 +365,11 @@ pub enum MobileKey {
     Slash,
     Tilde,
     Minus,
+    Backslash,
+    BraceOpen,
+    BraceClose,
+    Colon,
+    Char(char),
     More,
     F1,
     F2,
@@ -342,6 +377,13 @@ pub enum MobileKey {
     F4,
     F5,
     F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    Shift,
     Hints,
     Zoom,
     Broadcast,
@@ -395,6 +437,18 @@ pub enum HitAction {
     AndroidGrantStorage,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     AndroidResetRootfs,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AndroidRootfsUsage,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AndroidBackupRootfs,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AndroidRestoreRootfs,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AndroidBootToggle,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AndroidDiagnostics,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AndroidIgnoreBattery,
     AndroidAllowNotifications,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     AndroidRcEnable,
@@ -425,6 +479,13 @@ pub enum HitAction {
     HintClose,
     OverlayItem(usize),
     OverlayClose,
+    PaletteClose,
+    TabListToggle,
+    TabListSelect(usize),
+    TabListCloseTab(usize),
+    TabListDismiss,
+    TabListScrollUp,
+    TabListScrollDown,
     KeybarPage(u8),
     SelectionOpenUrl(String),
     SelectionOutputBlock,
@@ -471,6 +532,14 @@ pub struct UiState {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_reset_confirm: bool,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_restore_confirm: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rootfs_usage: Option<u64>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_backup_running: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_boot_enabled: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_rc_enabled: bool,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_rc_token: String,
@@ -496,8 +565,20 @@ pub struct UiState {
     pub mobile_ctrl_sticky: bool,
     pub mobile_alt_sticky: bool,
     pub mobile_super: bool,
-    /// Current page (0..=2) of the Android key bar.
+    pub mobile_shift: bool,
+    pub mobile_shift_sticky: bool,
+    /// Current page (0..pages-1) of the Android key bar.
     pub mobile_keybar_page: u8,
+    /// Horizontal scroll offset (physical pixels) for wide keybar rows.
+    pub keybar_scroll: f32,
+    /// Maximum horizontal scroll computed by the last keybar draw.
+    pub keybar_max_scroll: f32,
+    /// Whether the tab strip is in its overflow list mode.
+    pub tab_list_open: bool,
+    /// First tab index shown in the overflow tab list.
+    pub tab_list_scroll: usize,
+    /// Number of rows that fit in the overflow tab list (set while drawing).
+    pub tab_list_visible: usize,
     /// Last-drawn key bar rect (used for swipe gestures).
     pub keybar_rect: Option<Rect>,
     /// Whether the Android soft keyboard is currently requested.

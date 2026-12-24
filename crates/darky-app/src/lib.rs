@@ -3,12 +3,14 @@
 #[cfg(target_os = "android")]
 mod android;
 mod appearance;
+mod cli;
 mod helper_proto;
 mod hints;
 mod i18n;
 mod icons;
 mod integrations;
 mod rc;
+mod rootfs_util;
 mod ui;
 mod unicode_picker;
 mod zmodem;
@@ -21,6 +23,7 @@ mod app {
     pub(crate) mod helpers;
     mod input;
     pub(crate) mod input_mapping;
+    pub(crate) mod keybar;
     pub(crate) mod layout;
     mod overlays;
     mod pty;
@@ -38,6 +41,7 @@ mod app {
 pub(crate) use app::export::*;
 pub(crate) use app::helpers::*;
 pub(crate) use app::input_mapping::*;
+pub(crate) use app::keybar::*;
 pub(crate) use app::layout::*;
 pub(crate) use app::search::*;
 pub(crate) use app::selection::*;
@@ -300,7 +304,6 @@ struct BackgroundImage {
 
 
 
-const KEYBAR_PAGES: u8 = 3;
 
 
 
@@ -406,6 +409,15 @@ struct App {
     drop_state: DropState,
     /// Active single-finger touch gesture (Android).
     touch: Option<TouchGesture>,
+    /// All currently pressed fingers, tracked for pinch zoom and simultaneous
+    /// multi-touch gestures even while the primary gesture is active.
+    touches: Vec<TouchContact>,
+    /// Active two-finger pinch-to-zoom state.
+    pinch: Option<PinchState>,
+    /// Editable mobile keybar layout loaded from keybar.properties.
+    keybar: KeybarLayout,
+    /// Hold-to-repeat key and the instant its next repeat fires.
+    keybar_repeat: Option<(MobileKey, Instant)>,
     background: Option<BackgroundImage>,
     /// Last `backgroundImage` path we attempted to load (empty means none),
     /// so `apply_config` does not re-read the PNG on every slider tick.
@@ -428,6 +440,7 @@ struct App {
     list_entries: Vec<ListEntry>,
     last_ctrl_tap: Option<Instant>,
     last_alt_tap: Option<Instant>,
+    last_shift_tap: Option<Instant>,
     /// Active ZModem relay, if any.
     zmodem: Option<zmodem::ZmodemBridge>,
     /// Pending Android file-picker result for a ZModem upload.
@@ -476,6 +489,24 @@ struct TouchGesture {
     keybar: bool,
     /// A horizontal keybar swipe already changed the page.
     keybar_swiped: bool,
+}
+
+/// A finger currently on the surface. Kept separately from `TouchGesture` so
+/// a second finger can arrive mid-drag for pinch zoom or parallel taps.
+#[derive(Clone, Copy, Debug)]
+struct TouchContact {
+    finger: FingerId,
+    pos: (f32, f32),
+    start: (f32, f32),
+}
+
+/// Two-finger pinch state: baseline distance and the font size when it began.
+#[derive(Clone, Copy, Debug)]
+struct PinchState {
+    start_distance: f32,
+    start_font: f32,
+    /** Font size last applied, so zoom steps only on meaningful changes. */
+    applied_font: f32,
 }
 
 /// Pending drag-and-drop payload. Data prefetched on `DragEntered` stays
@@ -580,6 +611,7 @@ impl App {
 
         let save_dirty = false;
 
+        let keybar = load_keybar_layout();
         let window_icon_sources = icons::WindowIconSources::load();
         let mut ui = UiState::default();
         ui.window_icons = window_icon_sources.availability();
@@ -689,6 +721,10 @@ impl App {
             dnd_fetch: None,
             drop_state: DropState::default(),
             touch: None,
+            touches: Vec::new(),
+            pinch: None,
+            keybar,
+            keybar_repeat: None,
             background: None,
             background_path: String::new(),
             background_generation: 0,
@@ -708,6 +744,7 @@ impl App {
             list_entries: Vec::new(),
             last_ctrl_tap: None,
             last_alt_tap: None,
+            last_shift_tap: None,
             zmodem: None,
             zmodem_pick: None,
             last_pointer_icon: None,
@@ -1282,6 +1319,8 @@ fn open_url(url: &str) {
             });
     }
 }
+
+pub use cli::run_cli;
 
 pub fn run_desktop() {
     if let Err(err) = integrations::ensure_fastfetch_config() {
@@ -2414,6 +2453,7 @@ mod tests {
                 port: Some(2222),
                 identity_file: None,
                 bookmark: true,
+                sftp: false,
             }],
         };
         let ssh_config = vec![snippets::SshHost {
@@ -2423,6 +2463,7 @@ mod tests {
             port: None,
             identity_file: None,
             bookmark: false,
+            sftp: false,
         }];
 
         let entries = list_entries_for(ListMode::Snippets, "dep", &data, &[]);
@@ -2508,10 +2549,10 @@ mod tests {
 
     #[test]
     fn keybar_swipes_between_three_pages_and_emits_key_release() {
-        assert_eq!(keybar_swipe_page(0, 1), 1);
-        assert_eq!(keybar_swipe_page(2, 1), 0);
-        assert_eq!(keybar_swipe_page(0, -1), 2);
-        assert_eq!(keybar_swipe_page(1, -1), 0);
+        assert_eq!(keybar_swipe_page(0, 1, 3), 1);
+        assert_eq!(keybar_swipe_page(2, 1, 3), 0);
+        assert_eq!(keybar_swipe_page(0, -1, 3), 2);
+        assert_eq!(keybar_swipe_page(1, -1, 3), 0);
 
         let plain = Terminal::new(20, 2, 10);
         let press = encode_mobile_key_bytes(&plain, KITTY_KEY_ESCAPE, Some("\x1b".into()), 0);

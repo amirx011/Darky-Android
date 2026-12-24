@@ -468,6 +468,8 @@ impl<'a> FrameBuilder<'a> {
         let gap = 4.0 * s;
         let title_size = 12.0 * s;
         let close_w = 17.0 * s;
+        // Keep the glyph compact but give fingers a 28dp target.
+        let close_hit_w = close_w.max(28.0 * s);
         let pad_l = 9.0 * s;
         let pad_r = 6.0 * s;
         let icon_w = 14.0 * s;
@@ -501,12 +503,23 @@ impl<'a> FrameBuilder<'a> {
             natural.push(w);
         }
         let total_gap = gap * (n.saturating_sub(1)) as f32;
-        let avail = (region.w - total_gap).max(0.0);
+        let min_tab_w = 56.0 * s;
+        let min_total = n as f32 * min_tab_w + total_gap;
+        // Every tab shares the strip until the 56dp floor; beyond that the
+        // remaining tabs live behind an overflow button and scrollable list.
+        let overflow = min_total > region.w + 0.5;
+        let list_btn_w = 34.0 * s;
+        let strip_w = if overflow {
+            (region.w - list_btn_w - gap).max(0.0)
+        } else {
+            region.w
+        };
+        let avail = (strip_w - total_gap).max(0.0);
         let natural_sum: f32 = natural.iter().sum();
         let tab_w = if natural_sum <= avail {
             None
         } else {
-            Some((avail / n as f32).max(56.0 * s))
+            Some((avail / n as f32).max(min_tab_w))
         };
 
         let tab_h = 30.0 * s;
@@ -515,7 +528,7 @@ impl<'a> FrameBuilder<'a> {
         let mut hover_tab = None;
         for i in 0..n {
             let w = tab_w.unwrap_or(natural[i]).min(max_w);
-            if x + w > region.right() + 0.5 {
+            if x + w > region.x + strip_w + 0.5 {
                 break;
             }
             let rect = Rect::new(x, ty, w, tab_h);
@@ -644,7 +657,18 @@ impl<'a> FrameBuilder<'a> {
                 close_w,
                 close_w,
             );
-            let close_hover = self.hovered(&close_rect);
+            let hit_size = close_hit_w.min(tab_h).min(rect.w);
+            let hit_cx = close_rect.center_x().clamp(
+                rect.x + hit_size * 0.5,
+                (rect.right() - hit_size * 0.5).max(rect.x + hit_size * 0.5),
+            );
+            let close_hit = Rect::new(
+                hit_cx - hit_size * 0.5,
+                rect.center_y() - hit_size * 0.5,
+                hit_size,
+                hit_size,
+            );
+            let close_hover = self.hovered(&close_hit);
             if close_hover {
                 self.rounded(
                     close_rect.x,
@@ -675,8 +699,43 @@ impl<'a> FrameBuilder<'a> {
                 self.tooltip_under(close_rect, label);
             }
             self.register(rect, HitAction::SelectTab(i), Some(region));
-            self.register(close_rect, HitAction::CloseTab(i), Some(region));
+            self.register(close_hit, HitAction::CloseTab(i), Some(region));
             x += w + gap;
+        }
+        if overflow {
+            let btn = Rect::new(
+                region.right() - list_btn_w,
+                ty,
+                list_btn_w,
+                tab_h,
+            );
+            let btn_hover = self.hovered(&btn);
+            let fill = if btn_hover {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            };
+            self.rounded(btn.x, btn.y, btn.w, btn.h, 9.0 * s, fill);
+            let fg = if self.ui.tab_list_open {
+                col(self.colors.accent, 1.0)
+            } else {
+                col(self.colors.fg, 0.8)
+            };
+            self.text_aligned(
+                btn,
+                "…",
+                14.0 * s,
+                fg,
+                FontFamily::Ui,
+                true,
+                Align::Center,
+                None,
+            );
+            if btn_hover {
+                let label = self.msg().tab_list_title;
+                self.tooltip_under(btn, label);
+            }
+            self.register(btn, HitAction::TabListToggle, Some(region));
         }
         self.ui.hover_tab = hover_tab;
         if let Some(i) = hover_tab {
@@ -726,6 +785,251 @@ impl<'a> FrameBuilder<'a> {
                 }
             }
         }
+    }
+
+    /// Overflow list of every open tab with per-row close buttons.
+    pub(crate) fn draw_tab_list_overlay(&mut self) {
+        let n = self.tabs.len();
+        if n == 0 {
+            self.ui.tab_list_open = false;
+            return;
+        }
+        let s = self.s();
+        let area = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
+        self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.38]);
+        self.register(area, HitAction::TabListDismiss, None);
+        let avail = self.overlay_area();
+        let w = (440.0 * s).min(avail.w);
+        let row_h = 36.0 * s;
+        let header_h = 46.0 * s;
+        let footer_h = 36.0 * s;
+        let pad = 10.0 * s;
+        let max_rows = (((avail.h - header_h - footer_h - pad) / row_h).floor() as i32)
+            .clamp(1, 16) as usize;
+        let visible = n.min(max_rows);
+        let scroll = self.ui.tab_list_scroll.min(n.saturating_sub(visible));
+        self.ui.tab_list_scroll = scroll;
+        self.ui.tab_list_visible = visible;
+        let h = header_h + visible as f32 * row_h + footer_h;
+        let x = ((self.layout.width - w) * 0.5)
+            .clamp(avail.x, (avail.right() - w).max(avail.x));
+        let preferred_y = (self.layout.height * 0.16).max(24.0 * s);
+        let y = preferred_y.clamp(avail.y, (avail.bottom() - h).max(avail.y));
+        self.bordered(
+            x,
+            y,
+            w,
+            h,
+            12.0 * s,
+            col(self.colors.panel_bg, 0.99),
+            1.0 * s,
+            self.colors.control_border,
+        );
+        let title = self.msg().tab_list_title;
+        self.text(
+            x + 16.0 * s,
+            y + 12.0 * s,
+            15.0 * s,
+            col(self.colors.fg, 0.98),
+            FontFamily::Ui,
+            title,
+            true,
+            Some((x + pad, y, x + w - pad, y + h)),
+        );
+        let close_size = 30.0 * s;
+        let close_btn = Rect::new(
+            x + w - pad - close_size,
+            y + (header_h - close_size) * 0.5,
+            close_size,
+            close_size,
+        );
+        let close_hover = self.hovered(&close_btn);
+        if close_hover {
+            self.rounded(
+                close_btn.x,
+                close_btn.y,
+                close_btn.w,
+                close_btn.h,
+                7.0 * s,
+                col(self.colors.accent, 0.2),
+            );
+        }
+        self.text_aligned(
+            close_btn,
+            "×",
+            16.0 * s,
+            col(self.colors.fg, 0.9),
+            FontFamily::Ui,
+            false,
+            Align::Center,
+            None,
+        );
+        self.register(close_btn, HitAction::TabListDismiss, None);
+        self.quad(
+            x + pad,
+            y + header_h - 1.0 * s,
+            w - pad * 2.0,
+            1.0 * s,
+            self.colors.border,
+        );
+        for row in 0..visible {
+            let index = scroll + row;
+            let ty = y + header_h + row as f32 * row_h;
+            let rect = Rect::new(x + pad, ty + 2.0 * s, w - pad * 2.0, row_h - 4.0 * s);
+            let active = index == self.active;
+            let hovered = self.hovered(&rect);
+            if active {
+                self.rounded(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    7.0 * s,
+                    self.colors.accent_bg,
+                );
+            } else if hovered {
+                self.rounded(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    7.0 * s,
+                    self.colors.control_bg_hover,
+                );
+            }
+            if let Some(rgb) = self.tabs[index].tab_color {
+                self.rounded(
+                    rect.x + 6.0 * s,
+                    rect.y + 8.0 * s,
+                    3.0 * s,
+                    (rect.h - 16.0 * s).max(4.0 * s),
+                    1.5 * s,
+                    col(rgb, 0.95),
+                );
+            }
+            let fallback = self.msg().default_tab;
+            let label = if self.tabs[index].title.is_empty() {
+                fallback
+            } else {
+                self.tabs[index].title
+            };
+            let close_w = 30.0 * s;
+            let text_w = (rect.w - close_w - 20.0 * s).max(1.0);
+            let shown = self.elide(label, FontFamily::Ui, 13.0 * s, text_w);
+            let text_y = rect.y + (rect.h - 13.0 * s * 1.35) * 0.5;
+            self.text(
+                rect.x + 16.0 * s,
+                text_y,
+                13.0 * s,
+                if active {
+                    col(self.colors.fg, 1.0)
+                } else {
+                    col(self.colors.fg, 0.88)
+                },
+                FontFamily::Ui,
+                &shown,
+                active,
+                Some((rect.x, rect.y, rect.right(), rect.bottom())),
+            );
+            let row_close = Rect::new(
+                rect.right() - close_w,
+                rect.center_y() - close_w * 0.5,
+                close_w,
+                close_w,
+            );
+            let row_close_hover = self.hovered(&row_close);
+            if row_close_hover {
+                self.rounded(
+                    row_close.x,
+                    row_close.y,
+                    row_close.w,
+                    row_close.h,
+                    6.0 * s,
+                    col(self.colors.accent, 0.2),
+                );
+            }
+            self.text_aligned(
+                row_close,
+                "×",
+                15.0 * s,
+                if row_close_hover || active {
+                    col(self.colors.fg, 0.95)
+                } else {
+                    col(self.colors.fg, 0.55)
+                },
+                FontFamily::Ui,
+                false,
+                Align::Center,
+                Some((rect.x, rect.y, rect.right(), rect.bottom())),
+            );
+            self.register(rect, HitAction::TabListSelect(index), None);
+            self.register(row_close, HitAction::TabListCloseTab(index), None);
+        }
+        let footer_y = y + header_h + visible as f32 * row_h;
+        self.quad(
+            x + pad,
+            footer_y,
+            w - pad * 2.0,
+            1.0 * s,
+            self.colors.border,
+        );
+        let btn_w = 38.0 * s;
+        let btn_h = 28.0 * s;
+        let by = footer_y + (footer_h - btn_h) * 0.5;
+        let up = Rect::new(x + pad, by, btn_w, btn_h);
+        let down = Rect::new(x + w - pad - btn_w, by, btn_w, btn_h);
+        let can_up = scroll > 0;
+        let can_down = scroll + visible < n;
+        for (rect, label, action, enabled) in [
+            (up, "↑", HitAction::TabListScrollUp, can_up),
+            (down, "↓", HitAction::TabListScrollDown, can_down),
+        ] {
+            let hovered = self.hovered(&rect);
+            if enabled && hovered {
+                self.rounded(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    6.0 * s,
+                    self.colors.control_bg_hover,
+                );
+            }
+            self.text_aligned(
+                rect,
+                label,
+                13.0 * s,
+                if enabled {
+                    col(self.colors.fg, 0.9)
+                } else {
+                    self.colors.muted
+                },
+                FontFamily::Ui,
+                false,
+                Align::Center,
+                None,
+            );
+            if enabled {
+                self.register(rect, action, None);
+            }
+        }
+        let status = format!("{}–{} / {}", scroll + 1, scroll + visible, n);
+        let status_rect = Rect::new(
+            up.right() + 6.0 * s,
+            footer_y,
+            (down.x - up.right() - 12.0 * s).max(1.0),
+            footer_h,
+        );
+        self.text_aligned(
+            status_rect,
+            &status,
+            12.0 * s,
+            self.colors.muted,
+            FontFamily::Ui,
+            false,
+            Align::Center,
+            Some(status_rect.tuple()),
+        );
     }
 
     pub(crate) fn tooltip_under(&mut self, anchor: Rect, label: &str) {
@@ -799,7 +1103,8 @@ impl<'a> FrameBuilder<'a> {
         );
     }
 
-    /// Android bottom accessory row: sticky modifiers, arrows and clipboard.
+    /// Android bottom accessory bar: configurable rows of keys, sticky
+    /// modifiers, clipboard and horizontal scrolling for wide rows.
     pub(crate) fn draw_keybar(&mut self) {
         let s = self.s();
         let bar = self.layout.keybar;
@@ -816,138 +1121,170 @@ impl<'a> FrameBuilder<'a> {
         self.quad(bar.x, bar.y, bar.w, 1.0 * s, c.control_border);
 
         let msg = self.msg();
-        let page = self.ui.mobile_keybar_page % 3;
-        let keys: Vec<(MobileKey, &str)> = match page {
-            0 => vec![
-                (MobileKey::Esc, "Esc"),
-                (MobileKey::Ctrl, "Ctrl"),
-                (MobileKey::Alt, "Alt"),
-                (MobileKey::Tab, "Tab"),
-                (MobileKey::Left, "\u{2190}"),
-                (MobileKey::Up, "\u{2191}"),
-                (MobileKey::Down, "\u{2193}"),
-                (MobileKey::Right, "\u{2192}"),
-                (MobileKey::Copy, msg.copy_action),
-                (MobileKey::Paste, msg.paste_action),
-                (MobileKey::Keyboard, "Kbd"),
-            ],
-            1 => vec![
-                (MobileKey::Home, "Home"),
-                (MobileKey::End, "End"),
-                (MobileKey::PgUp, "PgUp"),
-                (MobileKey::PgDn, "PgDn"),
-                (MobileKey::Delete, "Del"),
-                (MobileKey::Insert, "Ins"),
-                (MobileKey::Pipe, "|"),
-                (MobileKey::Slash, "/"),
-                (MobileKey::Tilde, "~"),
-                (MobileKey::Minus, "-"),
-                (MobileKey::More, "\u{2022}\u{2022}\u{2022}"),
-            ],
-            _ => vec![
-                (MobileKey::F1, "F1"),
-                (MobileKey::F2, "F2"),
-                (MobileKey::F3, "F3"),
-                (MobileKey::F4, "F4"),
-                (MobileKey::F5, "F5"),
-                (MobileKey::F6, "F6"),
-                (MobileKey::Super, "Super"),
-                (MobileKey::Hints, "Hints"),
-                (MobileKey::Zoom, "Zoom"),
-                (MobileKey::Broadcast, "Bcast"),
-                (MobileKey::ReadOnly, "RO"),
-            ],
-        };
+        let pages = self.keybar.page_count() as u8;
+        let page = self.keybar.page_index(self.ui.mobile_keybar_page) as u8;
+        self.ui.mobile_keybar_page = page;
+        let rows: Vec<Vec<MobileKey>> = self.keybar.rows_for_page(page).to_vec();
+        if rows.is_empty() {
+            return;
+        }
         let margin = 5.0 * s;
         let gap = 3.0 * s;
-        let slot_count = keys.len() + 1;
-        let n = slot_count as f32;
-        let bw = ((bar.w - 2.0 * margin - gap * (n - 1.0)) / n).max(1.0);
-        let bh = (bar.h - 10.0 * s).max(1.0);
-        let by = bar.y + 5.0 * s;
+        let row_h = 34.0 * s;
+        let row_gap = 3.0 * s;
+        let rows_h = rows.len() as f32 * row_h
+            + rows.len().saturating_sub(1) as f32 * row_gap;
+        let top = bar.y + ((bar.h - rows_h) * 0.5).max(0.0);
         let font = 11.0 * s;
-        let rtl = self.layout.rtl;
-        let slot_x = |index: usize| {
-            bar.x
-                + if rtl {
-                    bar.w - margin - bw - index as f32 * (bw + gap)
-                } else {
-                    margin + index as f32 * (bw + gap)
-                }
+        let page_w = 46.0 * s;
+        let page_gap = gap;
+        let avail_x = if self.layout.rtl {
+            bar.x + margin + page_w + page_gap
+        } else {
+            bar.x + margin
         };
-        for (i, (key, label)) in keys.iter().enumerate() {
-            let bx = slot_x(i);
-            let rect = Rect::new(bx, by, bw, bh);
-            let active = match key {
-                MobileKey::Ctrl => self.ui.mobile_ctrl,
-                MobileKey::Alt => self.ui.mobile_alt,
-                MobileKey::Super => self.ui.mobile_super,
-                MobileKey::Keyboard => self.ui.mobile_keyboard,
-                _ => false,
-            };
-            let sticky = match key {
-                MobileKey::Ctrl => self.ui.mobile_ctrl_sticky,
-                MobileKey::Alt => self.ui.mobile_alt_sticky,
-                _ => false,
-            };
-            let hovered = self.hovered(&rect);
-            let fill = if active {
-                self.colors.accent_bg
-            } else if hovered {
-                self.colors.control_bg_hover
-            } else {
-                self.colors.control_bg
-            };
-            self.rounded(rect.x, rect.y, rect.w, rect.h, 7.0 * s, fill);
-            if sticky {
-                self.quad(
-                    rect.x + 4.0 * s,
-                    rect.bottom() - 3.0 * s,
-                    rect.w - 8.0 * s,
-                    1.5 * s,
-                    col(c.accent, 1.0),
-                );
-            }
-            let text_color = if active {
-                col(c.accent, 1.0)
-            } else {
-                col(c.fg, 0.92)
-            };
-            let family = match key {
-                MobileKey::Left
-                | MobileKey::Up
-                | MobileKey::Down
-                | MobileKey::Right
-                | MobileKey::Pipe
-                | MobileKey::Slash
-                | MobileKey::Tilde
-                | MobileKey::Minus => FontFamily::Mono,
-                _ => FontFamily::Ui,
-            };
-            let max_text_w = (rect.w - 4.0 * s).max(1.0);
-            let mut label_font = font;
-            let mut tw = self.measure_w(label, family, label_font);
-            while tw > max_text_w && label_font > 7.0 * s {
-                label_font = (label_font - 0.5 * s).max(7.0 * s);
-                tw = self.measure_w(label, family, label_font);
-            }
-            let clip = rect.inset(2.0 * s, 0.0);
-            let line_h = label_font * 1.35;
-            self.text(
-                rect.x + (rect.w - tw) * 0.5,
-                rect.y + (rect.h - line_h) * 0.5,
-                label_font,
-                text_color,
-                family,
-                label,
-                active,
-                Some(clip.tuple()),
-            );
-            self.register(rect, HitAction::MobileKey(*key), None);
+        let avail_w = (bar.w - margin * 2.0 - page_w - page_gap).max(1.0);
+
+        struct RowSpec {
+            key: MobileKey,
+            label: String,
+            family: FontFamily,
+            width: f32,
         }
-        // Small page switcher: cycles through the three keybar pages.
-        let px = slot_x(keys.len());
-        let page_rect = Rect::new(px, by, bw, bh);
+        let mut specs: Vec<Vec<RowSpec>> = Vec::with_capacity(rows.len());
+        let mut max_scroll = 0.0_f32;
+        for row in &rows {
+            let mut out = Vec::with_capacity(row.len());
+            let mut content = gap * row.len().saturating_sub(1) as f32;
+            for &key in row {
+                let label = match key {
+                    MobileKey::Copy => msg.copy_action.to_string(),
+                    MobileKey::Paste => msg.paste_action.to_string(),
+                    _ => crate::mobile_key_label(key),
+                };
+                let family = match key {
+                    MobileKey::Left
+                    | MobileKey::Up
+                    | MobileKey::Down
+                    | MobileKey::Right
+                    | MobileKey::Pipe
+                    | MobileKey::Slash
+                    | MobileKey::Tilde
+                    | MobileKey::Minus
+                    | MobileKey::Backslash
+                    | MobileKey::BraceOpen
+                    | MobileKey::BraceClose
+                    | MobileKey::Colon
+                    | MobileKey::Char(_) => FontFamily::Mono,
+                    _ => FontFamily::Ui,
+                };
+                let natural =
+                    (self.measure_w(&label, family, font) + 14.0 * s).clamp(30.0 * s, 112.0 * s);
+                content += natural;
+                out.push(RowSpec {
+                    key,
+                    label,
+                    family,
+                    width: natural,
+                });
+            }
+            let overflow = (content - avail_w).max(0.0);
+            max_scroll = max_scroll.max(overflow);
+            if overflow <= 0.0 && !out.is_empty() {
+                let extra = (avail_w - content) / out.len() as f32;
+                for spec in &mut out {
+                    spec.width += extra;
+                }
+            }
+            specs.push(out);
+        }
+        self.ui.keybar_max_scroll = max_scroll;
+        self.ui.keybar_scroll = self.ui.keybar_scroll.clamp(0.0, max_scroll);
+        if max_scroll <= 0.0 {
+            self.ui.keybar_scroll = 0.0;
+        }
+        let scroll = self.ui.keybar_scroll;
+        let rtl = self.layout.rtl;
+
+        for (row_index, row) in specs.into_iter().enumerate() {
+            let row_y = top + row_index as f32 * (row_h + row_gap);
+            let clip = Rect::new(avail_x, row_y, avail_w, row_h);
+            let mut x = avail_x - scroll;
+            for spec in row {
+                let rect = Rect::new(x, row_y, spec.width, row_h);
+                x += spec.width + gap;
+                if rect.right() <= clip.x || rect.x >= clip.right() {
+                    continue;
+                }
+                let active = match spec.key {
+                    MobileKey::Ctrl => self.ui.mobile_ctrl,
+                    MobileKey::Alt => self.ui.mobile_alt,
+                    MobileKey::Shift => self.ui.mobile_shift,
+                    MobileKey::Super => self.ui.mobile_super,
+                    MobileKey::Keyboard => self.ui.mobile_keyboard,
+                    _ => false,
+                };
+                let sticky = match spec.key {
+                    MobileKey::Ctrl => self.ui.mobile_ctrl_sticky,
+                    MobileKey::Alt => self.ui.mobile_alt_sticky,
+                    MobileKey::Shift => self.ui.mobile_shift_sticky,
+                    _ => false,
+                };
+                let hovered = self
+                    .ui
+                    .hover
+                    .is_some_and(|(hx, hy)| rect.contains(hx, hy) && clip.contains(hx, hy));
+                let fill = if active {
+                    self.colors.accent_bg
+                } else if hovered {
+                    self.colors.control_bg_hover
+                } else {
+                    self.colors.control_bg
+                };
+                self.rounded(rect.x, rect.y, rect.w, rect.h, 7.0 * s, fill);
+                if sticky {
+                    self.quad(
+                        rect.x + 4.0 * s,
+                        rect.bottom() - 3.0 * s,
+                        rect.w - 8.0 * s,
+                        1.5 * s,
+                        col(c.accent, 1.0),
+                    );
+                }
+                let text_color = if active {
+                    col(c.accent, 1.0)
+                } else {
+                    col(c.fg, 0.92)
+                };
+                let max_text_w = (rect.w - 4.0 * s).max(1.0);
+                let mut label_font = font;
+                let mut tw = self.measure_w(&spec.label, spec.family, label_font);
+                while tw > max_text_w && label_font > 7.0 * s {
+                    label_font = (label_font - 0.5 * s).max(7.0 * s);
+                    tw = self.measure_w(&spec.label, spec.family, label_font);
+                }
+                let line_h = label_font * 1.35;
+                self.text(
+                    rect.x + (rect.w - tw) * 0.5,
+                    rect.y + (rect.h - line_h) * 0.5,
+                    label_font,
+                    text_color,
+                    spec.family,
+                    &spec.label,
+                    active,
+                    Some(clip.tuple()),
+                );
+                self.register(rect, HitAction::MobileKey(spec.key), Some(clip));
+            }
+        }
+
+        // Page switcher stays fixed while rows scroll horizontally.
+        let page_x = if rtl {
+            bar.x + margin
+        } else {
+            bar.right() - margin - page_w
+        };
+        let page_rect = Rect::new(page_x, top, page_w, rows_h);
         let hovered = self.hovered(&page_rect);
         self.rounded(
             page_rect.x,
@@ -961,7 +1298,7 @@ impl<'a> FrameBuilder<'a> {
                 self.colors.control_bg
             },
         );
-        let page_label = format!("{}/3", page + 1);
+        let page_label = format!("{}/{}", page + 1, pages);
         let tw = self.measure_w(&page_label, FontFamily::Ui, font);
         let line_h = font * 1.35;
         self.text(
@@ -972,11 +1309,11 @@ impl<'a> FrameBuilder<'a> {
             FontFamily::Ui,
             &page_label,
             false,
-            None,
+            Some(page_rect.tuple()),
         );
         self.register(
             page_rect,
-            HitAction::KeybarPage((page + 1) % 3),
+            HitAction::KeybarPage((page + 1) % pages.max(1)),
             None,
         );
     }

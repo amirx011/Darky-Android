@@ -762,6 +762,87 @@ pub fn content_insets(width: u32, height: u32) -> Option<(f32, f32, f32, f32)> {
     Some((left, top, right, bottom))
 }
 
+/// Run the Java-side background survival diagnostics (SDK, battery
+/// optimization, power save, Phantom Process Killer and recent exits).
+pub fn diagnostics_report() -> Option<String> {
+    let result = with_activity_checked(|env, activity| {
+        let value = env
+            .call_method(
+                activity,
+                jni_str!("diagnosticsReport"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        if value.is_null() {
+            return Ok(String::new());
+        }
+        java_string(env, &value)
+    });
+    match result {
+        Some(Ok(text)) if !text.trim().is_empty() => Some(text),
+        Some(Ok(_)) => None,
+        Some(Err(err)) => {
+            log::warn!("could not run Android background diagnostics: {err:?}");
+            None
+        }
+        None => None,
+    }
+}
+
+/// Whether Darky is allowed to start after Android boot completes.
+pub fn boot_enabled() -> bool {
+    let result = with_activity_checked(|env, activity| {
+        let enabled = env
+            .call_method(
+                activity,
+                jni_str!("isBootEnabled"),
+                jni_sig!("()Z"),
+                &[],
+            )?
+            .z()?;
+        Ok(enabled)
+    });
+    matches!(result, Some(Ok(true)))
+}
+
+/// Enable or disable Darky's optional `BOOT_COMPLETED` auto-start.
+pub fn set_boot_enabled(enabled: bool) -> bool {
+    let result = with_activity_checked(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("setBootEnabled"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(enabled)],
+        )?;
+        Ok(())
+    });
+    match result {
+        Some(Ok(())) => true,
+        Some(Err(err)) => {
+            log::warn!("could not update Android boot preference: {err:?}");
+            false
+        }
+        None => false,
+    }
+}
+
+/// Open Android's battery optimization screen for Darky.
+pub fn open_battery_settings() {
+    let result = with_activity_checked(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("openBatteryOptimizationSettings"),
+            jni_sig!("()V"),
+            &[],
+        )?;
+        Ok(())
+    });
+    if let Some(Err(err)) = result {
+        log::warn!("could not open Android battery optimization settings: {err:?}");
+    }
+}
+
 /// Open Android's app-details screen so the user can set battery usage to
 /// Unrestricted and allow background activity.
 pub fn open_app_settings() {

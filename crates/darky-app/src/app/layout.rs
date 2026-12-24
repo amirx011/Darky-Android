@@ -132,8 +132,9 @@ pub(crate) fn hint_target_for(
     }
 }
 
-pub(crate) fn keybar_swipe_page(page: u8, delta: i32) -> u8 {
-    (page as i32 + delta).rem_euclid(KEYBAR_PAGES as i32) as u8
+pub(crate) fn keybar_swipe_page(page: u8, delta: i32, pages: usize) -> u8 {
+    let pages = pages.max(1) as i32;
+    (page as i32 + delta).rem_euclid(pages) as u8
 }
 
 pub(crate) fn encode_mobile_key_bytes(

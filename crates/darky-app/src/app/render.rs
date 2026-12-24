@@ -114,6 +114,7 @@ impl App {
         self.sync_keyboard_state(insets.bottom);
         let mut layout = {
             let renderer = self.renderer.as_mut().unwrap();
+            let keybar_rows = self.keybar.max_rows();
             compute_layout(
                 renderer,
                 size.width as f32,
@@ -123,6 +124,7 @@ impl App {
                 self.ui.settings_open,
                 rtl,
                 insets,
+                keybar_rows,
             )
         };
         layout.corner_radius = if cfg!(target_os = "android") || window.is_maximized() {
@@ -351,6 +353,7 @@ impl App {
                 &self.presets,
                 theme_ref,
                 &mut self.ui,
+                &self.keybar,
                 &tabs_info,
                 active_entry,
                 &panes,

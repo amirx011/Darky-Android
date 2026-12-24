@@ -41,6 +41,7 @@ pub struct FrameBuilder<'a> {
     pub presets: &'a PresetFile,
     pub theme: &'a ThemeDef,
     pub ui: &'a mut UiState,
+    pub keybar: &'a crate::KeybarLayout,
     pub tabs: &'a [TabInfo<'a>],
     pub active: usize,
     pub panes: &'a [PaneView<'a>],
@@ -67,6 +68,7 @@ impl<'a> FrameBuilder<'a> {
         presets: &'a PresetFile,
         theme: &'a ThemeDef,
         ui: &'a mut UiState,
+        keybar: &'a crate::KeybarLayout,
         tabs: &'a [TabInfo<'a>],
         active: usize,
         panes: &'a [PaneView<'a>],
@@ -84,6 +86,7 @@ impl<'a> FrameBuilder<'a> {
             presets,
             theme,
             ui,
+            keybar,
             tabs,
             active,
             panes,
@@ -384,6 +387,11 @@ impl<'a> FrameBuilder<'a> {
         }
         if self.overlays.list.is_some() {
             self.draw_list_overlay();
+        }
+        if self.ui.tab_list_open {
+            self.overlay_layer = true;
+            self.draw_tab_list_overlay();
+            self.overlay_layer = false;
         }
         if self.overlays.paste_confirm {
             self.draw_paste_modal();

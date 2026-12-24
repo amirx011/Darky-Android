@@ -149,6 +149,50 @@ pub(crate) fn queue_notification_click(id: String) {
     }
 }
 
+/// Queue an inbound shared file path reported by the Java activity.
+pub(crate) fn queue_shared_file(path: String) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut queue) = SHARED_FILES.lock() {
+        if queue.len() >= 16 {
+            queue.remove(0);
+        }
+        queue.push(trimmed.to_string());
+    }
+    wake_event_loop();
+}
+
+/// Drain settled inbound shared files so the event loop can notify the user.
+pub fn take_shared_files() -> Vec<String> {
+    SHARED_FILES
+        .lock()
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default()
+}
+
+/// JNI entry point called by `DarkyActivity.nativeOnSharedFile` after an
+/// inbound `ACTION_SEND` payload was written into `/root/Downloads`.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnSharedFile<'local>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    guest_path: JString<'local>,
+) {
+    let _ = unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            let raw = guest_path.as_raw();
+            if raw.is_null() {
+                return Ok(());
+            }
+            let text = java_string(env, &guest_path)?;
+            queue_shared_file(text);
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
 /// JNI entry point called by `DarkyActivity.nativeOnNotificationClicked`.
 ///
 /// The notification id is queued for the winit event loop; the callback may

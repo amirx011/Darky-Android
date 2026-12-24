@@ -972,28 +972,58 @@ impl<'a> FrameBuilder<'a> {
         }
         *y += card_h + gap;
 
-        // ── Android background survival guide & storage ───────
+        // ── Android background survival guide, storage & rootfs ───────
         #[cfg(target_os = "android")]
         {
-            let card_h =
-                pad_y * 2.0 + title_h + 10.0 * s + 3.0 * (34.0 * s + 6.0 * s) + hint_h;
+            let reset_label = if self.ui.android_reset_confirm {
+                msg.android_reset_rootfs_confirm
+            } else {
+                msg.android_reset_rootfs
+            };
+            let usage_label = match self.ui.android_rootfs_usage {
+                Some(bytes) => format!(
+                    "{}: {}",
+                    msg.android_rootfs_usage,
+                    crate::android::format_rootfs_size(bytes)
+                ),
+                None => msg.android_rootfs_usage.to_string(),
+            };
+            let backup_label = if self.ui.android_backup_running {
+                msg.android_backup_running
+            } else {
+                msg.android_backup_rootfs
+            };
+            let restore_label = if self.ui.android_restore_confirm {
+                msg.android_restore_rootfs_confirm
+            } else {
+                msg.android_restore_rootfs
+            };
+            let boot_label = if self.ui.android_boot_enabled {
+                msg.android_boot_disable
+            } else {
+                msg.android_boot_enable
+            };
+            let actions: Vec<(String, HitAction)> = vec![
+                (reset_label.to_string(), HitAction::AndroidResetRootfs),
+                (msg.android_grant_storage.to_string(), HitAction::AndroidGrantStorage),
+                (msg.android_guide_open.to_string(), HitAction::AndroidGuide),
+                (usage_label, HitAction::AndroidRootfsUsage),
+                (backup_label.to_string(), HitAction::AndroidBackupRootfs),
+                (restore_label.to_string(), HitAction::AndroidRestoreRootfs),
+                (boot_label.to_string(), HitAction::AndroidBootToggle),
+                (msg.android_diagnostics.to_string(), HitAction::AndroidDiagnostics),
+                (msg.android_ignore_battery.to_string(), HitAction::AndroidIgnoreBattery),
+            ];
+            let card_h = pad_y * 2.0
+                + title_h
+                + 10.0 * s
+                + actions.len() as f32 * (34.0 * s + 6.0 * s)
+                + hint_h;
             let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
             let tx = if rtl { card.x + card.w } else { card.x };
             let mut cy = card.y;
             self.card_heading(tx, cy, rtl, msg.android_section, title_size, clip);
             cy += title_h + 10.0 * s;
-            let actions = [
-                (
-                    if self.ui.android_reset_confirm {
-                        msg.android_reset_rootfs_confirm
-                    } else {
-                        msg.android_reset_rootfs
-                    },
-                    HitAction::AndroidResetRootfs,
-                ),
-                (msg.android_grant_storage, HitAction::AndroidGrantStorage),
-                (msg.android_guide_open, HitAction::AndroidGuide),
-            ];
             for (label, action) in actions {
                 let rect = Rect::new(card.x, cy, card.w, 34.0 * s);
                 let hover = self.hovered(&rect);
@@ -1015,7 +1045,7 @@ impl<'a> FrameBuilder<'a> {
                         self.colors.control_border
                     },
                 );
-                let shown = self.elide(label, FontFamily::Ui, 11.5 * s, (card.w - 20.0 * s).max(10.0));
+                let shown = self.elide(&label, FontFamily::Ui, 11.5 * s, (card.w - 20.0 * s).max(10.0));
                 self.text_aligned(
                     rect,
                     &shown,

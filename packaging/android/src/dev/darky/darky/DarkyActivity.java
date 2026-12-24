@@ -1,7 +1,10 @@
 package dev.darky.darky;
 
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.app.NativeActivity;
 import android.content.ClipData;
+import android.content.Context;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -18,7 +21,9 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.view.PointerIcon;
 import android.view.View;
 import android.view.Window;
@@ -30,8 +35,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -58,9 +65,12 @@ public class DarkyActivity extends NativeActivity {
     private static final String POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
     private static final int REQUEST_NOTIFICATIONS = 5102;
     private static final int REQUEST_PICK_FILE = 5103;
-    private static final String PREFS = "darky";
-    private static final String PREF_RC_ENABLED = "rc_intent_enabled";
-    private static final String PREF_RC_TOKEN = "rc_intent_token";
+    static final String PREFS = "darky";
+    static final String PREF_RC_ENABLED = "rc_intent_enabled";
+    static final String PREF_RC_TOKEN = "rc_intent_token";
+    static final String PREF_BOOT_ENABLED = "boot_enabled";
+    private static volatile WeakReference<DarkyActivity> activeInstance =
+            new WeakReference<DarkyActivity>(null);
     private boolean notificationPermissionRequested;
     private volatile String pickDestinationDir;
     private final AtomicBoolean pickerActive = new AtomicBoolean(false);
@@ -75,9 +85,11 @@ public class DarkyActivity extends NativeActivity {
     private native void nativeOnNetworkChanged();
     private native void nativeOnUiModeChanged(int uiMode);
     private native void nativeOnExitRequested();
+    private native void nativeOnSharedFile(String guestPath);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        activeInstance = new WeakReference<DarkyActivity>(this);
         Intent intent = getIntent();
         if (intent != null && ACTION_EXIT.equals(intent.getAction())) {
             exitSession();
@@ -88,6 +100,7 @@ public class DarkyActivity extends NativeActivity {
         registerNetworkCallback();
         handleNotificationIntent(intent);
         handleRcIntent(intent);
+        handleSendIntent(intent);
     }
 
     private void registerNetworkCallback() {
@@ -174,6 +187,10 @@ public class DarkyActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        DarkyActivity active = activeInstance.get();
+        if (active == this) {
+            activeInstance = new WeakReference<DarkyActivity>(null);
+        }
         if (networkCallback != null && connectivityManager != null) {
             try {
                 connectivityManager.unregisterNetworkCallback(networkCallback);
@@ -195,6 +212,7 @@ public class DarkyActivity extends NativeActivity {
         }
         handleNotificationIntent(intent);
         handleRcIntent(intent);
+        handleSendIntent(intent);
     }
 
     private void handleNotificationIntent(Intent intent) {
@@ -213,13 +231,35 @@ public class DarkyActivity extends NativeActivity {
         }
     }
 
-    private static boolean tokensEqual(String expected, String provided) {
+    static boolean tokensEqual(String expected, String provided) {
         if (expected == null || provided == null) {
             return false;
         }
         return MessageDigest.isEqual(
                 expected.getBytes(StandardCharsets.UTF_8),
                 provided.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static boolean deliverToActiveInstance(final String command) {
+        DarkyActivity activity = activeInstance.get();
+        if (activity == null) {
+            return false;
+        }
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                activity.deliverRcCommand(command);
+            }
+        });
+        return true;
+    }
+
+    private void deliverRcCommand(String command) {
+        try {
+            nativeOnRcIntent(command);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library is not loaded yet.
+        }
     }
 
     private void handleRcIntent(Intent intent) {
@@ -252,6 +292,272 @@ public class DarkyActivity extends NativeActivity {
         } catch (UnsatisfiedLinkError ignored) {
             // Native library is not loaded yet.
         }
+    }
+
+    private static File uniqueTarget(File dir, String baseName) {
+        File target = new File(dir, baseName);
+        int counter = 1;
+        while (target.exists()) {
+            target = new File(dir, counter + "-" + baseName);
+            counter++;
+        }
+        return target;
+    }
+
+    private static File guestDownloadsDir(Context context) {
+        File home = new File(context.getFilesDir(), "home");
+        File dir = new File(home, "Downloads");
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            return null;
+        }
+        return dir;
+    }
+
+    private void notifySharedFile(String guestPath) {
+        try {
+            nativeOnSharedFile(guestPath);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library is not loaded yet.
+        }
+    }
+
+    private void handleSendIntent(Intent intent) {
+        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) {
+            return;
+        }
+        Uri stream = null;
+        ClipData clip = intent.getClipData();
+        if (clip != null && clip.getItemCount() > 0) {
+            ClipData.Item item = clip.getItemAt(0);
+            if (item != null) {
+                stream = item.getUri();
+            }
+        }
+        if (stream == null) {
+            Object extra = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (extra instanceof Uri) {
+                stream = (Uri) extra;
+            }
+        }
+        final CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        final String type = intent.getType();
+        // Consume the payload so a configuration change or relaunch does not
+        // import the same share twice.
+        intent.removeExtra(Intent.EXTRA_STREAM);
+        intent.removeExtra(Intent.EXTRA_TEXT);
+        intent.setClipData(null);
+        if (stream != null) {
+            final Uri uri = stream;
+            final Context appContext = getApplicationContext();
+            try {
+                pickExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        saveSharedUri(appContext, uri);
+                    }
+                });
+            } catch (RuntimeException ignored) {
+                // Executor is shutting down with the process.
+            }
+        } else if (text != null && (type == null || type.startsWith("text/"))) {
+            final String content = text.toString();
+            final Context appContext = getApplicationContext();
+            try {
+                pickExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        saveSharedText(appContext, content);
+                    }
+                });
+            } catch (RuntimeException ignored) {
+                // Executor is shutting down with the process.
+            }
+        }
+    }
+
+    private void saveSharedUri(Context context, Uri uri) {
+        File dir = guestDownloadsDir(context);
+        if (dir == null) {
+            return;
+        }
+        String baseName = displayNameFor(uri);
+        File target = uniqueTarget(dir, baseName);
+        File temp = new File(dir, ".darky-share-" + System.nanoTime() + ".part");
+        try (InputStream in = context.getContentResolver().openInputStream(uri);
+                FileOutputStream out = new FileOutputStream(temp)) {
+            if (in == null) {
+                throw new IOException("input stream unavailable");
+            }
+            byte[] buffer = new byte[65536];
+            int read;
+            while ((read = in.read(buffer)) >= 0) {
+                if (read > 0) {
+                    out.write(buffer, 0, read);
+                }
+            }
+            out.getFD().sync();
+        } catch (IOException | RuntimeException err) {
+            temp.delete();
+            return;
+        }
+        if (!temp.renameTo(target)) {
+            temp.delete();
+            return;
+        }
+        notifySharedFile("/root/Downloads/" + target.getName());
+    }
+
+    private void saveSharedText(Context context, String text) {
+        File dir = guestDownloadsDir(context);
+        if (dir == null) {
+            return;
+        }
+        File target = uniqueTarget(dir, "shared-" + System.currentTimeMillis() + ".txt");
+        File temp = new File(dir, ".darky-share-text-" + System.nanoTime() + ".part");
+        try (FileOutputStream out = new FileOutputStream(temp)) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+            out.getFD().sync();
+        } catch (IOException | RuntimeException err) {
+            temp.delete();
+            return;
+        }
+        if (!temp.renameTo(target)) {
+            temp.delete();
+            return;
+        }
+        notifySharedFile("/root/Downloads/" + target.getName());
+    }
+
+    /** Called from Rust through JNI to read the start-on-boot preference. */
+    public boolean isBootEnabled() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        return prefs.getBoolean(PREF_BOOT_ENABLED, false);
+    }
+
+    /** Called from Rust through JNI to toggle start-on-boot. */
+    public void setBootEnabled(boolean enabled) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        prefs.edit().putBoolean(PREF_BOOT_ENABLED, enabled).apply();
+    }
+
+    /** Called from Rust through JNI to open battery optimization settings. */
+    public void openBatteryOptimizationSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (RuntimeException err) {
+            try {
+                startActivity(new Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (RuntimeException ignored) {
+                // No settings activity available on this device.
+            }
+        }
+    }
+
+    private static String exitReasonName(int reason) {
+        if (Build.VERSION.SDK_INT < 30) {
+            return "unknown";
+        }
+        switch (reason) {
+            case ApplicationExitInfo.REASON_EXIT_SELF: return "exit_self";
+            case ApplicationExitInfo.REASON_SIGNALED: return "signaled";
+            case ApplicationExitInfo.REASON_LOW_MEMORY: return "low_memory";
+            case ApplicationExitInfo.REASON_CRASH: return "crash";
+            case ApplicationExitInfo.REASON_CRASH_NATIVE: return "crash_native";
+            case ApplicationExitInfo.REASON_ANR: return "anr";
+            case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE:
+                return "initialization_failure";
+            case ApplicationExitInfo.REASON_PERMISSION_CHANGE:
+                return "permission_change";
+            case ApplicationExitInfo.REASON_USER_REQUESTED:
+                return "user_requested";
+            case ApplicationExitInfo.REASON_USER_STOPPED:
+                return "user_stopped";
+            case ApplicationExitInfo.REASON_DEPENDENCY_DIED:
+                return "dependency_died";
+            case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE:
+                return "excessive_resource_usage";
+            case ApplicationExitInfo.REASON_FREEZER:
+                return "freezer";
+            case ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE:
+                return "package_state_change";
+            case ApplicationExitInfo.REASON_PACKAGE_UPDATED:
+                return "package_updated";
+            case ApplicationExitInfo.REASON_OTHER:
+                return "other";
+            default:
+                return "reason_" + reason;
+        }
+    }
+
+    /** Called from Rust/helper to diagnose process and battery restrictions. */
+    public String diagnosticsReport() {
+        StringBuilder out = new StringBuilder();
+        out.append("Android SDK: ").append(Build.VERSION.SDK_INT).append('\n');
+        try {
+            PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+            boolean unrestricted = power != null
+                    && power.isIgnoringBatteryOptimizations(getPackageName());
+            boolean saving = power != null && power.isPowerSaveMode();
+            out.append("Battery optimization ignored: ")
+                    .append(unrestricted ? "yes" : "no").append('\n');
+            out.append("Power save mode: ")
+                    .append(saving ? "on" : "off").append('\n');
+        } catch (RuntimeException err) {
+            out.append("Battery optimization: unavailable\n");
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                int phantom = Settings.Global.getInt(
+                        getContentResolver(),
+                        "settings_enable_monitor_phantom_procs",
+                        -1);
+                if (phantom == 0) {
+                    out.append("Phantom process monitor: disabled\n");
+                } else if (phantom > 0) {
+                    out.append("Phantom process monitor: enabled")
+                            .append(" (enable Disable child process restrictions in Developer options)\n");
+                } else {
+                    out.append("Phantom process monitor: unknown\n");
+                }
+            } catch (RuntimeException err) {
+                out.append("Phantom process monitor: unavailable\n");
+            }
+        } else {
+            out.append("Phantom process monitor: requires Android 12+\n");
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                ActivityManager manager =
+                        (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+                List<ApplicationExitInfo> exits = manager != null
+                        ? manager.getHistoricalProcessExitReasons(
+                                getPackageName(), 0, 8)
+                        : null;
+                if (exits == null || exits.isEmpty()) {
+                    out.append("Recent process exits: none\n");
+                } else {
+                    out.append("Recent process exits:\n");
+                    for (int i = 0; i < exits.size(); i++) {
+                        ApplicationExitInfo info = exits.get(i);
+                        out.append("- ").append(exitReasonName(info.getReason()));
+                        String description = info.getDescription();
+                        if (description != null && !description.isEmpty()) {
+                            out.append(" (").append(description).append(")");
+                        }
+                        out.append(" status=").append(info.getStatus())
+                                .append(" time=").append(info.getTimestamp())
+                                .append('\n');
+                    }
+                }
+            } catch (RuntimeException err) {
+                out.append("Recent process exits: unavailable\n");
+            }
+        } else {
+            out.append("Recent process exits: requires Android 11+\n");
+        }
+        return out.toString();
     }
 
     /** Called from Rust through JNI. */

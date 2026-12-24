@@ -33,6 +33,7 @@ pub struct Msg {
     pub close: &'static str,
     pub close_settings: &'static str,
     pub close_tab: &'static str,
+    pub tab_list_title: &'static str,
     pub settings_title: &'static str,
     pub tab_appearance: &'static str,
     pub tab_terminal: &'static str,
@@ -78,6 +79,40 @@ pub struct Msg {
     pub android_reset_rootfs_confirm: &'static str,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_reset_requested: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rootfs_usage: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rootfs_usage_unavailable: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_backup_rootfs: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_restore_rootfs: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_restore_rootfs_confirm: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_backup_running: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_backup_done: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_backup_failed: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_restore_missing: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_restore_requested: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_boot_enable: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_boot_disable: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_boot_enabled: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_boot_disabled: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_diagnostics: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_ignore_battery: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_shared_saved: &'static str,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_setup_title: &'static str,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -171,6 +206,7 @@ static EN: Msg = Msg {
     close: "Close",
     close_settings: "Close settings",
     close_tab: "Close tab",
+    tab_list_title: "All tabs",
     settings_title: "Settings",
     tab_appearance: "Appearance",
     tab_terminal: "Terminal",
@@ -209,6 +245,23 @@ static EN: Msg = Msg {
     android_reset_rootfs: "Reset Linux rootfs",
     android_reset_rootfs_confirm: "Tap again to erase Linux rootfs",
     android_reset_requested: "Linux rootfs will be reinstalled on next launch",
+    android_rootfs_usage: "Rootfs disk usage",
+    android_rootfs_usage_unavailable: "Rootfs disk usage is not available yet",
+    android_backup_rootfs: "Back up Linux rootfs",
+    android_restore_rootfs: "Restore rootfs backup",
+    android_restore_rootfs_confirm: "Tap again to restore rootfs backup",
+    android_backup_running: "Backing up Linux rootfs…",
+    android_backup_done: "Linux rootfs backup saved",
+    android_backup_failed: "Could not back up Linux rootfs",
+    android_restore_missing: "No rootfs backup found",
+    android_restore_requested: "Rootfs backup will be restored on next launch",
+    android_boot_enable: "Enable start on boot",
+    android_boot_disable: "Disable start on boot",
+    android_boot_enabled: "Darky will start on boot",
+    android_boot_disabled: "Start on boot disabled",
+    android_diagnostics: "Run background diagnostics",
+    android_ignore_battery: "Allow unrestricted battery",
+    android_shared_saved: "Received file saved to {}",
     android_setup_title: "Setting up Linux",
     android_setup_progress: "Extracting the Debian root filesystem…",
     android_setup_hint: "This runs only once. Darky opens your terminal as soon as setup finishes.",
@@ -286,6 +339,7 @@ static FA: Msg = Msg {
     close: "بستن",
     close_settings: "بستن تنظیمات",
     close_tab: "بستن تب",
+    tab_list_title: "همهٔ تب‌ها",
     settings_title: "تنظیمات",
     tab_appearance: "ظاهر",
     tab_terminal: "ترمینال",
@@ -324,6 +378,23 @@ static FA: Msg = Msg {
     android_reset_rootfs: "بازنشانی روت‌اف‌اس لینوکس",
     android_reset_rootfs_confirm: "دوباره بزنید تا روت‌اف‌اس لینوکس پاک شود",
     android_reset_requested: "روت‌اف‌اس لینوکس در اجرای بعدی دوباره نصب می‌شود",
+    android_rootfs_usage: "حجم مصرفی روت‌اف‌اس",
+    android_rootfs_usage_unavailable: "حجم مصرفی روت‌اف‌اس هنوز در دسترس نیست",
+    android_backup_rootfs: "پشتیبان‌گیری از روت‌اف‌اس لینوکس",
+    android_restore_rootfs: "بازیابی پشتیبان روت‌اف‌اس",
+    android_restore_rootfs_confirm: "دوباره بزنید تا پشتیبان روت‌اف‌اس بازیابی شود",
+    android_backup_running: "در حال پشتیبان‌گیری از روت‌اف‌اس لینوکس…",
+    android_backup_done: "پشتیبان روت‌اف‌اس لینوکس ذخیره شد",
+    android_backup_failed: "پشتیبان‌گیری از روت‌اف‌اس لینوکس ممکن نشد",
+    android_restore_missing: "پشتیبان روت‌اف‌اس پیدا نشد",
+    android_restore_requested: "پشتیبان روت‌اف‌اس در اجرای بعدی بازیابی می‌شود",
+    android_boot_enable: "فعال‌سازی اجرا هنگام بوت",
+    android_boot_disable: "غیرفعال‌سازی اجرا هنگام بوت",
+    android_boot_enabled: "Darky هنگام بوت اجرا می‌شود",
+    android_boot_disabled: "اجرای هنگام بوت غیرفعال شد",
+    android_diagnostics: "تشخیص پس‌زمینه",
+    android_ignore_battery: "اجازهٔ مصرف نامحدود باتری",
+    android_shared_saved: "فایل دریافتی در {} ذخیره شد",
     android_setup_title: "راه‌اندازی لینوکس",
     android_setup_progress: "در حال استخراج فایل‌سیستم پایهٔ دبیان…",
     android_setup_hint: "این کار فقط یک‌بار انجام می‌شود. ترمینال پس از پایان راه‌اندازی باز می‌شود.",

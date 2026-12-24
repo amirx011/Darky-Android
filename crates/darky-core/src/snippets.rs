@@ -45,14 +45,27 @@ pub struct SshHost {
     /// User-created bookmark flag (parsed `~/.ssh/config` entries stay read-only).
     #[serde(default)]
     pub bookmark: bool,
+    /// Prefer SFTP (`sftp`) for connect/command unless overridden by the CLI.
+    #[serde(default)]
+    pub sftp: bool,
 }
 
 impl SshHost {
     /// Build the argument vector used to launch `ssh` without a shell.
     pub fn argv(&self) -> Vec<String> {
-        let mut args: Vec<String> = vec!["ssh".into()];
+        self.argv_for(false)
+    }
+
+    /// Build the argument vector used to launch `sftp` without a shell.
+    pub fn sftp_argv(&self) -> Vec<String> {
+        self.argv_for(true)
+    }
+
+    /// Build the argument vector for either OpenSSH client.
+    pub fn argv_for(&self, sftp: bool) -> Vec<String> {
+        let mut args: Vec<String> = vec![if sftp { "sftp" } else { "ssh" }.into()];
         if let Some(port) = self.port {
-            args.push("-p".into());
+            args.push(if sftp { "-P" } else { "-p" }.into());
             args.push(port.to_string());
         }
         if let Some(identity) = self.identity_file.as_deref().filter(|v| !v.is_empty()) {
@@ -75,7 +88,16 @@ impl SshHost {
 
     /// Build the `ssh` command line that connects to this host.
     pub fn command(&self) -> String {
-        self.argv()
+        self.command_for(false)
+    }
+
+    /// Build the `sftp` command line that connects to this host.
+    pub fn sftp_command(&self) -> String {
+        self.command_for(true)
+    }
+
+    pub fn command_for(&self, sftp: bool) -> String {
+        self.argv_for(sftp)
             .iter()
             .map(|part| shell_quote(part))
             .collect::<Vec<_>>()
@@ -253,6 +275,7 @@ mod tests {
                 port: Some(2222),
                 identity_file: Some("~/.ssh/prod".into()),
                 bookmark: true,
+                sftp: false,
             }],
         };
         save_snippets_to(&path, &data).unwrap();
@@ -303,5 +326,34 @@ mod tests {
         assert_eq!(hosts[1].command(), "ssh -p 2200 deploy@prod.example.com");
         assert_eq!(hosts[2].command(), "ssh -i ~/.ssh/stage stage.example.com");
         assert!(hosts.iter().all(|h| !h.bookmark));
+    }
+
+    #[test]
+    fn sftp_argv_uses_uppercase_port_flag() {
+        let host = SshHost {
+            name: "files".into(),
+            hostname: Some("files.example.com".into()),
+            user: Some("ops".into()),
+            port: Some(2222),
+            identity_file: Some("~/.ssh/files".into()),
+            bookmark: true,
+            sftp: true,
+        };
+        assert_eq!(
+            host.sftp_argv(),
+            vec![
+                "sftp",
+                "-P",
+                "2222",
+                "-i",
+                "~/.ssh/files",
+                "ops@files.example.com"
+            ]
+        );
+        assert_eq!(
+            host.sftp_command(),
+            "sftp -P 2222 -i ~/.ssh/files ops@files.example.com"
+        );
+        assert!(host.argv().starts_with(&["ssh".to_string(), "-p".to_string()]));
     }
 }

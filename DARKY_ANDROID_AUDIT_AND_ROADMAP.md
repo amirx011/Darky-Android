@@ -8,14 +8,15 @@
 
 ## ۱. نمای کلی معماری فعلی پروژه
 
-Darky for Android یک پورت مستقل و بدون Gradle و بدون کد Java/Kotlin است که مستقیماً از طریق `android.app.NativeActivity` و `android-activity` فایل `libdarky_app.so` را بارگذاری می‌کند و روی یک هستهٔ کاملاً Rust بنا شده است:
+Darky for Android یک پورت مستقل و بدون Gradle است که مستقیماً از طریق `android.app.NativeActivity` و `android-activity` فایل `libdarky_app.so` را بارگذاری می‌کند و روی یک هستهٔ کاملاً Rust بنا شده است. تنها یک لایهٔ نازک Java (۸ کلاس، بدون Kotlin) برای Activity، Service، نوتیفیکیشن، Providerها، Receiverها و Widget وجود دارد که مستقیم با `javac -source 8 -target 8` کامپایل می‌شود:
 
 - **`crates/darky-term`:** امولیتور VT بومی شامل پارسر بایتی (`parser.rs`)، گرید و scrollback (`grid.rs`)، رنگ/صفت/سلول (`color.rs`)، موتور پروتکل Kitty Keyboard و OSC/DCS/APC (`terminal.rs`) و پروتکل Kitty Graphics (`kitty_graphics.rs`).
-- **`crates/darky-render`:** رندرر GPU مبتنی بر wgpu 30 و glyphon 0.12 (پچ‌شده برای حذف `@invariant` از `gl_FragCoord` در GLES)، سه پایپ‌لاین WGSL (`quad`، `image`، `composite`) و فونت‌های تعبیه‌شده JetBrains Mono و Vazirmatn.
-- **`crates/darky-core`:** مدیریت PTY از طریق `portable-pty`، تنظیمات و ذخیرهٔ اتمی `config.json`/`session.json`، ترجمهٔ مسیرهای host/guest و ساخت آرگومان‌ها و محیط اجرای proot.
-- **`crates/darky-app`:** حلقهٔ رویداد winit (`=0.31.0-beta.5`)، چسب اندروید (`android.rs` شامل JNI کلیپ‌بورد، DNS، storage، wake-lock، باز کردن URL و سرور سوکت Unix)، واسط گرافیکی بومی (`ui.rs`)، تم و ظاهر (`appearance.rs`)، دوزبانه‌سازی انگلیسی/فارسی RTL (`i18n.rs`) و نصب شل/Starship (`integrations.rs`).
-- **محیط مهمان (Guest):** ایمیج پین‌شده `debian:13-slim` (trixie) همراه با بسته‌های پایه (`bash`, `coreutils`, `apt`, `ca-certificates`, `debian-archive-keyring`, `curl`, `git`, `less`, `nano`, `procps`)، باینری proot 5.4.0 پچ‌شده، talloc 2.4.3، libandroid-shmem 0.5 و هِلپر استاتیک C (`/usr/local/bin/darky`) روی سوکت `/run/darky/am.sock`.
-- **بسته‌بندی و CI:** اسکریپت‌های `build-android.sh`، `build-android-runtime.sh`، `build-android-helper.sh` و `android-rootfs.py` با بیلد دوگانه `arm64-v8a` و `x86_64` در GitHub Actions (`android-release.yml`).
+- **`crates/darky-render`:** رندرر GPU مبتنی بر wgpu 30 و glyphon 0.12 (پچ‌شده برای حذف `@invariant` از `gl_FragCoord` در GLES)، سه پایپ‌لاین WGSL (`quad`، `image`، `composite`) و فونت‌های تعبیه‌شده JetBrains Mono (شامل BoldItalic) و Vazirmatn.
+- **`crates/darky-core`:** مدیریت PTY از طریق `portable-pty`، تنظیمات و ذخیرهٔ اتمی `config.json`/`session.json`، ترجمهٔ مسیرهای host/guest، ساخت آرگومان‌ها و محیط اجرای proot و مدل SSH/SFTP bookmarks (`snippets.rs`).
+- **`crates/darky-app`:** حلقهٔ رویداد winit (`=0.31.0-beta.5`)، ماژول‌های Android (`android/{bootstrap,helper_server,jni_bridge,lifecycle,storage}` شامل server سوکت Unix، backup/restore rootfs و terminfo)، واسط گرافیکی بومی (`ui/` و `app/` شامل keybar قابل‌تنظیم و pinch zoom)، تم و ظاهر (`appearance.rs`)، دوزبانه‌سازی انگلیسی/فارسی RTL (`i18n.rs`)، CLI محلی SSH/SFTP (`cli.rs`) و نصب شل/Starship (`integrations.rs`).
+- **لایهٔ Java:** `DarkyActivity` (host، JNI، inbound `ACTION_SEND`، تشخیص/باتری)، `DarkyService`، `DarkyNotifications`، `DarkyClipboardProvider` (`dev.darky.darky.fileprovider`)، `DarkyDocumentsProvider` (`dev.darky.darky.documents` برای SAF روی `/root`)، `DarkyCommandReceiver` (`RUN_COMMAND`)، `DarkyBootReceiver` و `DarkyWidgetProvider`.
+- **محیط مهمان (Guest):** ایمیج پین‌شده `debian:13-slim` (trixie) همراه با بسته‌های پایه (`bash`, `coreutils`, `apt`, `ca-certificates`, `debian-archive-keyring`, `curl`, `git`, `less`, `nano`, `procps`)، باینری proot 5.4.0 پچ‌شده، talloc 2.4.3 و هِلپر استاتیک C (`/usr/local/bin/darky`) روی سوکت `/run/darky/am.sock`. فایل‌های terminfo اختصاصی `darky` (`darky`, `darky-256color`, `darky-truecolor`) در `/usr/share/terminfo/d/` نصب می‌شوند.
+- **بسته‌بندی و CI:** اسکریپت‌های `build-android.sh`، `build-android-runtime.sh`، `build-android-helper.sh` و `android-rootfs.py` با بیلد دوگانه `arm64-v8a` و `x86_64` در GitHub Actions (`ci.yml` و `android-release.yml`). استراتژی انتشار در `packaging/RELEASE.md` و متادیتای F-Droid در `packaging/fdroid/metadata/dev.darky.darky.yml` ثبت شده است.
 
 ---
 
@@ -30,11 +31,11 @@ Darky for Android یک پورت مستقل و بدون Gradle و بدون کد J
 | رندرر گرافیکی | GPU بومی (wgpu + GLES + glyphon) | Canvas اندروید (`drawTextRun`) | ترمینال متنی / VNC | وابسته به Termux + VNC | صفحه وب/VM + virtio-gpu (در دستگاه‌های منتخب مثل Pixel 10 Pro) | WebView / UI اندروید | UI بومی / SSH |
 | پروتکل‌های مدرن VT | Kitty Graphics، Kitty Keyboard، Synchronized Output، OSC 7/8/52/133، DECSLRM، CSI pixel reporting، SGR/colon params، APC parse/ignore (بدون رندر گرافیک Kitty) | پایه | وابسته به Termux | پایه | محدود | در PocketCode خط‌به‌خط | تمرکز روی SSH |
 | پشتیبانی از GUI لینوکس | ❌ ندارد | ✅ Termux:X11 + Zink/Turnip شتاب سخت‌افزاری | ✅ از طریق VNC | ✅ از طریق VNC | ✅ weston داخلی و میزکار XFCE/LXQt/MATE | ❌ ندارد | ❌ ندارد |
-| دسترسی به API دستگاه | پایه (فقط URL، کلیپ‌بورد، storage، wake-lock) | بسیار گسترده (Termux:API با بیش از ده‌ها دستور سیستمی) | محدود | وابسته به Termux | محدود (کنترل پورت، حافظه، رزولوشن، Keep awake) | فایل‌سیستم/IDE | مدیریت کلید/SFTP/Tailscale (در TermAI) |
-| مدیریت سشن در پس‌زمینه | فقط `PARTIAL_WAKE_LOCK` (بدون Foreground Service) | Foreground Service + نوتیفیکیشن + WakeLock + هشدار بهینه‌سازی باتری | سرویس پس‌زمینه | وابسته به Termux | تایمر Keep awake داخلی (در Android 17 تا ۱ روز) | استاندارد IDE | اتصال پایدار و Reconnect خودکار |
-| نوار کلیدهای اضافی و ورودی | ۱ ردیف ثابت ۱۱ کلیدی + Ctrl/Alt چسبان | قابل سفارشی‌سازی چندردیفه (`termux.properties`) + دکمه‌های Volume به‌عنوان Ctrl/Fn | کلیدهای پایه | وابسته به Termux | کیبورد سیستم | نوار کدنویسی IDE | نوار کلید اختصاصی SSH |
-| پشتیبانی از SSH / SFTP | فقط از طریق `apt-get install openssh-client` | `pkg install openssh` (CLI) | SSH داخلی برای اتصال به rootfs | وابسته به Termux | `sudo apt install ssh` | SFTP دوپنلی در PocketCode | هاست‌های ذخیره‌شده، Keystore، SFTP، Port Forwarding |
-| سازگاری با Play Store / صفحه ۱۶KB | `targetSdk=30`، بسته‌بندی proot/loader/talloc به‌صورت native lib و `zipalign -P 16` | نسخه رسمی F-Droid/GitHub با `targetSdk=28` + فورک جداگانه `termux-play-store` | عرضه در Play Store / F-Droid | عرضه در Play Store | داخلی سیستم‌عامل (Android 16/17) | عرضه در Play Store | عرضه در Google Play |
+| دسترسی به API دستگاه | گسترده (نوتیفیکیشن/Toast/اشتراک/SAF/RUN_COMMAND/Widget/Boot/تشخیص باتری/شبکه/کلیپ‌بورد/`darky` helper) | بسیار گسترده (Termux:API با بیش از ده‌ها دستور سیستمی) | محدود | وابسته به Termux | محدود (کنترل پورت، حافظه، رزولوشن، Keep awake) | فایل‌سیستم/IDE | مدیریت کلید/SFTP/Tailscale (در TermAI) |
+| مدیریت سشن در پس‌زمینه | Foreground Service + نوتیفیکیشن پایدار + WakeLock + تشخیص باتری/Phantom | Foreground Service + نوتیفیکیشن + WakeLock + هشدار بهینه‌سازی باتری | سرویس پس‌زمینه | وابسته به Termux | تایمر Keep awake داخلی (در Android 17 تا ۱ روز) | استاندارد IDE | اتصال پایدار و Reconnect خودکار |
+| نوار کلیدهای اضافی و ورودی | قابل سفارشی‌سازی چندردیفه (`keybar.properties`) + سه صفحهٔ پیش‌فرض شامل Shift/F7–F12/braces/colon + hold-repeat + دکمه‌های Volume به‌عنوان Ctrl/Alt + pinch zoom | قابل سفارشی‌سازی چندردیفه (`termux.properties`) + دکمه‌های Volume به‌عنوان Ctrl/Fn | کلیدهای پایه | وابسته به Termux | کیبورد سیستم | نوار کدنویسی IDE | نوار کلید اختصاصی SSH |
+| پشتیبانی از SSH / SFTP | CLI داخلی `darky ssh`/`sftp` (list/add/remove/import/command/connect) + manager داخلی؛ کلاینت OpenSSH از apt | `pkg install openssh` (CLI) | SSH داخلی برای اتصال به rootfs | وابسته به Termux | `sudo apt install ssh` | SFTP دوپنلی در PocketCode | هاست‌های ذخیره‌شده، Keystore، SFTP، Port Forwarding |
+| سازگاری با Play Store / صفحه ۱۶KB | `targetSdk=30`، بسته‌بندی proot/loader/talloc به‌صورت native lib و `zipalign -P 16 4` + بررسی خودکار ELF؛ GitHub Releases اصلی و متادیتای F-Droid آماده | نسخه رسمی F-Droid/GitHub با `targetSdk=28` + فورک جداگانه `termux-play-store` | عرضه در Play Store / F-Droid | عرضه در Play Store | داخلی سیستم‌عامل (Android 16/17) | عرضه در Play Store | عرضه در Google Play |
 | پشتیبانی بومی فارسی / RTL | ✅ UI فارسی کامل RTL + فونت Vazirmatn تعبیه‌شده | ❌ UI انگلیسی، نمایش پایه LTR | ❌ | ❌ | ❌ | محدود | ❌ |
 
 > **نکتهٔ مهم در مورد Termux (۲۰۲۶):** از سال ۲۰۲۶ دو خط انتشار مجزا در جریان است: مخزن اصلی (`termux/termux-app` روی F-Droid/GitHub با پشتیبانی کامل پلاگین‌ها و `v0.119.0-beta.x`) و فورک `termux-play-store` که برای تطبیق با سیاست‌های Google Play برخی ابزارهای Termux:API را مستقیماً داخل خود اپ گنجانده است. همچنین پروژهٔ JuiceSSH در دسامبر ۲۰۲۵ از Google Play حذف شده و کاربران بیشتری به سمت Termux و کلاینت‌های مدرن مثل ConnectBot، Termius و TermAI حرکت کرده‌اند.
@@ -67,7 +68,7 @@ Darky Android در چند حوزهٔ کلیدی پایه‌ریزی مهندسی
 
 ### ب) اکوسیستم API و ادغام با اندروید (الهام از Termux:API و پلاگین‌ها)
 
-- **گسترش هِلپر `/usr/local/bin/darky` فراتر از ۶ دستور فعلی به مجموعه‌ای کاربردی‌تر:**
+- **گسترش هِلپر `/usr/local/bin/darky` (که اکنون ۲۱ دستور/symlink دارد) با قابلیت‌های زیر:**
   - `darky-toast` و `darky-notification` (با پشتیبانی از `--id`، دکمه و حذف نوتیفیکیشن).
   - `darky-share` (ارسال فایل یا متن stdin با `Intent.ACTION_SEND` و FileProvider).
   - `darky-storage-get` (انتخاب فایل با system picker اندروید و تحویل در مهمان).
@@ -100,6 +101,8 @@ Darky Android در چند حوزهٔ کلیدی پایه‌ریزی مهندسی
 ---
 
 ## ۵. فهرست کامل باگ‌های پیدا شده در بررسی کد
+
+> **یادداشت تاریخی:** این بخش یافته‌های بررسی نسخهٔ v0.4.0 را ثبت می‌کند و نام فایل‌های ذکرشده (`android.rs`/`ui.rs`) مربوط به ساختار همان نسخه است. وضعیت رفع هر مورد در چک‌لیست بخش ۶ و مستندات فعلی (`README.md`، `DESIGN.md`) پیگیری می‌شود.
 
 ### 🔴 بحرانی (P0): از دست رفتن داده، کرش، امنیت انتشار
 
@@ -309,32 +312,32 @@ Darky Android در چند حوزهٔ کلیدی پایه‌ریزی مهندسی
 - [x] پیاده‌سازی تشخیص واقعی Light/Dark سیستم اندروید (`uiMode`) در `appearance.rs`. — `system_prefers_light()` از `Configuration.uiMode` می‌خواند (با polling دوره‌ای).
 - [x] بهینه‌سازی مصرف باتری: حذف تایمر ۴۵۰ms `poll_cwds` روی اندروید، توقف polling در پس‌زمینه، و جایگزینی polling ۵ ثانیه‌ای DNS با callback. — تایمرهای `next_cwd_poll`/`next_config_poll` روی اندروید کامپایل نمی‌شوند، `suspended_background` polling را متوقف می‌کند و `ConnectivityManager.registerDefaultNetworkCallback` + `uiMode` callback جای polling را گرفته‌اند.
 - [x] بهبود پروتکل سوکت `am.sock` به قاب‌بندی length-prefixed، محدودیت هم‌زمانی کلاینت‌ها، `ctrl_byte` کامل در `handle_ime_commit()` و رفع case-sensitivity در `url_allowed()`. — فریمینگ `DKY1` با سازگاری legacy، سقف فریم/صف و ۸ worker، و `ctrl_byte` با ارقام و `/` پیاده شده است.
-- [ ] بهبود `renderer.rs`: مسیر مستقیم بدون pass اضافهٔ offscreen در حالت opaque، افزودن `JetBrainsMono-BoldItalic`، fallback سبک برای Nerd Font/Emoji/CJK (یا استفاده از `/system/fonts`) و بررسی/رفع نمایش جملات فارسی چندکلمه‌ای (BiDi). — **جزئی:** مسیر opaque مستقیم به swapchain، fallback فونت‌های سیستم و BiDi انجام شده‌اند؛ فقط `JetBrainsMono-BoldItalic.otf` در assets نیست و بهینه‌سازی cache کلید `ShapedKey` انجام نشده است.
+- [x] بهبود `renderer.rs`: مسیر مستقیم بدون pass اضافهٔ offscreen در حالت opaque، افزودن `JetBrainsMono-BoldItalic`، fallback سبک برای Nerd Font/Emoji/CJK (یا استفاده از `/system/fonts`) و بررسی/رفع نمایش جملات فارسی چندکلمه‌ای (BiDi). — مسیر opaque مستقیم به swapchain، `JetBrainsMono-BoldItalic.otf` تعبیه‌شده، fallback محدود `/system/fonts` و BiDi پیاده شده‌اند؛ `ShapedHasher` (FNV-1a با اعتبارسنجی کامل کلید) جایگزین SipHash شد. بهینه‌سازی cache بر پایهٔ generation/dirty-row هنوز در P3 باز است.
 
 ### فاز ۳: قابلیت‌های کلیدی موبایل هم‌تراز با Termux (v0.6.0)
 
-- [ ] افزودن یک لایهٔ نازک Java/Kotlin (بدون Gradle، کامپایل با `javac` + `d8` در همان `build-android.sh`) برای:
+- [x] افزودن یک لایهٔ نازک Java (بدون Gradle، کامپایل با `javac` + `d8` در همان `build-android.sh`) برای:
   - [x] ForegroundService + نوتیفیکیشن پایدار با اکشن‌های Wake Lock و Exit. — `DarkyService` و `DarkyNotifications` پیاده شده‌اند.
   - [x] FileProvider/`darky-share` برای پشتیبانی امن از اشتراک‌گذاری و دستور `darky-share`. — `darky-share` فایل مهمان را به `cacheDir/shared/` با نام امن کپی و با `Intent.ACTION_SEND` از طریق content URI با authority `dev.darky.darky.fileprovider` به اشتراک می‌گذارد و `--text` را هم پوشش می‌دهد. `DarkyClipboardProvider` یک provider read-only برای clipboard PNG و فایل‌های cache/shared است (FileProvider کامل برای `file://` نیست) و `open_url` اندروید `file://` را عمداً رد می‌کند.
-  - [ ] DocumentsProvider (SAF) برای دسترسی فایل‌منیجرها و ادیتورهای اندروید به `/root`.
-  - [ ] BroadcastReceiver / Intent handling (`ACTION_SEND`، ویجت و اجرای اختیاری در Boot). — فقط Activity filter مربوط به `RUN_COMMAND` وجود دارد؛ دریافت inbound `ACTION_SEND`، receiverهایی برای `RUN_COMMAND`/widget/Boot پیاده‌سازی نشده‌اند.
+  - [x] DocumentsProvider (SAF) برای دسترسی فایل‌منیجرها و ادیتورهای اندروید به `/root`. — `DarkyDocumentsProvider` زیر authority `dev.darky.darky.documents` ریشهٔ `/root` مهمان (`filesDir()/home`) را با query/create/delete/rename/search و محافظت path traversal ارائه می‌دهد.
+  - [x] BroadcastReceiver / Intent handling (`ACTION_SEND`، ویجت و اجرای اختیاری در Boot). — `DarkyActivity` Intent `ACTION_SEND` را گرفته و فایل/متن را در `/root/Downloads` ذخیره و به Rust گزارش می‌کند؛ `DarkyCommandReceiver` (با اعتبارسنجی `PREF_RC_ENABLED`/`PREF_RC_TOKEN`)، `DarkyBootReceiver` (بر اساس `PREF_BOOT_ENABLED`) و `DarkyWidgetProvider` با layout/xml اضافه شده‌اند.
   - [x] `ConnectivityManager.registerDefaultNetworkCallback` و تغییر زندهٔ تم سیستم. — callback شبکه `nativeOnNetworkChanged` را صدا می‌زند و DNS مهمان را refresh می‌کند؛ `onConfigurationChanged` تغییر `uiMode` را به `nativeOnUiModeChanged` می‌دهد.
-  - [ ] راهنمای Battery Optimization / تشخیص Phantom Process Killer (`ApplicationExitInfo`). — **جزئی:** راهنمای متنی و دکمه‌های تنظیمات برنامه/توسعه‌دهنده هست، ولی `ApplicationExitInfo` استفاده نشده است.
-- [ ] بازطراحی نوار کلید (`draw_keybar`): پشتیبانی از ۲ ردیف / اسکرول افقی، کلیدهای `HOME`, `END`, `PGUP`, `PGDN`, `F1-F12`, `/`, `-`, `|`, `~`, `Shift`، تکرار کلید با نگه داشتن و فایل پیکربندی قابل ویرایش مشابه `termux.properties`. — **جزئی:** نوار کلید سه صفحه‌ای با swipe افقی و دکمهٔ `1/3` دارد؛ صفحه ۱ شامل `Esc`/`Ctrl`/`Alt`/`Tab`/arrows/`Copy`/`Paste`/`Kbd`، صفحه ۲ شامل `Home`/`End`/`PgUp`/`PgDn`/`Del`/`Ins`/`|`/`/`/`~`/`-`/`More` و صفحه ۳ شامل `F1-F6`/`Super`/`Hints`/`Zoom`/`Bcast`/`RO` است. `F7-F12`، `Shift`، `{`/`}`، `:`، hold-to-repeat و فایل config هنوز نیستند.
-- [ ] پشتیبانی از دکمه‌های صدا (VolDown = Ctrl, VolUp = modifier). — هیچ هندلری برای VolumeDown/VolumeUp نیست.
-- [ ] پیاده‌سازی Pinch-to-Zoom دو انگشتی و مدیریت لمس هم‌زمان چندانگشتی. — فقط touchهای تک‌انگشتی (scroll/select/mouse) وجود دارد.
-- [ ] باز کردن URL با لمس، افزودن دکمه‌های Share و Open URL به نوار شناور انتخاب، و افزودن دکمه‌های ↑/↓/× به Search Bar و × به Palette و مدیریت/اسکرول تب‌های زیاد + کنترل لمسی Split Panes. — **جزئی:** باز کردن URL با tap ساده، دکمه‌های Share/Open URL/Select Output در نوار انتخاب، Search `↑`/`↓`/`×` و کنترل لمسی split handles انجام شده‌اند؛ اما پالت دکمهٔ `×` ندارد، تب‌های اضافه فقط بریده می‌شوند (scroll/list ندارد) و hit-box بستن تب همچنان `17.0 * s` است.
+  - [x] راهنمای Battery Optimization / تشخیص Phantom Process Killer (`ApplicationExitInfo`). — `diagnosticsReport()` وضعیت Battery Optimization، Power Save، Phantom Process Monitor (API 31+) و `ApplicationExitInfo` (API 30+) را برمی‌گرداند؛ Settings دکمهٔ Diagnostics و باز کردن Battery Settings دارد.
+- [x] بازطراحی نوار کلید (`draw_keybar`): پشتیبانی از چند ردیف/اسکرول افقی، کلیدهای `HOME`, `END`, `PGUP`, `PGDN`, `F1-F12`, `/`, `-`, `|`, `~`, `Shift`، `{`/`}`, `:`، تکرار کلید با نگه داشتن و فایل پیکربندی قابل ویرایش مشابه `termux.properties`. — `app/keybar.rs` چیدمان سه‌صفحه‌ای پیش‌فرض (شامل `Shift`/`F1–F12`/braces/colon/backslash/کاراکترهای دلخواه)، پارس `keybar.properties`/`extra-keys`، ردیف ۱ تا ۴، اسکرول افقی یا swipe، تکرار با نگه‌داشتن (`65ms`) و برچسب‌های بومی Copy/Paste را پیاده می‌کند.
+- [x] پشتیبانی از دکمه‌های صدا (VolDown = Ctrl, VolUp = modifier). — `handle_key` روی Android دکمه‌های `AudioVolumeDown`/`AudioVolumeUp` را به toggle مادیفایرهای لمسی Ctrl/Alt نگاشت می‌کند.
+- [x] پیاده‌سازی Pinch-to-Zoom دو انگشتی و مدیریت لمس هم‌زمان چندانگشتی. — `touches: Vec<TouchContact>` انگشتان فعال را دنبال می‌کند؛ انگشت دوم gesture اولیه را لغو و `PinchState` را برای تغییر زندهٔ font size (محدودهٔ `10..22`) فعال می‌کند و release دوباره pinch را به‌روزرسانی می‌کند.
+- [x] باز کردن URL با لمس، افزودن دکمه‌های Share و Open URL به نوار شناور انتخاب، و افزودن دکمه‌های ↑/↓/× به Search Bar و × به Palette و مدیریت/اسکرول تب‌های زیاد + کنترل لمسی Split Panes. — باز کردن URL با tap، دکمه‌های Share/Open URL/Select Output در نوار انتخاب، Search `↑`/`↓`/`×`، دکمهٔ `×` در palette (`PaletteClose`)، دکمهٔ overflow/list اسکرول‌پذیر تب‌ها با `tab_list_title`، hit-box بستن تب `28dp` و کنترل لمسی split handles پیاده شده‌اند.
 - [x] توسعهٔ هِلپر `darky`: افزودن `toast`, `notification`, `share`, `storage-get`, `battery-status`, `media-scan`, `dialog`. — همه اضافه شده‌اند به‌همراه `notification-cancel`, `network-info`, `vibrate`, `reload-settings`, `rc-intent-*` و symlinkهای هم‌خوان (۲۱ مورد)؛ پارسرهای مشترک در `helper_proto.rs` هستند و symlinkها هنگام نصب و `UpToDate` refresh می‌شوند.
 - [x] بومی‌سازی کامل رشته‌های مخصوص موبایل در `i18n.rs` و پنهان کردن گزینه‌های بی‌اثر (Surface/Opacity تا زمان پشتیبانی از تصویر/شفافیت واقعی). — رشته‌های راهنمای اندروید EN/FA هستند و شفافیت/پس‌زمینه اکنون پیاده‌سازی شده است.
-- [ ] مدیریت/پشتیبان‌گیری/بازنشانی Debian rootfs و نصب فایل terminfo اختصاصی `darky`. — **جزئی:** reset دو مرحله‌ای rootfs پیاده‌سازی شده است؛ backup/restore، نمایش حجم مصرفی دیسک و نصب فایل terminfo اختصاصی `darky` انجام نشده‌اند.
+- [x] مدیریت/پشتیبان‌گیری/بازنشانی Debian rootfs و نصب فایل terminfo اختصاصی `darky`. — reset دو مرحله‌ای، backup zip با حفظ symlink/permission/mode و حذف مسیرهای volatile، restore مبتنی بر marker در setup بعدی، نمایش حجم مصرفی دیسک و نصب terminfo (`darky`, `darky-256color`, `darky-truecolor`) پیاده شده‌اند؛ کارهای سنگین روی ترد پس‌زمینه با polling UI اجرا می‌شوند و helperهای خالص در `rootfs_util.rs` تست واحد دارند.
 
 ### فاز ۴: قابلیت‌های پیشرفته و مزیت رقابتی بلندمدت (v0.7+)
 
 - [x] پشتیبانی از `o=z` (zlib)، `t=f`/`t=t` و حذف دامنه‌ای در Kitty Graphics + ارزیابی پشتیبانی اختیاری از Sixel. — در فاز ۲/۳ Handoff تکمیل شده است.
-- [ ] افزودن `darky` CLI مدیریت SSH/SFTP یا بوکمارک هاست‌ها (الهام از ConnectBot/TermAI).
-- [ ] بررسی بکند اختیاری اتصال به Debian VM بومی اندروید (AVF) روی دستگاه‌های دارای پشتیبانی در Android 16/17.
-- [ ] بررسی یکپارچه‌سازی با Termux:X11 یا سرور نمایشی Wayland/X11/VNC برای اجرای اپ‌های گرافیکی Debian.
-- [ ] راه‌اندازی استراتژی انتشار دوگانه (نسخهٔ F-Droid/GitHub و در صورت نیاز به Google Play، ادامهٔ پشتیبانی از API 36/W^X). — **جزئی:** هشدار `targetSdk` اندروید ۱۶ با ارتقا به `targetSdk=30` و بسته‌بندی proot/loader/talloc در `nativeLibraryDir` رفع شد و workflow انتشار GitHub وجود دارد؛ متادیتای F-Droid و ارزیابی Google Play انجام نشده است.
+- [x] افزودن `darky` CLI مدیریت SSH/SFTP یا بوکمارک هاست‌ها (الهام از ConnectBot/TermAI). — `cli.rs`/`run_cli()` دستورهای `list`, `add`, `remove`, `import`, `command` و `connect` را برای `darky ssh` و `darky sftp` ارائه می‌دهد، با `SshHost.sftp` سازگار با serde و تست‌های واحد offline؛ در نبود subcommand اجرای دسکتاپ مثل قبل ادامه می‌یابد.
+- [x] بررسی بکند اختیاری اتصال به Debian VM بومی اندروید (AVF) روی دستگاه‌های دارای پشتیبانی در Android 16/17. — ارزیابی و مسیر آینده در بخش ۸ و `packaging/RELEASE.md` مستند شد؛ بک‌اند VM در این نسخه بسته‌بندی نمی‌شود و proot پیش‌فرض می‌ماند.
+- [x] بررسی یکپارچه‌سازی با Termux:X11 یا سرور نمایشی Wayland/X11/VNC برای اجرای اپ‌های گرافیکی Debian. — ارزیابی و گزینه‌های اختیاری در بخش ۸ و `packaging/RELEASE.md` مستند شد؛ هیچ display server در APK تعبیه نشده است.
+- [x] راه‌اندازی استراتژی انتشار دوگانه (نسخهٔ F-Droid/GitHub و در صورت نیاز به Google Play، ادامهٔ پشتیبانی از API 36/W^X). — `packaging/RELEASE.md` کانال اصلی GitHub Releases، متادیتای F-Droid (`packaging/fdroid/metadata/dev.darky.darky.yml`) و موانع/چک‌لیست Google Play (از جمله `targetSdk=30` و سیاست‌های storage/foreground service) را ثبت می‌کند؛ انتشار GitHub موجود است و ارسال به F-Droid/Play نیاز به تأیید و اقدام بیرونی دارد.
 
 ### چک‌لیست فازهای Handoff (برنامهٔ اصلی پیاده‌سازی)
 
@@ -344,8 +347,8 @@ Darky Android در چند حوزهٔ کلیدی پایه‌ریزی مهندسی
 - [x] **فاز ۶ Handoff:** profiles/OSC 50، broadcast input، monitors، read-only/tab colors/flow-control. — `apply_profile_change`، broadcast input، activity/finish/silence monitorها، read-only، tab colors و `Ctrl+S`/`Ctrl+Q` پیاده شده‌اند.
 - [x] **فاز ۷ Handoff:** pane zoom/swap/rotate/equalize، block selection/word_chars، hints/long-press، search/export. — همه در کد موجودند.
 - [x] **فاز ۸ Handoff:** quick commands/SSH manager، unicode/emoji picker. — quick commands/snippets، SSH host manager با `open_ssh_host()` و unicode/emoji picker با `resolve_glyph()` پیاده شده‌اند.
-- [x] **فاز ۹ Handoff:** remote control protocol، Android share/pick/ZModem/OSC 22/10t، keybar. — ZModem bridge، OSC 22 pointer shapes، CSI 10t/11t، remote-control Intent، share/pick و keybar سه‌صفحه‌ای پیاده شده‌اند؛ شخصی‌سازی/hold-repeat keybar ذیل مورد 323 پیگیری می‌شود.
-- [x] **فاز ۱۰ Handoff:** چک‌لیست نهایی regression/verification. — تست‌های نهایی offline در ۲۵ دسامبر ۲۰۲۶ موفق بودند: `cargo test --offline --workspace` (۲۵۹ تست)، `cargo check --offline --workspace --target aarch64-linux-android`، کامپایل Java با `javac -source 8 -target 8`، `bash -n`/`py_compile` و بررسی syntax هِلپر C با `cc -Wall -Wextra -Werror`.
+- [x] **فاز ۹ Handoff:** remote control protocol، Android share/pick/ZModem/OSC 22/10t، keybar. — ZModem bridge، OSC 22 pointer shapes، CSI 10t/11t، remote-control Intent، share/pick، keybar سه‌صفحه‌ای و شخصی‌سازی/hold-repeat/config keybar (صفحهٔ ۳ و `keybar.properties`) پیاده شده‌اند.
+- [x] **فاز ۱۰ Handoff:** چک‌لیست نهایی regression/verification. — تست‌های نهایی offline در ۲۵ دسامبر ۲۰۲۶ موفق بودند: `cargo test --offline --workspace` (۲۷۰ تست)، `cargo check --offline --workspace --target aarch64-linux-android`، کامپایل Java با `javac -source 8 -target 8`، اعتبارسنجی `aapt2` برای manifest/resources، `bash -n`/`py_compile` و بررسی syntax هِلپر C با `cc -Wall -Wextra -Werror`.
 
 ---
 
@@ -361,6 +364,36 @@ Darky Android در چند حوزهٔ کلیدی پایه‌ریزی مهندسی
 1. حذف/اصلاح `PROOT_NO_SECCOMP=1`
 2. اصلاح باگ `remove_dir_all` روی `~/storage` و lifecycle (`suspended()` + بستن آخرین تب)
 3. افزودن ForegroundService و بازطراحی نوار کلید لمسی (extra-keys) + دکمه‌های Volume
+
+---
+
+## ۸. ارزیابی بک‌اند AVF و گزینه‌های نمایش گرافیکی
+
+> این ارزیابی در `packaging/RELEASE.md` نیز خلاصه شده و هیچ‌کدام از این گزینه‌ها در APK فعلی بسته‌بندی نمی‌شوند؛ proot همچنان مسیر پیش‌فرض و پشتیبانی‌شده است.
+
+### الف) Debian VM بومی اندروید با AVF (Android 16/17)
+
+- **فرصت:** روی دستگاه‌هایی که Android 16/17 با پشتیبانی مجازی‌سازی سخت‌افزاری (`ro.virtualization.supported=true`، معمولاً پرچم‌دار در Pixel نسل جدید) اجرا می‌کنند، AVF می‌تواند یک VM واقعی Debian را با کرنل جدا و نزدیک به سرعت بومی اجرا کند و محدودیت‌های ptrace/proot (از جمله Phantom Process Killer و سربار syscall) را دور بزند.
+- **محدودیت‌ها:** پوشش دستگاه‌ها محدود است؛ مدیریت تصویر VM، تخصیص حافظه/CPU، شبکه، virtio-gpu/صفحه‌نمایش و توزیع payload حجم زیادی می‌خواهد و منطق فعلی bind mountهای Android (`/sdcard`, `nativeLibraryDir`, `/run/darky/am.sock`) و helper داخل proot مستقیماً منتقل نمی‌شود.
+- **تصمیم و مسیر آینده:** بک‌اند AVF در این نسخه پیاده نمی‌شود. در صورت ادامه، به‌صورت یک گزینهٔ اختیاری/تجربی جدا از proot با تشخیص `ro.virtualization.supported` و احتمالاً پل SSH/سوکت به UI موجود بررسی شود؛ کاربران فعلی بدون تغییر مسیر proot می‌مانند.
+
+### ب) Termux:X11، Wayland یا VNC برای اپ‌های گرافیکی Debian
+
+- **وضعیت فعلی:** Darky هیچ سرور نمایشی (X11/Wayland/VNC) را در APK تعبیه نمی‌کند و تمرکز روی ترمینال است؛ اجرای GUI دبیانی از طریق `apt` و ابزارهای بیرونی ممکن است اما پشتیبانی رسمی نیست.
+- **گزینه‌ها:** (۱) اتصال به VNC/SFTP بیرونی یا سرور VNC نصب‌شده داخل مهمان با کلاینت جدا؛ (۲) بسته/رابطهٔ اختیاری با Termux:X11 یا سرور Wayland (weston) در صورت اجازهٔ معماری Android و کتابخانه‌های گرافیکی GLES؛ (۳) خروجی `TERMUX_X11`-مانند فقط به‌عنوان مسیر مستندشده برای کاربران پیشرفته.
+- **تصمیم:** فعلاً فقط در سطح مستندات/ارزیابی نگه داشته می‌شود تا هزینهٔ حجم APK، سازگاری گرافیکی و نگهداری افزوده نشود؛ اگر اضافه شد باید اختیاری و جدا از مسیر پایدار ترمینال باشد.
+
+## ۹. استراتژی انتشار، F-Droid و ارزیابی Google Play
+
+جزئیات عملیاتی در `packaging/RELEASE.md` و متادیتای آماده در `packaging/fdroid/metadata/dev.darky.darky.yml` قرار دارد.
+
+| کانال | وضعیت | نکات کلیدی |
+|---|---|---|
+| GitHub Releases + APK مستقیم | **اصلی و فعال** | `android-release.yml` برای `arm64-v8a` و `x86_64` APK امضاشده می‌سازد، `zipalign -c 4`/`apksigner verify`/`aapt2 dump badging` را چک می‌کند و `SHA256SUMS` منتشر می‌کند؛ بدون secret امضا روی تگ خطا می‌دهد. |
+| F-Droid | **متادیتای آماده؛ ارسال/بیلد سرور باقی** | پروژه Gradle ندارد؛ `build-android.sh` بیلد Rust/Java/rootfs را دستی اجرا می‌کند و staging مهمان به cache/شبکه یا `qemu-aarch64-static` برای arm64 نیاز دارد. قبل از ارسال باید بیلد آفلاین/بازتولیدپذیر روی buildserver حل و `Builds` به‌روز شود. |
+| Google Play | **به تعویق افتاده** | `targetSdk=30` پایین‌تر از الزام ۲۰۲۶ (API 35/36) است؛ `MANAGE_EXTERNAL_STORAGE` و `foregroundServiceType="specialUse"` نیاز به توجیه/بازبینی سیاست دارند. پیش از انتشار باید `targetSdk` ارتقا و روی Android 15/16+ تست شود؛ `/sdcard` bind فعلی هنوز به دسترسی گسترده وابسته است. |
+
+**نکات فنی که از قبل رعایت شده‌اند:** تراز ۱۶ KB همهٔ ELFها (`PT_LOAD >= 0x4000`)، بسته‌بندی proot/loader/talloc/talloc در `nativeLibraryDir` با `extractNativeLibs="true"`، ذخیرهٔ فشرده‌نشدهٔ native libs و guest archives، امضای صریح release، عدم بارگذاری کد از دادهٔ نوشتنی، و اطلاعیه‌های MIT/GPL/LGPL در `NOTICE.txt`/`THIRD_PARTY_NOTICES.txt`. برای Play هنوز Privacy Policy/Data Safety و برای F-Droid تأیید بیلد آفلاین/تکرارپذیر لازم است.
 
 ---
 

@@ -47,6 +47,7 @@ static APP: RwLock<Option<AndroidApp>> = RwLock::new(None);
 static ANDROID_GUEST_PATHS: RwLock<Option<AndroidGuestPaths>> = RwLock::new(None);
 static NOTIFICATION_PROXY: RwLock<Option<winit::event_loop::EventLoopProxy>> = RwLock::new(None);
 static NOTIFICATION_CLICKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static SHARED_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PICK_RESULT: Mutex<Option<mpsc::Sender<Option<String>>>> = Mutex::new(None);
 static PICK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STORAGE_ACCESS_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -79,6 +80,16 @@ static GUEST_SETUP: Mutex<GuestSetupState> = Mutex::new(GuestSetupState {
 static GUEST_SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
 static GUEST_SETUP_CANCEL: AtomicBool = AtomicBool::new(false);
 static GUEST_SETUP_THREAD: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
+
+pub(crate) const ROOTFS_BACKUP_FILE: &str = "darky-rootfs-backup.zip";
+static ROOTFS_TASK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ROOTFS_TASK_RESULT: Mutex<Option<RootfsTaskOutcome>> = Mutex::new(None);
+
+#[derive(Clone, Debug)]
+pub(crate) enum RootfsTaskOutcome {
+    Backup(Result<u64, String>),
+    Usage(Result<u64, String>),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestSetupView {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::rootfs_util::{format_storage_size, is_volatile_rootfs_path, rootfs_disk_usage};
 
 pub fn guest_setup_view() -> GuestSetupView {
     match GUEST_SETUP.lock() {
@@ -143,6 +144,7 @@ pub(crate) fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
         let _ = fs::remove_file(&ready_marker);
         let _ = fs::remove_file(&fail_marker);
         let _ = fs::remove_file(&reset_marker);
+        let _ = fs::remove_file(base.join(".darky-restore-requested"));
         let _ = fs::create_dir_all(&rootfs_staging);
     }
 
@@ -393,7 +395,189 @@ pub(crate) fn safe_zip_symlink_target(relative: &Path, target: &Path) -> bool {
     true
 }
 
-pub(crate) fn extract_zip<F>(archive_path: &Path, dest: &Path, mut on_progress: F) -> Result<(), String>
+const DARKY_TERMINFO: [(&str, &[u8]); 3] = [
+    ("darky", include_bytes!("../../../../assets/terminfo/darky")),
+    (
+        "darky-256color",
+        include_bytes!("../../../../assets/terminfo/darky-256color"),
+    ),
+    (
+        "darky-truecolor",
+        include_bytes!("../../../../assets/terminfo/darky-truecolor"),
+    ),
+];
+
+fn write_guest_binary(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("darky-file");
+    let sequence = ATOMIC_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.darky-tmp-{}-{sequence}",
+        std::process::id()
+    ));
+    let result = (|| -> Result<(), String> {
+        fs::write(&tmp, content)
+            .map_err(|err| format!("could not write {}: {err}", path.display()))?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
+            .map_err(|err| format!("could not chmod {}: {err}", path.display()))?;
+        fs::rename(&tmp, path)
+            .map_err(|err| format!("could not replace {}: {err}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Install the bundled `darky`, `darky-256color` and `darky-truecolor`
+/// terminfo entries into the guest so `TERM=darky-256color` works offline.
+pub(crate) fn install_darky_terminfo(rootfs: &Path) -> Result<(), String> {
+    let dir = rootfs.join("usr/share/terminfo/d");
+    fs::create_dir_all(&dir)
+        .map_err(|err| format!("could not create {}: {err}", dir.display()))?;
+    for (name, bytes) in DARKY_TERMINFO {
+        write_guest_binary(&dir.join(name), bytes, 0o644)?;
+    }
+    Ok(())
+}
+
+fn add_rootfs_directory(
+    zip: &mut zip::ZipWriter<File>,
+    root: &Path,
+    relative: &Path,
+) -> Result<(), String> {
+    let directory = root.join(relative);
+    let mut entries = fs::read_dir(&directory)
+        .map_err(|err| format!("could not read {}: {err}", directory.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("could not list {}: {err}", directory.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let child_rel = relative.join(entry.file_name());
+        if is_volatile_rootfs_path(&child_rel) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|err| format!("could not inspect {}: {err}", path.display()))?;
+        let name = child_rel.to_string_lossy().replace('\\', "/");
+        let mode = metadata.permissions().mode() & 0o777;
+        if metadata.file_type().is_symlink() {
+            let target = fs::read_link(&path)
+                .map_err(|err| format!("could not read symlink {}: {err}", path.display()))?;
+            let options = zip::write::SimpleFileOptions::default().unix_permissions(0o777);
+            zip.add_symlink(&name, target.to_string_lossy(), options)
+                .map_err(|err| format!("could not archive symlink {name}: {err}"))?;
+        } else if metadata.is_dir() {
+            let options = zip::write::SimpleFileOptions::default().unix_permissions(mode);
+            zip.add_directory(format!("{name}/"), options)
+                .map_err(|err| format!("could not archive directory {name}: {err}"))?;
+            add_rootfs_directory(zip, root, &child_rel)?;
+        } else if metadata.is_file() {
+            let options = zip::write::SimpleFileOptions::default().unix_permissions(mode);
+            zip.start_file(name.clone(), options)
+                .map_err(|err| format!("could not archive {name}: {err}"))?;
+            let mut source = File::open(&path)
+                .map_err(|err| format!("could not open {}: {err}", path.display()))?;
+            std::io::copy(&mut source, zip)
+                .map_err(|err| format!("could not read {}: {err}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Archive the Debian rootfs while excluding bind-mounted/volatile paths.
+/// Symlinks and Unix permission bits are stored in the zip entries.
+pub(crate) fn backup_guest_rootfs(paths: &AndroidGuestPaths) -> Result<u64, String> {
+    if !paths.rootfs.join("etc/debian_version").is_file() {
+        return Err("Debian rootfs is not installed yet".to_string());
+    }
+    let backup = paths.base.join(ROOTFS_BACKUP_FILE);
+    let tmp = paths
+        .base
+        .join(format!(".darky-rootfs-backup-{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let file = File::create(&tmp)
+        .map_err(|err| format!("could not create backup archive: {err}"))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let result = (|| -> Result<(), String> {
+        add_rootfs_directory(&mut zip, &paths.rootfs, Path::new(""))?;
+        zip.finish()
+            .map_err(|err| format!("could not finish backup archive: {err}"))?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        fs::rename(&tmp, &backup)
+            .map_err(|err| format!("could not install backup archive: {err}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
+    rootfs_disk_usage(&paths.rootfs)
+}
+
+pub(crate) fn rootfs_backup_exists(paths: &AndroidGuestPaths) -> bool {
+    paths.base.join(ROOTFS_BACKUP_FILE).is_file()
+}
+
+fn swap_rootfs_only(paths: &AndroidGuestPaths) -> Result<(), String> {
+    let old_rootfs = paths.base.join("rootfs-old");
+    let _ = fs::remove_dir_all(&old_rootfs);
+    if paths.rootfs.exists() {
+        fs::rename(&paths.rootfs, &old_rootfs)
+            .map_err(|err| format!("could not move old rootfs aside: {err}"))?;
+    }
+    if let Err(err) = fs::rename(&paths.rootfs_staging, &paths.rootfs) {
+        if old_rootfs.exists() && !paths.rootfs.exists() {
+            let _ = fs::rename(&old_rootfs, &paths.rootfs);
+        }
+        return Err(format!("could not install restored rootfs: {err}"));
+    }
+    let _ = fs::remove_dir_all(&old_rootfs);
+    Ok(())
+}
+
+fn restore_guest_rootfs(
+    paths: &AndroidGuestPaths,
+    archive: &Path,
+    version: &str,
+) -> Result<(), String> {
+    let _ = fs::remove_dir_all(&paths.rootfs_staging);
+    fs::create_dir_all(&paths.rootfs_staging)
+        .map_err(|err| format!("could not create restore staging directory: {err}"))?;
+    let result = (|| -> Result<(), String> {
+        set_guest_setup_progress(0.08);
+        extract_rootfs_backup_zip(archive, &paths.rootfs_staging, |frac| {
+            set_guest_setup_progress(0.08 + frac * 0.65);
+        })?;
+        apply_runtime_overrides(
+            &paths.rootfs_staging,
+            Some(&paths.host_runtime),
+            version,
+        )?;
+        set_guest_setup_progress(0.80);
+        swap_rootfs_only(paths)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&paths.rootfs_staging);
+    }
+    result
+}
+
+fn extract_archive_zip<F>(
+    archive_path: &Path,
+    dest: &Path,
+    preserve_modes: bool,
+    mut on_progress: F,
+) -> Result<(), String>
 where
     F: FnMut(f32),
 {
@@ -402,6 +586,9 @@ where
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|err| format!("invalid zip {}: {err}", archive_path.display()))?;
     let total = archive.len().max(1);
+    // Directory permissions are restored after extraction so a read-only
+    // directory does not block extracting its children.
+    let mut directory_modes: Vec<(PathBuf, u32)> = Vec::new();
     for index in 0..archive.len() {
         if guest_setup_cancelled() {
             return Err("guest setup cancelled".to_string());
@@ -455,10 +642,17 @@ where
                     ))
                 }
             }
-            let _ = fs::set_permissions(
-                &target,
-                fs::Permissions::from_mode(sanitize_dir_mode(mode)),
-            );
+            if preserve_modes {
+                // Keep owner access while extracting; restore the exact
+                // archived mode once all entries are written.
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o700));
+                directory_modes.push((target, mode & 0o777));
+            } else {
+                let _ = fs::set_permissions(
+                    &target,
+                    fs::Permissions::from_mode(sanitize_dir_mode(mode)),
+                );
+            }
             continue;
         }
         ensure_zip_parent(dest, &relative)?;
@@ -493,20 +687,56 @@ where
             .map_err(|err| format!("could not create {}: {err}", target.display()))?;
         std::io::copy(&mut entry, &mut out)
             .map_err(|err| format!("could not extract {}: {err}", target.display()))?;
-        let executable = mode & 0o111 != 0
-            || clean_name.starts_with("bin/")
-            || clean_name.starts_with("libexec/")
-            || clean_name.starts_with("lib/apt/apt-helper")
-            || clean_name.starts_with("lib/apt/methods");
-        let permissions = if executable {
-            fs::Permissions::from_mode((mode & 0o755) | 0o700)
+        let permissions = if preserve_modes {
+            fs::Permissions::from_mode(mode & 0o777)
         } else {
-            encode_mode(mode)
+            let executable = mode & 0o111 != 0
+                || clean_name.starts_with("bin/")
+                || clean_name.starts_with("libexec/")
+                || clean_name.starts_with("lib/apt/apt-helper")
+                || clean_name.starts_with("lib/apt/methods");
+            if executable {
+                fs::Permissions::from_mode((mode & 0o755) | 0o700)
+            } else {
+                encode_mode(mode)
+            }
         };
         fs::set_permissions(&target, permissions)
             .map_err(|err| format!("could not chmod {}: {err}", target.display()))?;
     }
+    if preserve_modes {
+        directory_modes.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+        for (path, mode) in directory_modes {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+                .map_err(|err| format!("could not chmod {}: {err}", path.display()))?;
+        }
+    }
     Ok(())
+}
+
+pub(crate) fn extract_zip<F>(
+    archive_path: &Path,
+    dest: &Path,
+    on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(f32),
+{
+    extract_archive_zip(archive_path, dest, false, on_progress)
+}
+
+/// Extract a user rootfs backup preserving the archived Unix mode bits and
+/// symlinks. The archive is still checked for unsafe paths and symlink
+/// escape just like the bundled rootfs archive.
+fn extract_rootfs_backup_zip<F>(
+    archive_path: &Path,
+    dest: &Path,
+    on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(f32),
+{
+    extract_archive_zip(archive_path, dest, true, on_progress)
 }
 
 pub(crate) fn write_guest_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
@@ -611,6 +841,7 @@ pub(crate) fn apply_runtime_overrides(
         "data/user/0/dev.darky.darky",
         "usr/local/bin",
         "usr/local/sbin",
+        "usr/share/terminfo/d",
         "etc/darky",
         "etc/profile.d",
         "etc/zsh/zshrc.d",
@@ -700,6 +931,7 @@ pub(crate) fn apply_runtime_overrides(
     }
     let _ = fs::set_permissions(&helper, fs::Permissions::from_mode(0o755));
     ensure_helper_symlinks(staging)?;
+    install_darky_terminfo(staging)?;
 
     write_guest_file(
         &staging.join("etc/darky/rootfs-version"),
@@ -831,10 +1063,40 @@ pub(crate) fn extract_android_assets(
     if guest_setup_cancelled() {
         return Err("guest setup cancelled".to_string());
     }
+    let restore_marker = paths.base.join(".darky-restore-requested");
+    if restore_marker.is_file() {
+        let backup = paths.base.join(ROOTFS_BACKUP_FILE);
+        if backup.is_file() {
+            log::info!("restoring Android guest rootfs from {}", backup.display());
+            match restore_guest_rootfs(paths, &backup, &version) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&restore_marker);
+                    seed_guest_home(paths);
+                    let _ = write_guest_network_config(paths);
+                    configure_guest_fastfetch();
+                    if guest_setup_cancelled() {
+                        return Err("guest setup cancelled".to_string());
+                    }
+                    set_guest_setup_progress(0.98);
+                    fs::write(&paths.ready_marker, "ready\n")
+                        .map_err(|err| format!("could not write ready marker: {err}"))?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    log::warn!("could not restore Android guest rootfs backup: {err}");
+                    let _ = fs::remove_file(&restore_marker);
+                }
+            }
+        } else {
+            log::warn!("restore requested but no rootfs backup exists");
+            let _ = fs::remove_file(&restore_marker);
+        }
+    }
     let action = guest_update_action(rootfs_ready, runtime_ready, version_matches);
     set_guest_setup_progress(0.05);
     if action == GuestUpdate::UpToDate {
         ensure_helper_symlinks(&paths.rootfs)?;
+        install_darky_terminfo(&paths.rootfs)?;
         seed_guest_home(paths);
         let _ = write_guest_network_config(paths);
         let _ = fs::write(&paths.ready_marker, "ready\n");
@@ -1268,4 +1530,109 @@ pub fn request_guest_reset() -> bool {
             false
         }
     }
+}
+
+/// Start an explicit rootfs restore on the next setup/launch. The restore
+/// itself runs on the background guest-setup thread before extraction.
+pub fn request_guest_restore() -> bool {
+    let Some(paths) = ANDROID_GUEST_PATHS
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().cloned())
+    else {
+        return false;
+    };
+    if !rootfs_backup_exists(&paths) {
+        return false;
+    }
+    write_atomic_file(&paths.base.join(".darky-restore-requested"), "restore\n", 0o600).is_ok()
+}
+
+fn finish_rootfs_task(outcome: RootfsTaskOutcome) {
+    if let Ok(mut slot) = ROOTFS_TASK_RESULT.lock() {
+        *slot = Some(outcome);
+    }
+    ROOTFS_TASK_ACTIVE.store(false, Ordering::SeqCst);
+    wake_event_loop();
+}
+
+/// Archive the guest rootfs on a worker thread for the Settings UI.
+pub fn start_rootfs_backup() -> bool {
+    if ROOTFS_TASK_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    let Some(paths) = ANDROID_GUEST_PATHS
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().cloned())
+    else {
+        ROOTFS_TASK_ACTIVE.store(false, Ordering::SeqCst);
+        return false;
+    };
+    let spawn = thread::Builder::new()
+        .name("darky-rootfs-backup".into())
+        .spawn(move || {
+            let outcome = backup_guest_rootfs(&paths);
+            finish_rootfs_task(RootfsTaskOutcome::Backup(outcome));
+        });
+    if spawn.is_err() {
+        ROOTFS_TASK_ACTIVE.store(false, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// Measure rootfs disk usage without following symlinks on a worker thread.
+pub fn start_rootfs_usage() -> bool {
+    if ROOTFS_TASK_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    let Some(paths) = ANDROID_GUEST_PATHS
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().cloned())
+    else {
+        ROOTFS_TASK_ACTIVE.store(false, Ordering::SeqCst);
+        return false;
+    };
+    let spawn = thread::Builder::new()
+        .name("darky-rootfs-usage".into())
+        .spawn(move || {
+            let outcome = rootfs_disk_usage(&paths.rootfs);
+            finish_rootfs_task(RootfsTaskOutcome::Usage(outcome));
+        });
+    if spawn.is_err() {
+        ROOTFS_TASK_ACTIVE.store(false, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+pub fn poll_rootfs_task() -> Option<RootfsTaskOutcome> {
+    ROOTFS_TASK_RESULT
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
+pub fn rootfs_task_running() -> bool {
+    ROOTFS_TASK_ACTIVE.load(Ordering::SeqCst)
+}
+
+pub fn rootfs_backup_available() -> bool {
+    ANDROID_GUEST_PATHS
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(rootfs_backup_exists))
+        .unwrap_or(false)
+}
+
+pub fn format_rootfs_size(bytes: u64) -> String {
+    format_storage_size(bytes)
 }

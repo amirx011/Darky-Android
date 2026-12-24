@@ -810,6 +810,34 @@ impl<'a> FrameBuilder<'a> {
             false,
             clip,
         );
+        let palette_close = Rect::new(
+            x + w - pad - 28.0 * s,
+            y + 8.0 * s,
+            28.0 * s,
+            28.0 * s,
+        );
+        let palette_close_hover = self.hovered(&palette_close);
+        if palette_close_hover {
+            self.rounded(
+                palette_close.x,
+                palette_close.y,
+                palette_close.w,
+                palette_close.h,
+                6.0 * s,
+                col(self.colors.accent, 0.2),
+            );
+        }
+        self.text_aligned(
+            palette_close,
+            "×",
+            15.0 * s,
+            col(self.colors.fg, 0.9),
+            FontFamily::Ui,
+            false,
+            Align::Center,
+            None,
+        );
+        self.register(palette_close, HitAction::PaletteClose, None);
         let divider_y = y + 50.0 * s;
         self.quad(
             x + pad,

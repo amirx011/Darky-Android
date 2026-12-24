@@ -12,9 +12,7 @@ use glyphon::{
     Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight,
     Wrap,
 };
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent,
@@ -396,6 +394,62 @@ fn glyphon_color(color: [f32; 4]) -> Color {
     )
 }
 
+/// Fast non-cryptographic FNV-1a hasher used by the shaped-text cache. The
+/// cache key is content-addressed and every hash hit is verified against the
+/// full `ShapedKey`, so SipHash's collision resistance is unnecessary here and
+/// this keeps per-frame cache lookups cheap on mobile CPUs.
+struct ShapedHasher(u64);
+
+impl ShapedHasher {
+    #[inline]
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        for &byte in bytes {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.write_bytes(&[value]);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_bytes(&(value as u64).to_le_bytes());
+    }
+
+    #[inline]
+    fn write_str(&mut self, value: &str) {
+        self.write_usize(value.len());
+        self.write_bytes(value.as_bytes());
+    }
+
+    #[inline]
+    fn finish(self) -> u64 {
+        // Mix the high bits down so small tables don't suffer clustering on
+        // keys that share prefixes (very common for aligned UI labels).
+        let mut hash = self.0;
+        hash ^= hash >> 33;
+        hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        hash ^= hash >> 33;
+        hash
+    }
+}
+
 fn shaped_key_hash(
     item: &TextItem,
     family: &str,
@@ -403,17 +457,24 @@ fn shaped_key_hash(
     line_height: f32,
     width: Option<f32>,
 ) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    family.hash(&mut hasher);
-    font_size.to_bits().hash(&mut hasher);
-    line_height.to_bits().hash(&mut hasher);
-    width.map(f32::to_bits).hash(&mut hasher);
-    item.spans.len().hash(&mut hasher);
+    let mut hasher = ShapedHasher::new();
+    hasher.write_str(family);
+    hasher.write_u32(font_size.to_bits());
+    hasher.write_u32(line_height.to_bits());
+    match width {
+        Some(w) => {
+            hasher.write_u8(1);
+            hasher.write_u32(w.to_bits());
+        }
+        None => hasher.write_u8(0),
+    }
+    hasher.write_usize(item.spans.len());
     for span in &item.spans {
-        span.text.hash(&mut hasher);
-        span.color.map(f32::to_bits).hash(&mut hasher);
-        span.bold.hash(&mut hasher);
-        span.italic.hash(&mut hasher);
+        hasher.write_str(&span.text);
+        for channel in span.color {
+            hasher.write_u32(channel.to_bits());
+        }
+        hasher.write_u8((span.bold as u8) | ((span.italic as u8) << 1));
     }
     hasher.finish()
 }

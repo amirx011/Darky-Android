@@ -162,6 +162,7 @@ impl ApplicationHandler for App {
                 let insets = self.surface_insets(size.width, size.height);
                 let layout = {
                     let renderer = self.renderer.as_mut().unwrap();
+                    let keybar_rows = self.keybar.max_rows();
                     compute_layout(
                         renderer,
                         size.width as f32,
@@ -171,6 +172,7 @@ impl ApplicationHandler for App {
                         self.ui.settings_open,
                         rtl,
                         insets,
+                        keybar_rows,
                     )
                 };
                 let cell_w = layout.cell_w.max(1.0);
@@ -229,6 +231,11 @@ impl ApplicationHandler for App {
             self.notification_clicked(&id);
         }
         self.poll_starship_install();
+        #[cfg(target_os = "android")]
+        {
+            self.poll_android_shared_files();
+            self.poll_android_rootfs_task();
+        }
         self.request_redraw();
         if self.config.close_on_exit && self.tabs.is_empty() {
             #[cfg(target_os = "android")]
@@ -362,6 +369,9 @@ impl ApplicationHandler for App {
                             self.mouse_button_down = None;
                         }
                     }
+                    self.touches.clear();
+                    self.pinch = None;
+                    self.keybar_repeat = None;
                 }
                 if self.ui.hover.take().is_some() {
                     self.request_redraw();
@@ -451,6 +461,11 @@ impl ApplicationHandler for App {
         self.poll_zmodem_pick();
         self.finish_zmodem_if_done();
         self.poll_starship_install();
+        #[cfg(target_os = "android")]
+        {
+            self.poll_android_shared_files();
+            self.poll_android_rootfs_task();
+        }
         if let Some(system_light) = self.appearance.poll() {
             self.update_system_light(system_light);
         }
@@ -528,6 +543,20 @@ impl ApplicationHandler for App {
                 } else {
                     wake = wake.min(deadline);
                 }
+            }
+        }
+
+        if let Some((key, next)) = self.keybar_repeat {
+            if self.touch.as_ref().is_some_and(|touch| touch.keybar) {
+                if now >= next {
+                    self.repeat_mobile_key(key);
+                    self.keybar_repeat = Some((key, now + KEYBAR_REPEAT_INTERVAL));
+                    wake = wake.min(now + KEYBAR_REPEAT_INTERVAL);
+                } else {
+                    wake = wake.min(next);
+                }
+            } else {
+                self.keybar_repeat = None;
             }
         }
 

@@ -23,11 +23,19 @@ impl App {
         self.ui.android_rc_token = token;
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn refresh_android_boot_state(&mut self) {
+        self.ui.android_boot_enabled = crate::android::boot_enabled();
+    }
+
     pub(crate) fn toggle_settings(&mut self) {
         self.ui.settings_open = !self.ui.settings_open;
         if self.ui.settings_open {
             #[cfg(target_os = "android")]
-            self.refresh_android_rc_state();
+            {
+                self.refresh_android_rc_state();
+                self.refresh_android_boot_state();
+            }
         }
         self.ui.theme_menu_open = false;
         self.ui.starship_menu_open = false;
@@ -131,6 +139,46 @@ impl App {
             }
         }
         self.request_redraw();
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn poll_android_shared_files(&mut self) {
+        let msg = messages(self.lang);
+        for guest_path in crate::android::take_shared_files() {
+            let text = fmt_arg(msg.android_shared_saved, &guest_path);
+            self.show_toast(text, false);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn poll_android_rootfs_task(&mut self) {
+        let msg = messages(self.lang);
+        while let Some(outcome) = crate::android::poll_rootfs_task() {
+            match outcome {
+                crate::android::RootfsTaskOutcome::Backup(Ok(bytes)) => {
+                    self.ui.android_backup_running = false;
+                    self.ui.android_rootfs_usage = Some(bytes);
+                    self.ui.settings_notice =
+                        Some((msg.android_backup_done.to_string(), false));
+                    self.show_toast(msg.android_backup_done, false);
+                }
+                crate::android::RootfsTaskOutcome::Backup(Err(err)) => {
+                    self.ui.android_backup_running = false;
+                    log::warn!("Android rootfs backup failed: {err}");
+                    self.ui.settings_notice =
+                        Some((format!("{}: {err}", msg.android_backup_failed), true));
+                    self.show_toast(msg.android_backup_failed, true);
+                }
+                crate::android::RootfsTaskOutcome::Usage(Ok(bytes)) => {
+                    self.ui.android_rootfs_usage = Some(bytes);
+                    self.request_redraw();
+                }
+                crate::android::RootfsTaskOutcome::Usage(Err(err)) => {
+                    log::warn!("Android rootfs usage failed: {err}");
+                    self.show_toast(msg.android_rootfs_usage_unavailable, true);
+                }
+            }
+        }
     }
 
     pub(crate) fn update_slider(&mut self, kind: SliderKind, rect: Rect, x: f32) {
@@ -260,14 +308,97 @@ impl App {
                 {
                     if self.ui.android_reset_confirm {
                         self.ui.android_reset_confirm = false;
+                        self.ui.android_restore_confirm = false;
                         if crate::android::request_guest_reset() {
                             self.show_toast(messages(self.lang).android_reset_requested, false);
                         }
                     } else {
                         self.ui.android_reset_confirm = true;
+                        self.ui.android_restore_confirm = false;
                         self.request_redraw();
                     }
                 }
+            }
+            HitAction::AndroidRootfsUsage => {
+                #[cfg(target_os = "android")]
+                {
+                    let _ = crate::android::start_rootfs_usage();
+                    self.request_redraw();
+                }
+            }
+            HitAction::AndroidBackupRootfs => {
+                #[cfg(target_os = "android")]
+                {
+                    if !self.ui.android_backup_running {
+                        let msg = messages(self.lang);
+                        if crate::android::start_rootfs_backup() {
+                            self.ui.android_backup_running = true;
+                            self.show_toast(msg.android_backup_running, false);
+                        } else if !crate::android::rootfs_task_running() {
+                            self.show_toast(msg.android_backup_failed, true);
+                        }
+                    }
+                    self.request_redraw();
+                }
+            }
+            HitAction::AndroidRestoreRootfs => {
+                #[cfg(target_os = "android")]
+                {
+                    let msg = messages(self.lang);
+                    if !crate::android::rootfs_backup_available() {
+                        self.ui.android_restore_confirm = false;
+                        self.show_toast(msg.android_restore_missing, true);
+                    } else if self.ui.android_restore_confirm {
+                        self.ui.android_restore_confirm = false;
+                        self.ui.android_reset_confirm = false;
+                        if crate::android::request_guest_restore() {
+                            self.show_toast(msg.android_restore_requested, false);
+                        } else {
+                            self.show_toast(msg.android_restore_missing, true);
+                        }
+                    } else {
+                        self.ui.android_reset_confirm = false;
+                        self.ui.android_restore_confirm = true;
+                        self.request_redraw();
+                    }
+                }
+            }
+            HitAction::AndroidBootToggle => {
+                #[cfg(target_os = "android")]
+                {
+                    let msg = messages(self.lang);
+                    let next = !self.ui.android_boot_enabled;
+                    if crate::android::set_boot_enabled(next) {
+                        self.ui.android_boot_enabled = next;
+                        self.show_toast(
+                            if next {
+                                msg.android_boot_enabled
+                            } else {
+                                msg.android_boot_disabled
+                            },
+                            false,
+                        );
+                    }
+                    self.request_redraw();
+                }
+            }
+            HitAction::AndroidDiagnostics => {
+                #[cfg(target_os = "android")]
+                {
+                    let msg = messages(self.lang);
+                    match crate::android::diagnostics_report() {
+                        Some(report) => {
+                            crate::android::show_dialog(msg.android_diagnostics, &report);
+                        }
+                        None => {
+                            self.show_toast(msg.android_rootfs_usage_unavailable, true);
+                        }
+                    }
+                }
+            }
+            HitAction::AndroidIgnoreBattery => {
+                #[cfg(target_os = "android")]
+                crate::android::open_battery_settings();
             }
             HitAction::AndroidAllowNotifications => {
                 #[cfg(target_os = "android")]
@@ -478,8 +609,43 @@ impl App {
                     self.close_list();
                 }
             }
+            HitAction::PaletteClose => self.close_palette(),
+            HitAction::TabListToggle => {
+                self.ui.tab_list_open = !self.ui.tab_list_open;
+                self.ui.tab_list_scroll = 0;
+                self.request_redraw();
+            }
+            HitAction::TabListDismiss => {
+                self.ui.tab_list_open = false;
+                self.request_redraw();
+            }
+            HitAction::TabListSelect(index) => {
+                self.ui.tab_list_open = false;
+                self.select_group(index);
+            }
+            HitAction::TabListCloseTab(index) => {
+                self.close_group_at(index);
+                self.after_tab_closed(event_loop);
+                let visible = self.ui.tab_list_visible.max(1);
+                let max_scroll = self.tabs.len().saturating_sub(visible);
+                self.ui.tab_list_scroll = self.ui.tab_list_scroll.min(max_scroll);
+                self.request_redraw();
+            }
+            HitAction::TabListScrollUp => {
+                let step = self.ui.tab_list_visible.max(1);
+                self.ui.tab_list_scroll = self.ui.tab_list_scroll.saturating_sub(step);
+                self.request_redraw();
+            }
+            HitAction::TabListScrollDown => {
+                let visible = self.ui.tab_list_visible.max(1);
+                let max_scroll = self.tabs.len().saturating_sub(visible);
+                self.ui.tab_list_scroll =
+                    (self.ui.tab_list_scroll + visible).min(max_scroll);
+                self.request_redraw();
+            }
             HitAction::KeybarPage(page) => {
-                self.ui.mobile_keybar_page = page % 3;
+                self.ui.mobile_keybar_page = self.keybar.page_index(page) as u8;
+                self.ui.keybar_scroll = 0.0;
                 self.request_redraw();
             }
             HitAction::SelectionOpenUrl(url) => open_url(&url),

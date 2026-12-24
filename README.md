@@ -14,14 +14,17 @@
 ## What is this?
 
 Darky for Android reuses Darky's Rust emulator, renderer and application code.
-The APK has no Gradle project and no Kotlin. A small Java layer (four classes
+The APK has no Gradle project and no Kotlin. A small Java layer (eight classes
 under `packaging/android/src/dev/darky/darky/`, compiled directly with
 `javac -source 8 -target 8` and `d8`) provides the `NativeActivity` host
 (`DarkyActivity`), the foreground session service and wake lock
-(`DarkyService`), notification channels/builders (`DarkyNotifications`), and a
-minimal read-only share provider (`DarkyClipboardProvider`). The native
-`libdarky_app.so` loaded by the Activity contains the terminal emulator,
-renderer, UI and Android platform glue.
+(`DarkyService`), notification channels/builders (`DarkyNotifications`), a
+read-only share provider (`DarkyClipboardProvider`), a read/write SAF
+provider exposing the guest home (`DarkyDocumentsProvider`), the remote
+command receiver (`DarkyCommandReceiver`), optional start-on-boot
+(`DarkyBootReceiver`) and a home-screen shortcut widget
+(`DarkyWidgetProvider`). The native `libdarky_app.so` loaded by the Activity
+contains the terminal emulator, renderer, UI and Android platform glue.
 
 Unlike a bare `/system/bin/sh` shell, the app boots a bundled **Debian 13
 (trixie)** minimal userland through proot: on first launch it extracts the
@@ -39,11 +42,20 @@ binaries come from
 at `/sdcard`.
 
 A valid existing Debian rootfs is preserved across app updates: only the host
-runtime, helper and Darky-managed guest config/hooks are refreshed. Extracting
-`rootfs.zip` again requires a fresh install or the explicit two-step **Reset
-Linux rootfs** action in Settings. Tabs start in `/root` unless Android shared
-storage access is granted, in which case they start in `/sdcard`; the Settings
-guide and `darky setup-storage` open the permission flow.
+runtime, helper and Darky-managed guest config/hooks, bundled `darky` terminfo
+entries (`darky`, `darky-256color`, `darky-truecolor`) are refreshed.
+Extracting `rootfs.zip` again requires a fresh install, the explicit two-step
+**Reset Linux rootfs** action in Settings, or restoring a backup. Settings
+also shows rootfs disk usage and runs **Back up Linux rootfs** / **Restore
+rootfs backup** in the background: backups are stored as an archive under the
+app data directory, exclude volatile mount paths and preserve symlinks and
+Unix modes; restore is deferred through a marker processed on the next launch.
+Tabs start in `/root` unless Android shared storage access is granted, in which
+case they start in `/sdcard`; the Settings guide and `darky setup-storage`
+open the permission flow. On the Android layer, other apps and editors can
+browse `/root` through the SAF provider `dev.darky.darky.documents`, and
+inbound `ACTION_SEND` shares are saved to `/root/Downloads` and reported in
+the terminal.
 
 This project is maintained separately from the Linux desktop edition at
 [`amirx011/Darky`](https://github.com/amirx011/Darky).
@@ -142,6 +154,28 @@ debug-signed test builds, and `publish_release` to create a GitHub Release for
 `v<VERSION>` from the built APKs (debug-signed when the keystore secret is
 absent). The `CI` workflow runs workspace tests, clippy, script/helper syntax
 checks, Android target checks and Java compilation on pushes and pull requests.
+The distribution strategy, F-Droid metadata template
+(`packaging/fdroid/metadata/dev.darky.darky.yml`) and Google Play assessment
+are documented in [`packaging/RELEASE.md`](packaging/RELEASE.md).
+
+## Offline CLI
+
+The `darky` binary also provides a small offline SSH/SFTP bookmark CLI shared
+with the in-app SSH manager:
+
+```bash
+darky ssh list
+darky ssh add work --hostname example.com --user me --port 2222 --sftp
+darky sftp add files --hostname files.example.com --user me
+darky ssh command work          # print the ssh command line
+darky sftp connect work         # launch sftp
+darky ssh import ~/.ssh/config
+darky ssh remove work
+```
+
+Without a recognized subcommand it continues to start the desktop terminal.
+`ssh`/`sftp` commands use `~/.config/darky/snippets.json` and the bookmarks
+are serde-compatible with app data (`SshHost.sftp`).
 
 ## Controls
 
@@ -150,22 +184,30 @@ screen inside the system bars and IME insets:
 
 - Top toolbar: tab chips, **+** for a new tab, search and command-palette
   buttons, and the settings button.
-- Bottom keybar has three pages switched by a horizontal swipe or the
-  `1/3` / `2/3` / `3/3` page button:
-  - Page 1: `Esc`, `Ctrl`, `Alt`, `Tab`, arrow keys, localized `Copy` and
-    `Paste`, and `Kbd`. `Ctrl`/`Alt` latch until the next key and combine with
-    soft-keyboard input; `Kbd` toggles the IME explicitly.
-  - Page 2: `Home`, `End`, `PgUp`, `PgDn`, `Del`, `Ins`, `|`, `/`, `~`, `-`
-    and `More` (opens the command palette).
-  - Page 3: `F1`–`F6`, `Super`, `Hints`, `Zoom`, `Bcast` and `RO`
-    (read-only).
+- Bottom keybar is configurable via `keybar.properties` (`extra-keys` format
+  similar to Termux); with no config it has three pages switched by a
+  horizontal swipe or the page button, and wide rows scroll horizontally:
+  - Page 1: `Esc`, `Ctrl`, `Alt`, `Shift`, `Tab`, arrow keys, localized
+    `Copy` and `Paste`, `Kbd`, plus a second row with `Home`, `End`, `PgUp`,
+    `PgDn`, `Del`, `Ins` and `⋯`.
+  - Page 2: `F1`–`F12`, `Super`, `Hints`, `Zoom`, `Bcast`, `RO`, `|`, `/`,
+    `~`, `-`, `\`.
+  - Page 3: `{`, `}`, `:`, quotes, `$`, `?`, `&`, `;`, `@`, symbols and
+    `_`/`#`.
+  - `Ctrl`/`Alt`/`Shift` latch until the next key and combine with
+    soft-keyboard input; `Kbd` toggles the IME explicitly. Holding repeatable
+    keys (arrows, Home/End, PgUp/PgDn, Del/Ins) repeats them. On Android,
+    Volume Down toggles the Ctrl modifier and Volume Up toggles Alt.
+- Two-finger pinch zooms the font size (10–22) and multi-touch tracks all
+  active fingers without breaking the primary gesture.
 - Tap the terminal to open the soft keyboard. **Back** dismisses an open
-  menu, dialog, search/palette overlay or settings panel first, then clears
-  the active selection, then hides the keyboard, and otherwise moves the task
-  to the background so the terminal session stays alive.
-- Search bar has `↑` / `↓` result navigation and `×` to close, alongside
-  case (`Aa`), regex (`.*`) and whole-word (`W`) toggles and the result
-  counter. The command palette has no `×` button.
+  menu, dialog, search/palette overlay, tab list or settings panel first, then
+  clears the active selection, then hides the keyboard, and otherwise moves
+  the task to the background so the terminal session stays alive.
+- Search bar has `↑` / `↓` result navigation and `×` to close, alongside case
+  (`Aa`), regex (`.*`) and whole-word (`W`) toggles and the result counter.
+  The command palette has a `×` button, and overflowing tab chips collapse
+  into a `⋯` button that opens a scrollable tab list.
 - Drag vertically to scroll scrollback, drag horizontally to select text,
   double/triple tap to select a word or line, or **long-press** a word and drag
   the selection handles. A floating **Copy** / **Paste** / **Select all** /
@@ -178,9 +220,12 @@ screen inside the system bars and IME insets:
 - The settings panel is an edge card over the terminal and scrolls with a
   vertical drag; all controls respect display cutouts, status/navigation bars
   and the soft keyboard. On Android it includes a storage/background survival
-  guide with **Grant storage access**, a two-step **Reset Linux rootfs**
-  confirmation, and a **Remote control** card to enable, copy, regenerate or
-  disable the ADB `RUN_COMMAND` Intent token.
+  guide with **Grant storage access**, rootfs disk usage and **Back up Linux
+  rootfs** / **Restore rootfs backup** plus the two-step **Reset Linux rootfs**
+  confirmation, a **Diagnostics** report (battery optimization, phantom
+  process monitor, `ApplicationExitInfo`), an optional start-on-boot toggle,
+  and a **Remote control** card to enable, copy, regenerate or disable the
+  ADB `RUN_COMMAND` Intent token.
 - First-launch guest setup shows a progress modal; if extraction fails it
   shows the error and a **Retry** button.
 - The command palette contains 49 actions on desktop; Android filters out only
@@ -214,13 +259,16 @@ crates/
 ├── darky-term/      # VT/Kitty emulator core (terminal/ parser submodules)
 └── darky-render/    # wgpu/glyphon renderer, bundled fonts and GLES support
 assets/
-├── fonts/           # embedded Android fonts (JetBrains Mono, Vazirmatn) + OFL licences
+├── fonts/           # embedded Android fonts (JetBrains Mono incl. BoldItalic, Vazirmatn) + OFL licences
 ├── icons/           # launcher and notification icon PNGs
+├── terminfo/        # embedded darky, darky-256color and darky-truecolor terminfo entries
 └── presets.json     # themes and defaults
 packaging/
-├── android/         # manifest, resources and 4 Java classes (compiled with javac)
+├── android/         # manifest, resources (widget layout/xml) and 8 Java classes (compiled with javac)
 ├── android-helper/  # static C guest helper and DKY1 protocol client
-└── android-runtime/ # NOTICE.txt and proot Android seccomp patch
+├── android-runtime/ # NOTICE.txt and proot Android seccomp patch
+├── fdroid/          # metadata template for dev.darky.darky
+└── RELEASE.md       # release channels, F-Droid notes and Google Play assessment
 scripts/
 ├── build-android.sh          # cross-build + package + sign Android APK
 ├── build-android-release.sh  # stripped release build wrapper (no debug info)

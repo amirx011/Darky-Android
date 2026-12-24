@@ -50,7 +50,7 @@ BASE_IMAGE = (
     "sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747"
 )
 ROOTFS_FORMAT_REVISION = 4
-RUNTIME_REVISION = 11
+RUNTIME_REVISION = 12
 HELPER_REVISION = 2
 # The host-side proot used to prepare a freshly exported Debian base is built
 # from the same pinned sources as the Android runtime. Ubuntu 24.04's proot
