@@ -655,6 +655,23 @@ def prepare_base_packages(
                 "retrying Debian base package setup after transient failure "
                 f"(attempt {attempt}/{attempts})"
             )
+            # Drop packages left half-installed by an interrupted unpack so the
+            # next apt run can reinstall them instead of refusing on broken state.
+            run_rootfs_command(
+                proot,
+                tree,
+                qemu,
+                [
+                    "/bin/sh",
+                    "-c",
+                    "dpkg-query -W -f='${Package} ${Status}\\n' | "
+                    "while read -r pkg _desired _flag state; do "
+                    "[ \"$state\" = installed ] || "
+                    "dpkg --purge --force-depends --force-remove-reinstreq "
+                    "\"$pkg\" >/dev/null 2>&1 || true; "
+                    "done; dpkg --configure -a >/dev/null 2>&1 || true",
+                ],
+            )
     for rel in ("var/lib/apt/lists", "var/cache/apt", "tmp"):
         clear_directory(tree / rel)
     (tree / "var/cache/apt/archives/partial").mkdir(parents=True, exist_ok=True)

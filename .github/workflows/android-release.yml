@@ -60,13 +60,31 @@ jobs:
       - name: Install Debian guest rootfs build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential proot qemu-user-static make curl file patch podman
+          sudo apt-get install -y build-essential proot make curl file patch podman
 
       - name: Cache Debian guest assets and upstream sources
         uses: actions/cache@v4
         with:
           path: ~/.cache/darky/android
-          key: darky-android-${{ runner.os }}-${{ hashFiles('scripts/android-rootfs.py', 'scripts/build-android-runtime.sh', 'scripts/build-android-helper.sh', 'packaging/android-runtime/**', 'packaging/android-helper/**') }}
+          key: darky-android-${{ runner.os }}-${{ hashFiles('scripts/android-rootfs.py', 'scripts/build-android-runtime.sh', 'scripts/build-android-helper.sh', 'packaging/android-runtime/**', 'packaging/android-helper/**', '.github/workflows/android-release.yml') }}
+
+      - name: Install pinned QEMU for arm64 guest staging
+        if: matrix.rust_target == 'aarch64-linux-android'
+        run: |
+          set -euo pipefail
+          qemu="$HOME/.cache/darky/android/tools/qemu-aarch64-static"
+          if [ ! -x "$qemu" ]; then
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            url="http://deb.debian.org/debian/pool/main/q/qemu/qemu-user_10.0.13%2bds-0%2bdeb13u1_amd64.deb"
+            curl -fsSL "$url" -o "$tmp/qemu-user.deb"
+            echo "ca6ede739327a20ae5a3498230c8a3a9a072c586e131bc6bcc1201eb1725e336  $tmp/qemu-user.deb" | sha256sum -c -
+            mkdir -p "$(dirname "$qemu")"
+            dpkg-deb --fsys-tarfile "$tmp/qemu-user.deb" | tar -xO ./usr/bin/qemu-aarch64 > "$qemu.tmp"
+            chmod 0755 "$qemu.tmp"
+            mv "$qemu.tmp" "$qemu"
+          fi
+          echo "DARKY_QEMU_AARCH64=$qemu" >> "$GITHUB_ENV"
 
       - name: Check tag matches VERSION
         if: startsWith(github.ref, 'refs/tags/v')
