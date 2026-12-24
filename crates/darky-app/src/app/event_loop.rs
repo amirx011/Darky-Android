@@ -54,72 +54,108 @@ impl ApplicationHandler for App {
         };
         let window: Arc<dyn Window> = Arc::from(window);
         let window_id = window.id();
-        let display_handle = event_loop.owned_display_handle();
-        let mut instance_descriptor =
-            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display_handle));
-        // wgpu creates one surface per enabled backend. On Android the Vulkan
-        // Android-surface handle connects the native window to the Vulkan API,
-        // which then makes EGL fail with "already connected" when presenting
-        // through GLES. Present via GLES, which every Android device has.
+        let create_gpu = |backends: Option<wgpu::Backends>| -> Result<(Gpu, Renderer), String> {
+            let display_handle = event_loop.owned_display_handle();
+            let mut instance_descriptor =
+                wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display_handle));
+            if let Some(backends) = backends {
+                instance_descriptor.backends = backends;
+            }
+            let instance = wgpu::Instance::new(instance_descriptor);
+            let surface = instance
+                .create_surface(Arc::clone(&window))
+                .map_err(|err| format!("could not create surface: {err}"))?;
+            let adapter = pollster::block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                },
+            ))
+            .map_err(|err| format!("no compatible GPU adapter: {err}"))?;
+            // Android phones and GLES drivers commonly expose an adapter whose
+            // compute/storage limits are below wgpu's full desktop defaults; the
+            // renderer only needs uniform buffers and 2D textures.
+            #[cfg(target_os = "android")]
+            let required_limits = wgpu::Limits::downlevel_webgl2_defaults()
+                .using_resolution(adapter.limits())
+                .using_alignment(adapter.limits())
+                .or_worse_values_from(&adapter.limits());
+            #[cfg(not(target_os = "android"))]
+            let required_limits = wgpu::Limits::default();
+            let (device, queue) = pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("darky device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits,
+                    ..Default::default()
+                },
+            ))
+            .map_err(|err| format!("could not create GPU device: {err}"))?;
+            let size = window.surface_size();
+            let (config, transparent) = configure_surface(
+                &surface,
+                &adapter,
+                &device,
+                size.width.max(1),
+                size.height.max(1),
+            );
+            let renderer = Renderer::new(&device, &queue, config.format);
+            Ok((
+                Gpu {
+                    _instance: instance,
+                    surface,
+                    adapter,
+                    device,
+                    queue,
+                    config,
+                    transparent,
+                },
+                renderer,
+            ))
+        };
+        // Prefer Vulkan on Android (lower-overhead presentation) and rebuild the
+        // whole instance/surface/device chain with GLES if Vulkan is absent or
+        // fails. Each failed attempt drops its Vulkan surface before EGL touches
+        // the native window, avoiding the "already connected" conflict.
+        let mut attempts: Vec<Option<wgpu::Backends>> = Vec::new();
         #[cfg(target_os = "android")]
         {
-            instance_descriptor.backends = wgpu::Backends::GL;
+            attempts.push(Some(wgpu::Backends::VULKAN));
+            attempts.push(Some(wgpu::Backends::GL));
         }
         #[cfg(not(target_os = "android"))]
-        let _ = &mut instance_descriptor;
-        let instance = wgpu::Instance::new(instance_descriptor);
-        let surface = match instance.create_surface(Arc::clone(&window)) {
-            Ok(surface) => surface,
-            Err(err) => {
-                eprintln!("darky: could not create surface: {err}");
-                return;
+        attempts.push(None);
+        let mut created: Option<(Gpu, Renderer)> = None;
+        for backends in attempts {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                create_gpu(backends)
+            })) {
+                Ok(Ok(pair)) => {
+                    #[cfg(target_os = "android")]
+                    log::info!("GPU backend initialized (requested={backends:?})");
+                    created = Some(pair);
+                    break;
+                }
+                Ok(Err(err)) => {
+                    #[cfg(target_os = "android")]
+                    log::warn!("GPU init failed (backends={backends:?}): {err}");
+                    #[cfg(not(target_os = "android"))]
+                    eprintln!("darky: GPU init failed (backends={backends:?}): {err}");
+                }
+                Err(_) => {
+                    #[cfg(target_os = "android")]
+                    log::warn!("GPU init panicked (backends={backends:?})");
+                    #[cfg(not(target_os = "android"))]
+                    eprintln!("darky: GPU init panicked (backends={backends:?})");
+                }
             }
+        }
+        let Some((gpu, mut renderer)) = created else {
+            eprintln!("darky: no usable GPU backend");
+            return;
         };
-        let adapter =
-            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            })) {
-                Ok(adapter) => adapter,
-                Err(err) => {
-                    eprintln!("darky: no compatible GPU adapter: {err}");
-                    return;
-                }
-            };
-        // Android phones and GLES drivers commonly expose an adapter whose
-        // compute/storage limits are below wgpu's full desktop defaults; the
-        // renderer only needs uniform buffers and 2D textures.
-        #[cfg(target_os = "android")]
-        let required_limits = wgpu::Limits::downlevel_webgl2_defaults()
-            .using_resolution(adapter.limits())
-            .using_alignment(adapter.limits())
-            .or_worse_values_from(&adapter.limits());
-        #[cfg(not(target_os = "android"))]
-        let required_limits = wgpu::Limits::default();
-        let (device, queue) =
-            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("darky device"),
-                required_features: wgpu::Features::empty(),
-                required_limits,
-                ..Default::default()
-            })) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    eprintln!("darky: could not create GPU device: {err}");
-                    return;
-                }
-            };
-        let size = window.surface_size();
-        let (config, transparent) = configure_surface(
-            &surface,
-            &adapter,
-            &device,
-            size.width.max(1),
-            size.height.max(1),
-        );
-        let mut renderer = Renderer::new(&device, &queue, config.format);
         renderer.mono_family = effective_mono(&self.config);
 
         self.window_id = Some(window_id);
@@ -129,15 +165,7 @@ impl ApplicationHandler for App {
         // background into it on the apply_config below.
         self.background = None;
         self.background_path.clear();
-        self.gpu = Some(Gpu {
-            _instance: instance,
-            surface,
-            adapter,
-            device,
-            queue,
-            config,
-            transparent,
-        });
+        self.gpu = Some(gpu);
 
         // Ask the platform IME to deliver composed text (Persian, CJK, dead keys).
         // Android starts with the soft keyboard hidden and shows it on tap.
@@ -205,6 +233,30 @@ impl ApplicationHandler for App {
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         #[cfg(target_os = "android")]
         {
+            for event in crate::android::take_ime_events() {
+                match event {
+                    crate::android::ImeEvent::Commit(text) => {
+                        self.ui.preedit.clear();
+                        self.handle_ime_commit(&text);
+                        self.request_redraw();
+                    }
+                    crate::android::ImeEvent::Preedit(text) => {
+                        self.handle_ime_preedit(&text);
+                    }
+                    crate::android::ImeEvent::Delete { before, after } => {
+                        self.handle_ime_delete(before, after);
+                    }
+                    crate::android::ImeEvent::Key {
+                        key_code,
+                        meta_state,
+                    } => {
+                        self.handle_ime_key(key_code, meta_state);
+                    }
+                    crate::android::ImeEvent::Action(action_id) => {
+                        self.handle_ime_action(action_id);
+                    }
+                }
+            }
             crate::android::handle_network_change();
             if crate::android::take_settings_reload() {
                 if self.reload_config_from_disk() {

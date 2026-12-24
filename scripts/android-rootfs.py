@@ -49,7 +49,7 @@ BASE_IMAGE = (
     "docker.io/library/debian@"
     "sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747"
 )
-ROOTFS_FORMAT_REVISION = 4
+ROOTFS_FORMAT_REVISION = 5
 RUNTIME_REVISION = 12
 HELPER_REVISION = 2
 # The host-side proot used to prepare a freshly exported Debian base is built
@@ -64,55 +64,34 @@ TALLOC_VERSION = "2.4.3"
 TALLOC_URL = f"https://download.samba.org/pub/talloc/talloc-{TALLOC_VERSION}.tar.gz"
 TALLOC_SHA256 = "dc46c40b9f46bb34dd97fe41f548b0e8b247b77a918576733c528e83abd854dd"
 BASE_PACKAGES = (
+    # Minimal bootstrapping core. Editors, shells and CLI extras live in the
+    # `dev` pack (packaging/packs/dev.txt) and are installed on demand with
+    # `darky install-pack dev` so first-run extraction stays small.
     "bash",
-    "coreutils",
     "apt",
     "ca-certificates",
-    "debian-archive-keyring",
     "curl",
-    "git",
-    "less",
-    "lrzsz",
-    "nano",
-    "procps",
-    # Archivers and compression
-    "zip",
-    "unzip",
-    "bzip2",
-    "xz-utils",
-    "zstd",
-    "cpio",
-    # Editors
-    "bat",
-    # Network tools
-    "wget",
     "openssh-client",
-    "iproute2",
-    "bind9-dnsutils",
-    "iputils-ping",
-    "traceroute",
-    "mtr-tiny",
-    "net-tools",
-    "netcat-openbsd",
-    "socat",
-    "whois",
-    # Terminal workflow and monitoring
-    "tmux",
-    "htop",
-    "ncdu",
-    "pv",
-    "tree",
-    "file",
-    "lsof",
-    "rsync",
-    "jq",
-    "fzf",
-    "ripgrep",
-    "fd-find",
-    "zsh",
-    "fastfetch",
-    "starship",
+    "git",
+    "lrzsz",
 )
+
+
+def load_pack(name: str) -> tuple[str, ...]:
+    path = ROOT / "packaging" / "packs" / f"{name}.txt"
+    packages: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        packages.append(line)
+    if not packages:
+        raise SystemExit(f"android-rootfs: empty package pack: {path}")
+    return tuple(packages)
+
+
+DEV_PACK = load_pack("dev")
+
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 _DEFAULT_CACHE = pathlib.Path.home() / ".cache" / "darky" / "android"
 
@@ -205,6 +184,14 @@ if [ "${__darky_hooks_installed-0}" != 1 ]; then
 fi
 ZSH
 fi
+# Keep familiar command names after fdfind/batcat get installed by the dev pack.
+for pair in "fd:fdfind" "bat:batcat"; do
+  name=${pair%%:*}
+  target=${pair##*:}
+  if [ ! -e "/usr/bin/$name" ] && [ ! -L "/usr/bin/$name" ] && [ -x "/usr/bin/$target" ]; then
+    ln -s "$target" "/usr/bin/$name" 2>/dev/null || true
+  fi
+done
 exit 0
 """
 

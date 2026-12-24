@@ -153,7 +153,9 @@ without it. Manual `workflow_dispatch` runs can set `allow_debug_sign` for
 debug-signed test builds, and `publish_release` to create a GitHub Release for
 `v<VERSION>` from the built APKs (debug-signed when the keystore secret is
 absent). The `CI` workflow runs workspace tests, clippy, script/helper syntax
-checks, Android target checks and Java compilation on pushes and pull requests.
+checks, Android target checks, Java compilation and an x86_64 Android 35
+emulator smoke test (APK build, GPU/guest readiness, process liveness and
+fatal-logcat rejection) on pushes and pull requests.
 The distribution strategy, F-Droid metadata template
 (`packaging/fdroid/metadata/dev.darky.darky.yml`) and Google Play assessment
 are documented in [`packaging/RELEASE.md`](packaging/RELEASE.md).
@@ -238,9 +240,10 @@ screen inside the system bars and IME insets:
 ## Architecture
 
 See [`DESIGN.md`](DESIGN.md) for the Android port architecture: the thin Java
-layer and NativeActivity loading, GL backend selection, bundled fonts and
-bounded lazy system fallback loading, renderer caches/direct rendering, system
-bar/IME insets, touch and selection model, main-thread-safe JNI clipboard,
+layer and NativeActivity loading, Vulkan-first GPU selection with GLES
+fallback, bundled fonts and bounded lazy system fallback loading, renderer
+caches/direct rendering, the custom IME view and inset reporting, touch and
+selection model, main-thread-safe JNI clipboard,
 event-driven lifecycle callbacks, Debian guest extraction/update policy and
 bind mounts, the `DKY1` guest helper protocol and remote-control Intents,
 storage access policy, and packaging/alignment.

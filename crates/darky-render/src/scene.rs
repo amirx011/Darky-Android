@@ -103,6 +103,18 @@ impl TextSpan {
     }
 }
 
+/// Stable identity for terminal rows whose shaped glyphs can be reused
+/// without re-hashing span text every frame. `line_generation` changes on
+/// every line mutation, `style_generation` on palette/selection/cursor style
+/// changes, and `index` distinguishes runs within a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShapeTag {
+    pub slot: u64,
+    pub line_generation: u64,
+    pub style_generation: u64,
+    pub index: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct TextItem {
     pub x: f32,
@@ -115,6 +127,8 @@ pub struct TextItem {
     pub width: Option<f32>,
     /// Clip rectangle `(left, top, right, bottom)` in physical pixels.
     pub clip: Option<(f32, f32, f32, f32)>,
+    /// Optional generation-based cache identity for unchanged terminal rows.
+    pub shape_tag: Option<ShapeTag>,
 }
 
 impl TextItem {
@@ -135,6 +149,7 @@ impl TextItem {
             spans: vec![TextSpan::new(text, color)],
             width: None,
             clip: None,
+            shape_tag: None,
         }
     }
 

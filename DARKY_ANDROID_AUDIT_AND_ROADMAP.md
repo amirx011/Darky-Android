@@ -15,8 +15,8 @@ Darky for Android یک پورت مستقل و بدون Gradle است که مست
 - **`crates/darky-core`:** مدیریت PTY از طریق `portable-pty`، تنظیمات و ذخیرهٔ اتمی `config.json`/`session.json`، ترجمهٔ مسیرهای host/guest، ساخت آرگومان‌ها و محیط اجرای proot و مدل SSH/SFTP bookmarks (`snippets.rs`).
 - **`crates/darky-app`:** حلقهٔ رویداد winit (`=0.31.0-beta.5`)، ماژول‌های Android (`android/{bootstrap,helper_server,jni_bridge,lifecycle,storage}` شامل server سوکت Unix، backup/restore rootfs و terminfo)، واسط گرافیکی بومی (`ui/` و `app/` شامل keybar قابل‌تنظیم و pinch zoom)، تم و ظاهر (`appearance.rs`)، دوزبانه‌سازی انگلیسی/فارسی RTL (`i18n.rs`)، CLI محلی SSH/SFTP (`cli.rs`) و نصب شل/Starship (`integrations.rs`).
 - **لایهٔ Java:** `DarkyActivity` (host، JNI، inbound `ACTION_SEND`، تشخیص/باتری)، `DarkyService`، `DarkyNotifications`، `DarkyClipboardProvider` (`dev.darky.darky.fileprovider`)، `DarkyDocumentsProvider` (`dev.darky.darky.documents` برای SAF روی `/root`)، `DarkyCommandReceiver` (`RUN_COMMAND`)، `DarkyBootReceiver` و `DarkyWidgetProvider`.
-- **محیط مهمان (Guest):** ایمیج پین‌شده `debian:13-slim` (trixie) همراه با بسته‌های پایه (`bash`, `coreutils`, `apt`, `ca-certificates`, `debian-archive-keyring`, `curl`, `git`, `less`, `nano`, `procps`)، باینری proot 5.4.0 پچ‌شده، talloc 2.4.3 و هِلپر استاتیک C (`/usr/local/bin/darky`) روی سوکت `/run/darky/am.sock`. فایل‌های terminfo اختصاصی `darky` (`darky`, `darky-256color`, `darky-truecolor`) در `/usr/share/terminfo/d/` نصب می‌شوند.
-- **بسته‌بندی و CI:** اسکریپت‌های `build-android.sh`، `build-android-runtime.sh`، `build-android-helper.sh` و `android-rootfs.py` با بیلد دوگانه `arm64-v8a` و `x86_64` در GitHub Actions (`ci.yml` و `android-release.yml`). استراتژی انتشار در `packaging/RELEASE.md` و متادیتای F-Droid در `packaging/fdroid/metadata/dev.darky.darky.yml` ثبت شده است.
+- **محیط مهمان (Guest):** ایمیج پین‌شده `debian:13-slim` (trixie) همراه با بسته‌های پایهٔ سبک (`bash`, `coreutils`, `apt`, `ca-certificates`, `debian-archive-keyring`, `curl`, `git`, `less`, `nano`, `procps`)، بستهٔ اختیاری توسعه با `darky install-pack dev` (`packaging/packs/dev.txt`)، باینری proot 5.4.0 پچ‌شده، talloc 2.4.3 و هِلپر استاتیک C (`/usr/local/bin/darky`) روی سوکت `/run/darky/am.sock`. فایل‌های terminfo اختصاصی `darky` (`darky`, `darky-256color`, `darky-truecolor`) در `/usr/share/terminfo/d/` نصب می‌شوند.
+- **بسته‌بندی و CI:** اسکریپت‌های `build-android.sh`، `build-android-runtime.sh`، `build-android-helper.sh` و `android-rootfs.py` با بیلد دوگانه `arm64-v8a` و `x86_64` در GitHub Actions (`ci.yml` و `android-release.yml`)؛ `ci.yml` علاوه بر تست‌های host/clippy/بررسی اسکریپت‌ها/Java/تارگت‌های Android، یک job امولاتور x86_64 برای بیلد APK دیباگ و smoke test راه‌اندازی/رندر/مهمان دارد. استراتژی انتشار در `packaging/RELEASE.md` و متادیتای F-Droid در `packaging/fdroid/metadata/dev.darky.darky.yml` ثبت شده است.
 
 ---
 
@@ -276,12 +276,12 @@ Darky Android در چند حوزهٔ کلیدی پایه‌ریزی مهندسی
 ### 🟢 پایین (P3): بهینه‌سازی، تمیزکاری و همگامی مستندات
 
 - **دو pass رندر تمام‌صفحه حتی در حالت opaque (`renderer.rs`):** وقتی `transparent == false` و `corner_radius == 0`، رندر در تکسچر offscreen `Rgba8UnormSrgb` و سپس composite روی swapchain پهنای‌باند GPU موبایل (TBDR مثل Adreno/Mali) را دو برابر می‌کند. همچنین در `configure_surface()` قبل از ایندکس `[0]` روی `caps.formats` و `caps.present_modes` باید حالت خالی مدیریت شود.
-- **کش `ShapedKey` (`renderer.rs`):** در هر فریم برای همهٔ سطرها رشته‌ها کلون و هش می‌شوند؛ کش کردن کلید بر پایهٔ generation/dirty row در Terminal مصرف CPU را به‌طور محسوسی کاهش می‌دهد.
-- **پایداری `VERSION_CODE` (`scripts/build-android.sh`):** الگوی `IFS=.` در صورت وجود پسوند پیش‌انتشار (مثل `0.4.0-beta.1`) شکست می‌خورد.
-- **عرض نشانگر Underline روی کاراکترهای دوسطری (`ui.rs`):** استفاده از `cursor_w` به‌جای `cell_w`.
-- **مغایرت مستندات با کد:** `DESIGN.md` از `Limits::downlevel_defaults()` نام می‌برد در حالی که `lib.rs` از `Limits::downlevel_webgl2_defaults()` استفاده می‌کند؛ در `README.md` به `vendor/glyphon/` اشاره شده که در فهرست فایل‌های آپلودشده حضور ندارد (بررسی شود که commit شده یا submodule است).
-- **وابستگی beta:** `winit = "=0.31.0-beta.5"` به یک نسخهٔ بتا پین شده؛ برای ثبات بلندمدت باید مسیر ارتقا به نسخهٔ پایدار 0.31 زیر نظر باشد.
-- **عدم وجود تست‌های یکپارچگی اندروید در CI:** `android-release.yml` فقط APK می‌سازد؛ هیچ `cargo test --workspace`، clippy یا بررسی تراز ELF/۱۶KB در workflow وجود ندارد.
+- **کش `ShapedKey` (`renderer.rs`) — رفع شد:** `Line.generation`/`touch()`، dirty-row tracking، `palette_generation` و `ShapeTag` اضافه شدند؛ ردیف‌ها با generation/style/font key کش می‌شوند و در هر فریم متن سطرها کلون/هش نمی‌شود.
+- **پایداری `VERSION_CODE` (`scripts/build-android.sh`) — رفع شد:** `VERSION_CORE="${VERSION%%[-+]*}"` پسوند پیش‌انتشار را حذف می‌کند.
+- **عرض نشانگر Underline روی کاراکترهای دوسطری (`ui.rs`) — رفع شد:** از `cursor_w` استفاده می‌شود.
+- **مغایرت مستندات با کد — رفع شد:** `DESIGN.md` اکنون `downlevel_webgl2_defaults()` و Vulkan-first/GLES fallback را مستند می‌کند و `vendor/glyphon/` در مخزن commit شده است.
+- **وابستگی beta — باز:** `winit = "=0.31.0-beta.5"` به یک نسخهٔ بتا پین شده؛ برای ثبات بلندمدت باید مسیر ارتقا به نسخهٔ پایدار 0.31 زیر نظر باشد (نیازمند به‌روزرسانی/شبکه).
+- **تست‌های یکپارچگی اندروید در CI — رفع شد:** `ci.yml` تست/clippy/تراز ELF را اجرا می‌کند و job `android-emulator-smoke` امولاتور Android 35 x86_64 را بیلد، نصب و smoke-test می‌کند.
 
 ---
 
@@ -312,7 +312,13 @@ Darky Android در چند حوزهٔ کلیدی پایه‌ریزی مهندسی
 - [x] پیاده‌سازی تشخیص واقعی Light/Dark سیستم اندروید (`uiMode`) در `appearance.rs`. — `system_prefers_light()` از `Configuration.uiMode` می‌خواند (با polling دوره‌ای).
 - [x] بهینه‌سازی مصرف باتری: حذف تایمر ۴۵۰ms `poll_cwds` روی اندروید، توقف polling در پس‌زمینه، و جایگزینی polling ۵ ثانیه‌ای DNS با callback. — تایمرهای `next_cwd_poll`/`next_config_poll` روی اندروید کامپایل نمی‌شوند، `suspended_background` polling را متوقف می‌کند و `ConnectivityManager.registerDefaultNetworkCallback` + `uiMode` callback جای polling را گرفته‌اند.
 - [x] بهبود پروتکل سوکت `am.sock` به قاب‌بندی length-prefixed، محدودیت هم‌زمانی کلاینت‌ها، `ctrl_byte` کامل در `handle_ime_commit()` و رفع case-sensitivity در `url_allowed()`. — فریمینگ `DKY1` با سازگاری legacy، سقف فریم/صف و ۸ worker، و `ctrl_byte` با ارقام و `/` پیاده شده است.
-- [x] بهبود `renderer.rs`: مسیر مستقیم بدون pass اضافهٔ offscreen در حالت opaque، افزودن `JetBrainsMono-BoldItalic`، fallback سبک برای Nerd Font/Emoji/CJK (یا استفاده از `/system/fonts`) و بررسی/رفع نمایش جملات فارسی چندکلمه‌ای (BiDi). — مسیر opaque مستقیم به swapchain، `JetBrainsMono-BoldItalic.otf` تعبیه‌شده، fallback محدود `/system/fonts` و BiDi پیاده شده‌اند؛ `ShapedHasher` (FNV-1a با اعتبارسنجی کامل کلید) جایگزین SipHash شد. بهینه‌سازی cache بر پایهٔ generation/dirty-row هنوز در P3 باز است.
+- [x] بهبود `renderer.rs`: مسیر مستقیم بدون pass اضافهٔ offscreen در حالت opaque، افزودن `JetBrainsMono-BoldItalic`، fallback سبک برای Nerd Font/Emoji/CJK (یا استفاده از `/system/fonts`) و بررسی/رفع نمایش جملات فارسی چندکلمه‌ای (BiDi). — مسیر opaque مستقیم به swapchain، `JetBrainsMono-BoldItalic.otf` تعبیه‌شده، fallback محدود `/system/fonts` و BiDi پیاده شده‌اند؛ `ShapedHasher` (FNV-1a با اعتبارسنجی کامل کلید) جایگزین SipHash شد.
+- [x] کش رندر بر پایهٔ generation/dirty-row + `ShapeTag` — `Line.generation`/`touch()`، `dirty_rows`/`palette_generation` در `Terminal` و کش `ShapeCacheKey::{Text,Tag}` در `renderer` اضافه شدند؛ تست‌های generation/dirty/shaped-key (۹۱ integration + ۳۴ رندر) موفق‌اند.
+- [x] IME سفارشی اندروید + گزارش insets و نگاشت کلیدها — `DarkyImeView`/`DarkyInputConnection`، صف محدود `IME_EVENTS`، `showIme`/`hideIme` با fallback winit، ترکیب `combine_surface_insets` و `ime_key_event`/`ime_meta_mods` با تست‌های host.
+- [x] Vulkan-first روی Android با fallback خودکار به GLES — `event_loop.rs::can_create_surfaces` هر دو backend را با ساخت مجدد instance/surface/adapter/device و `catch_unwind` امتحان می‌کند؛ Android targetها بدون خطا checkpoint شدند.
+- [x] بستهٔ توسعهٔ مهمان (`install-pack dev`) و بازبینی بسته‌های پایه — `packaging/packs/dev.txt`، `helper_proto::pack_packages` (تست‌شده)، dispatch در `helper_server` و symlinkهای `fd`/`bat`؛ `ROOTFS_FORMAT_REVISION=5`.
+- [x] job CI امولاتور x86_64 + smoke test — `android-emulator-smoke` در `ci.yml` APK دیباگ x86_64 را می‌سازد، روی Android 35 با KVM نصب/اجرا می‌کند و آماده‌شدن GPU و مهمان و زنده‌بودن process را بررسی می‌کند.
+- [ ] تست واقعی روی دستگاه فیزیکی با صفحهٔ ۱۶ KB و Android 12–16 — نیازمند دستگاه/شبکه و خارج از محدودهٔ offline؛ فقط بیلد، بررسی ELF و امولاتور CI آماده شده است.
 
 ### فاز ۳: قابلیت‌های کلیدی موبایل هم‌تراز با Termux (v0.6.0)
 
@@ -338,6 +344,7 @@ Darky Android در چند حوزهٔ کلیدی پایه‌ریزی مهندسی
 - [x] بررسی بکند اختیاری اتصال به Debian VM بومی اندروید (AVF) روی دستگاه‌های دارای پشتیبانی در Android 16/17. — ارزیابی و مسیر آینده در بخش ۸ و `packaging/RELEASE.md` مستند شد؛ بک‌اند VM در این نسخه بسته‌بندی نمی‌شود و proot پیش‌فرض می‌ماند.
 - [x] بررسی یکپارچه‌سازی با Termux:X11 یا سرور نمایشی Wayland/X11/VNC برای اجرای اپ‌های گرافیکی Debian. — ارزیابی و گزینه‌های اختیاری در بخش ۸ و `packaging/RELEASE.md` مستند شد؛ هیچ display server در APK تعبیه نشده است.
 - [x] راه‌اندازی استراتژی انتشار دوگانه (نسخهٔ F-Droid/GitHub و در صورت نیاز به Google Play، ادامهٔ پشتیبانی از API 36/W^X). — `packaging/RELEASE.md` کانال اصلی GitHub Releases، متادیتای F-Droid (`packaging/fdroid/metadata/dev.darky.darky.yml`) و موانع/چک‌لیست Google Play (از جمله `targetSdk=30` و سیاست‌های storage/foreground service) را ثبت می‌کند؛ انتشار GitHub موجود است و ارسال به F-Droid/Play نیاز به تأیید و اقدام بیرونی دارد.
+- [ ] ارسال واقعی به F-Droid/Google Play و انتشار عمومی — نیازمند شبکه، حساب/امضای بیرونی و تأیید صریح مالک؛ در این دور فقط متادیتا/مستندات/بیلد آماده شد.
 
 ### چک‌لیست فازهای Handoff (برنامهٔ اصلی پیاده‌سازی)
 
@@ -348,7 +355,7 @@ Darky Android در چند حوزهٔ کلیدی پایه‌ریزی مهندسی
 - [x] **فاز ۷ Handoff:** pane zoom/swap/rotate/equalize، block selection/word_chars، hints/long-press، search/export. — همه در کد موجودند.
 - [x] **فاز ۸ Handoff:** quick commands/SSH manager، unicode/emoji picker. — quick commands/snippets، SSH host manager با `open_ssh_host()` و unicode/emoji picker با `resolve_glyph()` پیاده شده‌اند.
 - [x] **فاز ۹ Handoff:** remote control protocol، Android share/pick/ZModem/OSC 22/10t، keybar. — ZModem bridge، OSC 22 pointer shapes، CSI 10t/11t، remote-control Intent، share/pick، keybar سه‌صفحه‌ای و شخصی‌سازی/hold-repeat/config keybar (صفحهٔ ۳ و `keybar.properties`) پیاده شده‌اند.
-- [x] **فاز ۱۰ Handoff:** چک‌لیست نهایی regression/verification. — تست‌های نهایی offline در ۲۵ دسامبر ۲۰۲۶ موفق بودند: `cargo test --offline --workspace` (۲۷۰ تست)، `cargo check --offline --workspace --target aarch64-linux-android`، کامپایل Java با `javac -source 8 -target 8`، اعتبارسنجی `aapt2` برای manifest/resources، `bash -n`/`py_compile` و بررسی syntax هِلپر C با `cc -Wall -Wextra -Werror`.
+- [x] **فاز ۱۰ Handoff:** چک‌لیست نهایی regression/verification. — تست‌های نهایی offline در ۲۵ دسامبر ۲۰۲۶ موفق بودند: `cargo test --offline --workspace` (**۲۷۷ تست**: ۱۲۳ `darky-app` + ۲۰ `darky-core` + ۳۴ `darky-render` + ۹ `darky-term` + ۹۱ integration)، `cargo check --offline --workspace --target aarch64-linux-android` و `x86_64-linux-android`، کامپایل Java با `javac -source 8 -target 8`، اعتبارسنجی `aapt2` برای manifest/resources، `bash -n`/`py_compile` و بررسی syntax هِلپر C با `cc -Wall -Wextra -Werror`.
 
 ---
 

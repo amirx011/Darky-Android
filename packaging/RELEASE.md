@@ -31,7 +31,10 @@ evaluation of the AVF and desktop-display options and the store policy details.
 The build already enforces 16 KB `PT_LOAD` alignment on every native library
 and stores native libraries plus guest archives uncompressed. Local builds can
 use `scripts/build-android-release.sh --allow-debug-sign` for testing, but
-those APKs are not release-signed.
+those APKs are not release-signed. `ci.yml` also contains an x86_64 Android 35
+emulator smoke test that builds the debug APK and verifies GPU startup, guest
+setup readiness and process stability; real 16 KB-page devices still need a
+manual hardware check.
 
 ## F-Droid
 

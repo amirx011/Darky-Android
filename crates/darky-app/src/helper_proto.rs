@@ -246,6 +246,22 @@ pub fn parse_shell_words(input: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+/// Return the package list for an on-demand guest pack installed with
+/// `darky install-pack <name>`. The lists live in `packaging/packs/<name>.txt`
+/// so the Android app and the Debian rootfs builder share one source of truth.
+pub fn pack_packages(name: &str) -> Option<Vec<&'static str>> {
+    let text = match name.trim() {
+        "dev" => include_str!("../../../packaging/packs/dev.txt"),
+        _ => return None,
+    };
+    Some(
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect(),
+    )
+}
+
 /// Sanitize a shared file name so it cannot escape `cacheDir/shared/`.
 pub fn safe_share_name(raw: &str) -> String {
     let cleaned: String = raw
@@ -457,6 +473,17 @@ mod tests {
         assert!(parse_shell_words("$'\\xff'").is_err());
         assert!(parse_shell_words("\"unterminated").is_err());
         assert!(parse_shell_words("'unterminated").is_err());
+    }
+
+    #[test]
+    fn dev_pack_lists_expected_tools_and_rejects_unknown_packs() {
+        let dev = pack_packages("dev").unwrap();
+        for tool in ["bat", "fzf", "ripgrep", "zsh", "fastfetch", "starship", "tmux"] {
+            assert!(dev.contains(&tool), "dev pack missing {tool}");
+        }
+        assert!(!dev.contains(&"bash"));
+        assert!(pack_packages("nope").is_none());
+        assert!(pack_packages("dev ").is_some());
     }
 
     #[test]

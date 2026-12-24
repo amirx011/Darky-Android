@@ -701,3 +701,47 @@ pub(crate) fn cursor_icon_for_pointer_shape(shape: PointerShape) -> CursorIcon {
         PointerShape::ResizeVertical => CursorIcon::NsResize,
     }
 }
+
+/// Map Android `KeyEvent` metaState bits onto Kitty modifier bits.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn ime_meta_mods(meta_state: i32) -> u8 {
+    let mut mods = 0;
+    if meta_state & (0x1 | 0x40 | 0x80) != 0 {
+        mods |= KITTY_MOD_SHIFT;
+    }
+    if meta_state & (0x2 | 0x10 | 0x20) != 0 {
+        mods |= KITTY_MOD_ALT;
+    }
+    if meta_state & (0x1000 | 0x2000 | 0x4000) != 0 {
+        mods |= KITTY_MOD_CTRL;
+    }
+    if meta_state & (0x10000 | 0x20000 | 0x40000) != 0 {
+        mods |= KITTY_MOD_SUPER;
+    }
+    mods
+}
+
+/// Translate an Android `KeyEvent` keyCode/metaState sent through the IME's
+/// `InputConnection.sendKeyEvent` into a Kitty key code, legacy text and mods.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn ime_key_event(key_code: i32, meta_state: i32) -> Option<(u32, Option<String>, u8)> {
+    let (code, text): (u32, Option<&str>) = match key_code {
+        66 | 160 => (KITTY_KEY_ENTER, Some("\r")),
+        67 => (KITTY_KEY_BACKSPACE, Some("\x7f")),
+        112 => (KITTY_KEY_DELETE, None),
+        111 => (KITTY_KEY_ESCAPE, Some("\x1b")),
+        61 => (KITTY_KEY_TAB, Some("\t")),
+        21 => (KITTY_KEY_LEFT, None),
+        22 => (KITTY_KEY_RIGHT, None),
+        19 => (KITTY_KEY_UP, None),
+        20 => (KITTY_KEY_DOWN, None),
+        122 => (KITTY_KEY_HOME, None),
+        123 => (KITTY_KEY_END, None),
+        92 => (KITTY_KEY_PAGE_UP, None),
+        93 => (KITTY_KEY_PAGE_DOWN, None),
+        124 => (KITTY_KEY_INSERT, None),
+        131..=142 => (KITTY_KEY_F1 + (key_code - 131) as u32, None),
+        _ => return None,
+    };
+    Some((code, text.map(str::to_string), ime_meta_mods(meta_state)))
+}

@@ -2,7 +2,7 @@
 //! texture, then composites it to the window with optional opacity/rounded
 //! corners. Terminal text is drawn from a GPU glyph atlas, never a browser.
 
-use crate::scene::{FontFamily, Quad, Scene, TextItem};
+use crate::scene::{FontFamily, Quad, Scene, ShapeTag, TextItem};
 use crate::shaders::{
     BACKGROUND_WGSL, COMPOSITE_WGSL, IMAGE_WGSL, KAWASE_WGSL, QUAD_WGSL,
 };
@@ -73,7 +73,7 @@ pub struct Renderer {
     below_image_buffer: GrowBuffer,
     // Shaped text buffers keyed by their content so unchanged rows never get
     // re-shaped. Position and clipping are applied per frame in `TextArea`.
-    shaped: HashMap<u64, Vec<ShapedEntry>>,
+    shaped: HashMap<ShapeCacheKey, Vec<ShapedEntry>>,
     frame: u64,
     viewport_size: (u32, u32),
     #[cfg(target_os = "android")]
@@ -133,6 +133,14 @@ impl GrowBuffer {
     fn slice(&self) -> wgpu::BufferSlice<'_> {
         self.buffer.slice(..self.len)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ShapeCacheKey {
+    /// Untagged UI text: content hash of all shaping inputs.
+    Text(u64),
+    /// Terminal row run: stable generation tag, no per-frame hashing.
+    Tag(ShapeTag),
 }
 
 struct ShapedEntry {
@@ -506,15 +514,15 @@ fn shaped_key_matches(
 #[allow(clippy::too_many_arguments)]
 fn shape_items(
     font_system: &mut FontSystem,
-    shaped: &mut HashMap<u64, Vec<ShapedEntry>>,
+    shaped: &mut HashMap<ShapeCacheKey, Vec<ShapedEntry>>,
     frame: u64,
     items: &[TextItem],
     mono_name: &str,
     ui_name: &str,
     mono_installed: bool,
     ui_installed: bool,
-) -> Vec<(u64, usize)> {
-    let mut handles: Vec<(u64, usize)> = Vec::with_capacity(items.len());
+) -> Vec<(ShapeCacheKey, usize)> {
+    let mut handles: Vec<(ShapeCacheKey, usize)> = Vec::with_capacity(items.len());
     for item in items {
         let (family_name, installed) = match item.family {
             FontFamily::Mono => (mono_name, mono_installed),
@@ -522,20 +530,32 @@ fn shape_items(
         };
         let font_size = snap_px(item.font_size);
         let line_height = snap_px(item.line_height.max(font_size));
-        let hash = shaped_key_hash(item, family_name, font_size, line_height, item.width);
-        if let Some(bucket) = shaped.get_mut(&hash) {
+        // Terminal rows carry a generation tag: lookup is O(1) with no span
+        // hashing, no text comparison and no allocation while unchanged.
+        let cache_key = match item.shape_tag {
+            Some(tag) => ShapeCacheKey::Tag(tag),
+            None => ShapeCacheKey::Text(shaped_key_hash(
+                item,
+                family_name,
+                font_size,
+                line_height,
+                item.width,
+            )),
+        };
+        if let Some(bucket) = shaped.get_mut(&cache_key) {
             if let Some((index, entry)) = bucket.iter_mut().enumerate().find(|(_, entry)| {
-                shaped_key_matches(
-                    &entry.key,
-                    item,
-                    family_name,
-                    font_size,
-                    line_height,
-                    item.width,
-                )
+                item.shape_tag.is_some()
+                    || shaped_key_matches(
+                        &entry.key,
+                        item,
+                        family_name,
+                        font_size,
+                        line_height,
+                        item.width,
+                    )
             }) {
                 entry.last_used = frame;
-                handles.push((hash, index));
+                handles.push((cache_key, index));
                 continue;
             }
         }
@@ -585,22 +605,22 @@ fn shape_items(
                 })
                 .collect(),
         };
-        let bucket = shaped.entry(hash).or_default();
+        let bucket = shaped.entry(cache_key).or_default();
         let index = bucket.len();
         bucket.push(ShapedEntry {
             key,
             buffer,
             last_used: frame,
         });
-        handles.push((hash, index));
+        handles.push((cache_key, index));
     }
     handles
 }
 
 fn build_text_areas<'a>(
     items: &[TextItem],
-    keys: &[(u64, usize)],
-    shaped: &'a HashMap<u64, Vec<ShapedEntry>>,
+    keys: &[(ShapeCacheKey, usize)],
+    shaped: &'a HashMap<ShapeCacheKey, Vec<ShapedEntry>>,
     width: u32,
     height: u32,
 ) -> Vec<TextArea<'a>> {
@@ -1134,22 +1154,22 @@ impl Renderer {
         if count <= 2048 {
             return;
         }
-        let mut stale: Vec<(u64, u64, usize)> = Vec::new();
-        for (hash, bucket) in &self.shaped {
+        let mut stale: Vec<(u64, ShapeCacheKey, usize)> = Vec::new();
+        for (key, bucket) in &self.shaped {
             for (index, entry) in bucket.iter().enumerate() {
                 if entry.last_used < frame {
-                    stale.push((entry.last_used, *hash, index));
+                    stale.push((entry.last_used, *key, index));
                 }
             }
         }
         stale.sort_by_key(|entry| entry.0);
         let remove_count = count.saturating_sub(2048);
-        let mut per_bucket: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (_, hash, index) in stale.into_iter().take(remove_count) {
-            per_bucket.entry(hash).or_default().push(index);
+        let mut per_bucket: HashMap<ShapeCacheKey, Vec<usize>> = HashMap::new();
+        for (_, key, index) in stale.into_iter().take(remove_count) {
+            per_bucket.entry(key).or_default().push(index);
         }
-        for (hash, mut indices) in per_bucket {
-            if let Some(bucket) = self.shaped.get_mut(&hash) {
+        for (key, mut indices) in per_bucket {
+            if let Some(bucket) = self.shaped.get_mut(&key) {
                 indices.sort_unstable_by(|a, b| b.cmp(a));
                 for index in indices {
                     if index < bucket.len() {
@@ -1580,6 +1600,22 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// Identity of the active shaping font setup (families and whether their
+    /// preferred faces are installed). Terminal row tags mix this in so a font
+    /// change invalidates shaped glyphs without content hashing.
+    pub fn shaping_font_generation(&mut self) -> u64 {
+        let mono = self.mono_family.clone();
+        let ui = self.ui_family.clone();
+        let mono_installed = self.is_installed(&mono);
+        let ui_installed = self.is_installed(&ui);
+        let mut hasher = ShapedHasher::new();
+        hasher.write_str(&mono);
+        hasher.write_u8(mono_installed as u8);
+        hasher.write_str(&ui);
+        hasher.write_u8(ui_installed as u8);
+        hasher.finish()
     }
 
     /// Measure the advance width of a single-line string in physical pixels.
@@ -2229,6 +2265,41 @@ mod tests {
         assert_ne!(
             h1,
             shaped_key_hash(&item, "JetBrains Mono", 14.0, 19.0, Some(120.0))
+        );
+    }
+
+    #[test]
+    fn shape_cache_tag_keys_distinguish_row_style_and_run() {
+        use std::collections::HashSet;
+        let base = ShapeTag {
+            slot: 7,
+            line_generation: 11,
+            style_generation: 13,
+            index: 17,
+        };
+        let keys = [
+            ShapeCacheKey::Tag(base),
+            ShapeCacheKey::Tag(ShapeTag { slot: 8, ..base }),
+            ShapeCacheKey::Tag(ShapeTag {
+                line_generation: 12,
+                ..base
+            }),
+            ShapeCacheKey::Tag(ShapeTag {
+                style_generation: 14,
+                ..base
+            }),
+            ShapeCacheKey::Tag(ShapeTag { index: 18, ..base }),
+            ShapeCacheKey::Text(base.index as u64),
+        ];
+        let unique: HashSet<ShapeCacheKey> = keys.iter().copied().collect();
+        assert_eq!(unique.len(), keys.len());
+        assert_ne!(
+            ShapeCacheKey::Tag(base),
+            ShapeCacheKey::Tag(ShapeTag { index: 18, ..base })
+        );
+        assert_eq!(
+            ShapeCacheKey::Tag(base),
+            ShapeCacheKey::Tag(ShapeTag { ..base })
         );
     }
 

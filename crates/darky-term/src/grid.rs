@@ -2,6 +2,13 @@
 
 use crate::color::{Cell, Pen};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_LINE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_line_generation() -> u64 {
+    NEXT_LINE_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Character sets selectable with G0-G3 and single shifts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,11 +29,25 @@ pub enum LineSize {
     DoubleHeightBottom,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Line {
     pub cells: Vec<Cell>,
     pub wrapped: bool,
     pub size_attr: LineSize,
+    /// Monotonic content generation. Every mutation bumps it and the renderer
+    /// keys shaped-text reuse on it instead of re-hashing row text each frame.
+    generation: u64,
+}
+
+impl Clone for Line {
+    fn clone(&self) -> Self {
+        Self {
+            cells: self.cells.clone(),
+            wrapped: self.wrapped,
+            size_attr: self.size_attr,
+            generation: next_line_generation(),
+        }
+    }
 }
 
 impl Line {
@@ -35,13 +56,26 @@ impl Line {
             cells: vec![Cell::blank(pen); cols],
             wrapped: false,
             size_attr: LineSize::Normal,
+            generation: next_line_generation(),
         }
+    }
+
+    /// A unique generation for every content/style mutation of this line.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Invalidate any cached shaped text derived from this line.
+    #[inline]
+    pub fn touch(&mut self) {
+        self.generation = next_line_generation();
     }
 
     pub fn resize(&mut self, cols: usize, pen: &Pen) {
         if cols == self.cells.len() {
             return;
         }
+        self.touch();
         if cols < self.cells.len() {
             // Never leave half of a wide cell behind.
             if self.cells.get(cols).map(|c| c.is_spacer()).unwrap_or(false) && cols > 0 {
@@ -59,6 +93,7 @@ impl Line {
         }
         self.wrapped = false;
         self.size_attr = LineSize::Normal;
+        self.touch();
     }
 }
 
@@ -182,8 +217,13 @@ impl Scrollback {
         // but soft-wrapped lines need every cell so reflow can re-join them.
         if !line.wrapped {
             let blank = Cell::default();
+            let mut trimmed = false;
             while line.cells.last() == Some(&blank) {
                 line.cells.pop();
+                trimmed = true;
+            }
+            if trimmed {
+                line.touch();
             }
         }
         self.lines.push_back(line);
@@ -407,5 +447,51 @@ pub fn reflow_primary(
         scrolled_lines: new_scrolled,
         row_map,
         cursor: (screen.cursor_x, screen.cursor_y),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::Pen;
+
+    #[test]
+    fn line_generation_bumps_on_content_mutations_and_clones() {
+        let pen = Pen::default();
+        let mut line = Line::new(4, &pen);
+        let g0 = line.generation();
+        line.touch();
+        let g1 = line.generation();
+        assert_ne!(g0, g1);
+        line.resize(6, &pen);
+        let g2 = line.generation();
+        assert_ne!(g1, g2);
+        // Resizing to the same width is a no-op and keeps the generation.
+        line.resize(6, &pen);
+        assert_eq!(g2, line.generation());
+        let clone = line.clone();
+        assert_ne!(clone.generation(), g2);
+        assert_eq!(clone.cells.len(), line.cells.len());
+        line.clear(&pen);
+        assert_ne!(line.generation(), g2);
+    }
+
+    #[test]
+    fn scrollback_push_touches_only_when_trimming_blanks() {
+        let pen = Pen::default();
+        let mut scrollback = Scrollback::new(4);
+        let mut line = Line::new(3, &pen);
+        line.cells[2].ch = 'x';
+        let generation = line.generation();
+        scrollback.push(line);
+        assert_eq!(scrollback.lines[0].generation(), generation);
+        assert_eq!(scrollback.lines[0].cells.len(), 3);
+        let mut trimmed = Line::new(3, &pen);
+        trimmed.cells[0].ch = 'a';
+        let before = trimmed.generation();
+        scrollback.push(trimmed);
+        let after = scrollback.lines[1].generation();
+        assert_ne!(before, after);
+        assert_eq!(scrollback.lines[1].cells.len(), 1);
     }
 }

@@ -13,7 +13,9 @@ is no Gradle project and no Kotlin:
   `DarkyActivity` (the `NativeActivity` host, JNI callbacks, clipboard
   marshalling, inbound `ACTION_SEND` handling and native bridges for toasts,
   notifications, battery/network status, media scan, dialogs, vibration,
-  pointer icon, storage/system settings, diagnostics and share intents),
+  pointer icon, storage/system settings, diagnostics and share intents; it
+  also hosts the custom `DarkyImeView`/`DarkyInputConnection`, reports IME
+  insets and forwards IME commit/preedit/delete/key/action callbacks),
   `DarkyService` (foreground session service and wake lock),
   `DarkyNotifications` (notification channel and builder helpers with stable
   ID, urgency and cancel support), `DarkyClipboardProvider` (read-only content
@@ -50,13 +52,15 @@ across backgrounding so tabs and shells survive relaunch.
 
 ## Windowing, rendering and fonts
 
-- **Windowing and GLES path.** winit's `android-native-activity` backend drives
-  the event loop. On Android `wgpu` is restricted to the `GL` backend because a
-  Vulkan Android-surface connection conflicts with EGL presentation. The device
-  requests `downlevel_webgl2_defaults()` widened via `using_resolution`,
-  `using_alignment` and `or_worse_values_from(adapter.limits())`, matching what
-  phones' GLES drivers expose. `vendor/glyphon` carries a one-line WGSL fix
-  removing `@invariant` from the position output (naga 30 otherwise emits
+- **Windowing and GPU path.** winit's `android-native-activity` backend drives
+  the event loop. On Android `can_create_surfaces` tries the `Vulkan` backend
+  first and falls back to `GL`; every attempt builds a fresh instance, surface,
+  adapter and device, drops failed resources inside `catch_unwind` and creates
+  the surface only after backend selection so an EGL/Vulkan conflict cannot leak
+  state. Android device limits request `downlevel_webgl2_defaults()` widened via
+  `using_resolution`, `using_alignment` and `or_worse_values_from` to match
+  phone drivers. `vendor/glyphon` carries a one-line WGSL fix removing
+  `@invariant` from the position output (naga 30 otherwise emits
   `invariant gl_FragCoord`, which GLES rejects); the workspace patches
   `glyphon` to that local path.
 - **Render caches and passes.** Shaped text runs are cached by an FNV-1a
@@ -69,9 +73,11 @@ across backgrounding so tabs and shells survive relaunch.
   downsample/upsample pairs and is bounded by the surface size. Opaque frames
   whose surface format matches the offscreen render format render directly to
   the swapchain; transparent or other-format frames render to the offscreen
-  texture and are composited afterwards. The `ShapedKey` cache still hashes
-  and clones every row each frame; generation/dirty-row caching is not
-  implemented yet.
+  texture and are composited afterwards. Terminal rows additionally carry a
+  monotonic content `generation` with per-row dirty tracking; shaped rows are
+  looked up by that generation and style/theme/font `ShapeTag` inputs instead
+  of cloning and hashing row text every frame (plain text and overlay runs
+  still use the hash-validated text key).
 - **Fonts.** `fontdb` does not scan Android's font directories, so Android
   builds embed JetBrains Mono (regular, medium, bold, italic, bold-italic),
   Vazirmatn from `assets/fonts/` with their OFL licences and select them by
@@ -90,12 +96,20 @@ across backgrounding so tabs and shells survive relaunch.
 The surface is full-screen and the background fills all of it; the toolbar,
 terminal, settings card and bottom keybar are laid out inside `ui::Insets`
 derived from `content_rect()`/`content_insets()` each frame, covering display
-cutouts, status/navigation bars and the soft keyboard. On Android only a
-vertical `delta > 64px` from the observed base bottom inset marks the IME
-visible (so a navigation-bar change while hidden does not); `sync_keyboard_state`
-reconciles `ui.mobile_keyboard` with that inset because system Back can hide
-the keyboard without delivering a key event. The app falls back to
-`show_soft_input`/`hide_soft_input` when winit's IME state is stale.
+cutouts, status/navigation bars and the soft keyboard. The Activity installs a
+tiny focusable `DarkyImeView` (`onCheckIsTextEditor` true) with a
+`DarkyInputConnection` that forwards commits, preedit, deletions, key events
+and editor actions over JNI into a bounded Rust queue (256 entries) drained
+from `proxy_wake_up`; enter/backspace/escape/tab/arrows/navigation/F1–F12 and
+meta modifiers map onto Kitty key codes. `DarkyActivity.showIme()`/`hideIme()`
+are called directly when available and fall back to winit's
+`show_soft_input`/`hide_soft_input`. WindowInsets reports from API 30+ `Type`
+APIs (with a legacy bottom-inset visibility fallback) are combined with the
+surface rect in Rust: an IME shrink already reflected in the surface height is
+not subtracted twice. `sync_keyboard_state` prefers the reported IME
+visibility and only falls back to the scaled `64.0 * scale` bottom-inset
+threshold when no report exists, reconciling `ui.mobile_keyboard` because
+system Back can hide the keyboard without delivering a key event.
 
 The desktop title bar and window controls are hidden. The top toolbar keeps
 tab chips, new tab, search, command palette and settings; when tabs do not fit
@@ -174,8 +188,12 @@ tools, tmux, git, starship and dependencies) plus a pinned host runtime:
   digests and produces a separate `native/` directory for the build script;
   `scripts/build-android-runtime.sh` builds proot/talloc from verified sources
   and `scripts/build-android-helper.sh` builds the static C helper. Current
-  revisions are `ROOTFS_FORMAT_REVISION=4`, `RUNTIME_REVISION=12` and
-  `HELPER_REVISION=2` in the staging/build scripts.
+  revisions are `ROOTFS_FORMAT_REVISION=5`, `RUNTIME_REVISION=12` and
+  `HELPER_REVISION=2` in the staging/build scripts. The base package set stays
+  small; an optional development pack (`packaging/packs/dev.txt`) is installed
+  inside the guest with `darky install-pack dev` (apt update/install plus
+  fastfetch configuration), and additional packs are files parsed by
+  `helper_proto::pack_packages`.
 
 Guest setup runs on a background thread and reports progress to a first-launch
 modal with an error and **Retry** action; PTYs wait on the launch wrapper for
@@ -448,8 +466,11 @@ libraries and guest assets stored uncompressed before `zipalign -P 16 4` and
 absent. `scripts/build-android-release.sh` wraps a stripped optimized release
 build; `scripts/build-android-runtime.sh` and `scripts/build-android-helper.sh`
 rebuild the pinned runtime/helper; CI runs workspace tests, clippy, script,
-helper and Java compilation checks plus Android target checks. Distribution
-channels (GitHub Releases as primary, F-Droid metadata template under
+helper and Java compilation checks plus Android target checks. A separate CI
+job builds the x86_64 debug APK and runs an Android 35 x86_64 emulator smoke
+test that waits for GPU initialization (Vulkan or GLES fallback) and guest
+setup readiness, checks the process stays alive and rejects fatal logcat
+crashes. Distribution channels (GitHub Releases as primary, F-Droid metadata template under
 `packaging/fdroid/`, and the deferred Google Play requirements) are documented
 in `packaging/RELEASE.md`.
 

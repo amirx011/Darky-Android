@@ -12,6 +12,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.database.Cursor;
+import android.graphics.Rect;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -24,11 +25,28 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.text.InputType;
+import android.util.DisplayMetrics;
+import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.PointerIcon;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.CompletionInfo;
+import android.view.inputmethod.CorrectionInfo;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.ExtractedText;
+import android.view.inputmethod.ExtractedTextRequest;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import java.io.File;
@@ -77,6 +95,7 @@ public class DarkyActivity extends NativeActivity {
     private final ExecutorService pickExecutor = Executors.newSingleThreadExecutor();
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private DarkyImeView imeView;
 
     private native void nativeOnNotificationClicked(String id);
     private native void nativeOnFilePicked(String name);
@@ -86,6 +105,19 @@ public class DarkyActivity extends NativeActivity {
     private native void nativeOnUiModeChanged(int uiMode);
     private native void nativeOnExitRequested();
     private native void nativeOnSharedFile(String guestPath);
+    private native void nativeOnImeCommit(String text);
+    private native void nativeOnImePreedit(String text);
+    private native void nativeOnImeDelete(int beforeLength, int afterLength);
+    private native void nativeOnImeKey(int keyCode, int metaState);
+    private native void nativeOnImeAction(int actionId);
+    private native void nativeOnImeState(
+            int left,
+            int top,
+            int right,
+            int bottom,
+            boolean imeVisible,
+            boolean useInsets,
+            int screenHeight);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -96,6 +128,8 @@ public class DarkyActivity extends NativeActivity {
             return;
         }
         super.onCreate(savedInstanceState);
+        installImeInputView();
+        installImeInsetsTracking();
         requestNotificationPermissionIfNeeded();
         registerNetworkCallback();
         handleNotificationIntent(intent);
@@ -156,10 +190,27 @@ public class DarkyActivity extends NativeActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        View decor = imeDecorView();
+        if (decor != null) {
+            try {
+                decor.requestApplyInsets();
+            } catch (RuntimeException ignored) {
+                // Insets are refreshed on the next layout pass anyway.
+            }
+        }
+        ensureImeViewFocused();
         try {
             nativeOnStorageStateChanged();
         } catch (UnsatisfiedLinkError ignored) {
             // Native library is not loaded yet.
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            ensureImeViewFocused();
         }
     }
 
@@ -886,14 +937,16 @@ public class DarkyActivity extends NativeActivity {
                 if (Build.VERSION.SDK_INT >= 30) {
                     WindowInsetsController controller = window.getInsetsController();
                     if (controller != null) {
+                        // Darky handles status/navigation/IME insets in Rust. Keep
+                        // edge-to-edge even when leaving immersive mode so the
+                        // window stays full-screen and WindowInsets stays accurate.
+                        window.setDecorFitsSystemWindows(false);
                         if (enabled) {
-                            window.setDecorFitsSystemWindows(false);
                             controller.hide(WindowInsets.Type.statusBars()
                                     | WindowInsets.Type.navigationBars());
                             controller.setSystemBarsBehavior(
                                     WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
                         } else {
-                            window.setDecorFitsSystemWindows(true);
                             controller.show(WindowInsets.Type.statusBars()
                                     | WindowInsets.Type.navigationBars());
                         }
@@ -910,6 +963,409 @@ public class DarkyActivity extends NativeActivity {
                 decor.setSystemUiVisibility(flags);
             }
         });
+    }
+
+    private View imeDecorView() {
+        Window window = getWindow();
+        return window != null ? window.getDecorView() : null;
+    }
+
+    /** Small focusable view that hosts the custom InputConnection. */
+    private static final class DarkyImeView extends View {
+        private final DarkyActivity activity;
+
+        DarkyImeView(DarkyActivity activity) {
+            super(activity);
+            this.activity = activity;
+        }
+
+        @Override
+        public boolean onCheckIsTextEditor() {
+            return true;
+        }
+
+        @Override
+        public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            if (outAttrs == null) {
+                return null;
+            }
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
+                    | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                    | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+            outAttrs.initialSelStart = 0;
+            outAttrs.initialSelEnd = 0;
+            outAttrs.initialCapsMode = 0;
+            return new DarkyInputConnection(activity, this);
+        }
+    }
+
+    private void installImeInputView() {
+        if (imeView != null) {
+            return;
+        }
+        ViewGroup content = findViewById(android.R.id.content);
+        if (content == null) {
+            View decor = imeDecorView();
+            if (decor instanceof ViewGroup) {
+                content = (ViewGroup) decor;
+            }
+        }
+        if (content == null) {
+            return;
+        }
+        DarkyImeView view = new DarkyImeView(this);
+        view.setFocusable(true);
+        view.setFocusableInTouchMode(true);
+        view.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        view.setClickable(false);
+        view.setLongClickable(false);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(1, 1);
+        params.gravity = Gravity.TOP | Gravity.START;
+        content.addView(view, params);
+        imeView = view;
+        view.post(new Runnable() {
+            @Override
+            public void run() {
+                ensureImeViewFocused();
+            }
+        });
+    }
+
+    private void ensureImeViewFocused() {
+        if (imeView == null) {
+            return;
+        }
+        if (!imeView.hasFocus()) {
+            imeView.requestFocus();
+        }
+    }
+
+    /** Called from Rust through JNI to focus the IME view and show the IME. */
+    public boolean showIme() {
+        ensureImeViewFocused();
+        View target = imeView != null ? imeView : imeDecorView();
+        if (target == null) {
+            return false;
+        }
+        InputMethodManager imm =
+                (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm == null) {
+            return false;
+        }
+        return imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    /** Called from Rust through JNI to hide the soft keyboard. */
+    public void hideIme() {
+        View target = imeView != null ? imeView : imeDecorView();
+        if (target == null) {
+            return;
+        }
+        InputMethodManager imm =
+                (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.hideSoftInputFromWindow(target.getWindowToken(), 0);
+        }
+    }
+
+    private int imeScreenHeight() {
+        WindowManager wm = getWindowManager();
+        if (wm == null) {
+            return 0;
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                return wm.getMaximumWindowMetrics().getBounds().height();
+            } catch (RuntimeException ignored) {
+                // Fall through to the legacy display metrics path.
+            }
+        }
+        DisplayMetrics metrics = new DisplayMetrics();
+        wm.getDefaultDisplay().getRealMetrics(metrics);
+        return metrics.heightPixels;
+    }
+
+    /**
+     * Track system-bar and IME insets in Rust and keep the window edge-to-edge.
+     * On API 30+ WindowInsetsAnimation.Callback reports per-frame IME insets
+     * during the keyboard animation; older releases use root window insets.
+     */
+    private void installImeInsetsTracking() {
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        final View decor = window.getDecorView();
+        if (decor == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+            decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override
+                public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                    reportImeInsets(insets);
+                    return insets;
+                }
+            });
+            installImeAnimationCallback(decor);
+            decor.requestApplyInsets();
+            return;
+        }
+        decor.getViewTreeObserver().addOnGlobalLayoutListener(
+                new ViewTreeObserver.OnGlobalLayoutListener() {
+                    @Override
+                    public void onGlobalLayout() {
+                        WindowInsets insets = decor.getRootWindowInsets();
+                        if (insets != null) {
+                            reportImeInsets(insets);
+                            return;
+                        }
+                        Rect visible = new Rect();
+                        decor.getWindowVisibleDisplayFrame(visible);
+                        int rootHeight = decor.getRootView().getHeight();
+                        boolean imeVisible = rootHeight > 0
+                                && (rootHeight - visible.bottom) > rootHeight / 6;
+                        notifyImeState(0, 0, 0, 0, imeVisible, false, imeScreenHeight());
+                    }
+                });
+    }
+
+    private void installImeAnimationCallback(final View decor) {
+        if (Build.VERSION.SDK_INT < 30) {
+            return;
+        }
+        WindowInsetsAnimation.Callback callback = new WindowInsetsAnimation.Callback(
+                WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+            @Override
+            public WindowInsets onProgress(
+                    WindowInsets insets, List<WindowInsetsAnimation> runningAnimations) {
+                reportImeInsets(insets);
+                return insets;
+            }
+
+            @Override
+            public void onEnd(WindowInsetsAnimation animation) {
+                WindowInsets insets = decor.getRootWindowInsets();
+                if (insets != null) {
+                    reportImeInsets(insets);
+                }
+            }
+        };
+        decor.setWindowInsetsAnimationCallback(callback);
+    }
+
+    private void reportImeInsets(WindowInsets insets) {
+        if (insets == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            android.graphics.Insets bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+            boolean imeVisible = insets.isVisible(WindowInsets.Type.ime()) && ime.bottom > 0;
+            int left = Math.max(bars.left, ime.left);
+            int top = bars.top;
+            int right = Math.max(bars.right, ime.right);
+            int bottom = Math.max(bars.bottom, ime.bottom);
+            notifyImeState(left, top, right, bottom, imeVisible, true, imeScreenHeight());
+            return;
+        }
+        int systemBottom = insets.getSystemWindowInsetBottom();
+        int stableBottom = insets.getStableInsetBottom();
+        notifyImeState(0, 0, 0, 0, systemBottom > stableBottom + 1, false, imeScreenHeight());
+    }
+
+    private void notifyImeState(
+            int left,
+            int top,
+            int right,
+            int bottom,
+            boolean imeVisible,
+            boolean useInsets,
+            int screenHeight) {
+        try {
+            nativeOnImeState(
+                    left, top, right, bottom, imeVisible, useInsets, screenHeight);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library not loaded.
+        }
+    }
+
+    private void notifyImeCommit(String text) {
+        try {
+            nativeOnImeCommit(text);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library not loaded.
+        }
+    }
+
+    private void notifyImePreedit(String text) {
+        try {
+            nativeOnImePreedit(text);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library not loaded.
+        }
+    }
+
+    private void notifyImeDelete(int beforeLength, int afterLength) {
+        try {
+            nativeOnImeDelete(beforeLength, afterLength);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library not loaded.
+        }
+    }
+
+    private void notifyImeKey(int keyCode, int metaState) {
+        try {
+            nativeOnImeKey(keyCode, metaState);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library not loaded.
+        }
+    }
+
+    private void notifyImeAction(int actionId) {
+        try {
+            nativeOnImeAction(actionId);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library not loaded.
+        }
+    }
+
+    /** Bridges Android IME edits directly to the Rust terminal input queue. */
+    private static final class DarkyInputConnection extends BaseInputConnection {
+        private final DarkyActivity activity;
+
+        DarkyInputConnection(DarkyActivity activity, View targetView) {
+            super(targetView, false);
+            this.activity = activity;
+        }
+
+        @Override
+        public boolean commitText(CharSequence text, int newCursorPosition) {
+            if (text == null || text.length() == 0) {
+                activity.notifyImePreedit("");
+                return true;
+            }
+            activity.notifyImePreedit("");
+            activity.notifyImeCommit(text.toString());
+            return true;
+        }
+
+        @Override
+        public boolean setComposingText(CharSequence text, int newCursorPosition) {
+            activity.notifyImePreedit(text == null ? "" : text.toString());
+            return true;
+        }
+
+        @Override
+        public boolean finishComposingText() {
+            activity.notifyImePreedit("");
+            return true;
+        }
+
+        @Override
+        public boolean setComposingRegion(int start, int end) {
+            return true;
+        }
+
+        @Override
+        public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            if (beforeLength > 0 || afterLength > 0) {
+                activity.notifyImeDelete(beforeLength, afterLength);
+            }
+            return true;
+        }
+
+        @Override
+        public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+            if (beforeLength > 0 || afterLength > 0) {
+                activity.notifyImeDelete(beforeLength, afterLength);
+            }
+            return true;
+        }
+
+        @Override
+        public boolean sendKeyEvent(KeyEvent event) {
+            if (event != null && event.getAction() == KeyEvent.ACTION_DOWN) {
+                activity.notifyImeKey(event.getKeyCode(), event.getMetaState());
+            }
+            return true;
+        }
+
+        @Override
+        public boolean performEditorAction(int actionId) {
+            activity.notifyImeAction(actionId);
+            return true;
+        }
+
+        @Override
+        public boolean commitCompletion(CompletionInfo text) {
+            if (text != null && text.getText() != null) {
+                activity.notifyImeCommit(text.getText().toString());
+            }
+            return true;
+        }
+
+        @Override
+        public boolean commitCorrection(CorrectionInfo correctionInfo) {
+            if (correctionInfo != null && correctionInfo.getNewText() != null) {
+                activity.notifyImeCommit(correctionInfo.getNewText().toString());
+            }
+            return true;
+        }
+
+        @Override
+        public CharSequence getTextBeforeCursor(int length, int flags) {
+            return "";
+        }
+
+        @Override
+        public CharSequence getTextAfterCursor(int length, int flags) {
+            return "";
+        }
+
+        @Override
+        public CharSequence getSelectedText(int flags) {
+            return null;
+        }
+
+        @Override
+        public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
+            return null;
+        }
+
+        @Override
+        public int getCursorCapsMode(int reqModes) {
+            return 0;
+        }
+
+        @Override
+        public boolean setSelection(int start, int end) {
+            return true;
+        }
+
+        @Override
+        public boolean clearMetaKeyStates(int states) {
+            return true;
+        }
+
+        @Override
+        public boolean reportFullscreenMode(boolean enabled) {
+            return true;
+        }
+
+        @Override
+        public boolean beginBatchEdit() {
+            return true;
+        }
+
+        @Override
+        public boolean endBatchEdit() {
+            return true;
+        }
     }
 
     /** Called from Rust through JNI to share plain text via ACTION_SEND. */

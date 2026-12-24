@@ -84,3 +84,149 @@ jobs:
             -classpath "$platform/android.jar" \
             -d build/java-check \
             "${sources[@]}"
+
+  android-emulator-smoke:
+    name: Android x86_64 emulator smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-emulator-x86_64
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: >-
+            platforms;android-35
+            build-tools;35.0.0
+            platform-tools
+            emulator
+            system-images;android-35;google_apis;x86_64
+            ndk;28.2.13676358
+
+      - name: Install Debian guest staging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential make curl file patch podman
+
+      - name: Cache Debian guest assets and upstream sources
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/darky/android
+          key: darky-android-emulator-${{ runner.os }}-${{ hashFiles('scripts/android-rootfs.py', 'scripts/build-android-runtime.sh', 'scripts/build-android-helper.sh', 'packaging/android-runtime/**', 'packaging/android-helper/**', '.github/workflows/ci.yml') }}
+
+      - name: Build x86_64 debug APK
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          bash scripts/build-android.sh \
+            --target x86_64-linux-android \
+            --out build/darky-x86_64-debug.apk
+          test -s build/darky-x86_64-debug.apk
+
+      - name: Run emulator smoke test
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-$HOME/Android/Sdk}"
+          export ANDROID_HOME="$sdk"
+          export ANDROID_SDK_ROOT="$sdk"
+          adb="$sdk/platform-tools/adb"
+          emulator="$sdk/emulator/emulator"
+          avdmanager="$(find "$sdk/cmdline-tools" -path '*/bin/avdmanager' -type f | sort -V | tail -n1)"
+          if [ ! -e /dev/kvm ]; then
+            echo "KVM is unavailable on this runner" >&2
+            exit 1
+          fi
+          if [ ! -w /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          fi
+          ls -l /dev/kvm
+          echo no | "$avdmanager" create avd \
+            -n darky-smoke \
+            -k "system-images;android-35;google_apis;x86_64" \
+            --device pixel_5 \
+            --force
+          "$emulator" -avd darky-smoke \
+            -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect \
+            -camera-back none -camera-front none \
+            -memory 2048 > emulator.log 2>&1 &
+          emulator_pid=$!
+          cleanup() {
+            "$adb" emu kill >/dev/null 2>&1 || true
+            kill "$emulator_pid" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          "$adb" wait-for-device
+          boot_deadline=$((SECONDS + 300))
+          until [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
+            if [ "$SECONDS" -ge "$boot_deadline" ]; then
+              echo "emulator did not finish booting" >&2
+              tail -n 100 emulator.log >&2 || true
+              exit 1
+            fi
+            sleep 2
+          done
+          "$adb" shell input keyevent 82
+          "$adb" shell settings put global window_animation_scale 0
+          "$adb" shell settings put global transition_animation_scale 0
+          "$adb" shell settings put global animator_duration_scale 0
+          "$adb" install -r build/darky-x86_64-debug.apk
+          "$adb" logcat -c
+          "$adb" shell am start -W -n dev.darky.darky/.DarkyActivity
+          # Wait for GPU initialization (Vulkan or GLES fallback) and for the
+          # bundled Debian guest extraction to reach the ready state.
+          deadline=$((SECONDS + 360))
+          while true; do
+            logs="$("$adb" logcat -d -s darky:V 2>/dev/null || true)"
+            has_gpu=0
+            has_guest=0
+            printf '%s\n' "$logs" | grep -qF "GPU backend initialized" && has_gpu=1 || true
+            printf '%s\n' "$logs" | grep -qF "Android guest setup ready" && has_guest=1 || true
+            if [ "$has_gpu" -eq 1 ] && [ "$has_guest" -eq 1 ]; then
+              break
+            fi
+            if printf '%s\n' "$logs" | grep -qF "Android guest setup failed"; then
+              printf '%s\n' "$logs" >&2
+              exit 1
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "timed out waiting for Darky startup" >&2
+              printf '%s\n' "$logs" >&2
+              tail -n 100 emulator.log >&2 || true
+              exit 1
+            fi
+            sleep 3
+          done
+          pid="$("$adb" shell pidof dev.darky.darky | tr -d '\r')"
+          test -n "$pid"
+          sleep 5
+          "$adb" shell pidof dev.darky.darky | grep -q .
+          if "$adb" logcat -d --pid="$pid" | grep -E "FATAL EXCEPTION|AndroidRuntime: Shutting down VM|SIGSEGV|panicked at" >/dev/null; then
+            "$adb" logcat -d --pid="$pid" >&2
+            exit 1
+          fi
+          echo "smoke ok: pid=$pid"
+          "$adb" logcat -d -s darky:V
+          "$adb" exec-out screencap -p > build/emulator-smoke.png || true
+
+      - name: Upload smoke logs and screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-smoke
+          path: |
+            build/emulator-smoke.png
+            emulator.log
+          if-no-files-found: ignore

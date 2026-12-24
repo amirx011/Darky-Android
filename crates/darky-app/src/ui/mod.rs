@@ -274,6 +274,7 @@ impl<'a> FrameBuilder<'a> {
             }],
             width: None,
             clip,
+            shape_tag: None,
         };
         if self.overlay_layer {
             self.scene.overlay_text(item);

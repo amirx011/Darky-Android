@@ -244,3 +244,45 @@ pub(crate) fn encode_mime_rdata_reply(mime: &str, id: Option<&str>, data: &[u8])
         None => format!("\x1b]5522;type=rdata;mime={mime};{encoded}\x1b\\").into_bytes(),
     }
 }
+
+/// Latest IME/system-bar inset report from the Android Activity.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ReportedSurfaceInsets {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub screen_height: f32,
+    pub use_insets: bool,
+}
+
+/// Combine content-rect insets with the Java `WindowInsets` report without
+/// double-counting an IME resize already reflected in the surface height.
+/// `base` is the inset derived from `content_rect()` relative to the surface.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn combine_surface_insets(
+    width: u32,
+    height: u32,
+    base: (f32, f32, f32, f32),
+    reported: Option<ReportedSurfaceInsets>,
+) -> (f32, f32, f32, f32) {
+    let (mut left, mut top, mut right, mut bottom) = base;
+    if let Some(report) = reported {
+        if report.use_insets {
+            left = left.max(report.left);
+            top = top.max(report.top);
+            right = right.max(report.right);
+            let shrunk = (report.screen_height - height as f32).max(0.0);
+            let extra_bottom = (report.bottom - shrunk).max(0.0);
+            bottom = bottom.max(extra_bottom);
+        }
+    }
+    let max_w = width as f32;
+    let max_h = height as f32;
+    left = left.clamp(0.0, max_w);
+    right = right.clamp(0.0, max_w);
+    top = top.clamp(0.0, max_h);
+    bottom = bottom.clamp(0.0, max_h);
+    (left, top, right, bottom)
+}

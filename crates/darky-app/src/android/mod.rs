@@ -35,7 +35,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -48,6 +48,24 @@ static ANDROID_GUEST_PATHS: RwLock<Option<AndroidGuestPaths>> = RwLock::new(None
 static NOTIFICATION_PROXY: RwLock<Option<winit::event_loop::EventLoopProxy>> = RwLock::new(None);
 static NOTIFICATION_CLICKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SHARED_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static IME_EVENTS: Mutex<Vec<ImeEvent>> = Mutex::new(Vec::new());
+static IME_INSET_LEFT: AtomicI32 = AtomicI32::new(0);
+static IME_INSET_TOP: AtomicI32 = AtomicI32::new(0);
+static IME_INSET_RIGHT: AtomicI32 = AtomicI32::new(0);
+static IME_INSET_BOTTOM: AtomicI32 = AtomicI32::new(0);
+static IME_SCREEN_HEIGHT: AtomicI32 = AtomicI32::new(0);
+static IME_VISIBLE: AtomicBool = AtomicBool::new(false);
+static IME_USE_INSETS: AtomicBool = AtomicBool::new(false);
+static IME_STATE_REPORTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImeEvent {
+    Commit(String),
+    Preedit(String),
+    Delete { before: i32, after: i32 },
+    Key { key_code: i32, meta_state: i32 },
+    Action(i32),
+}
 static PICK_RESULT: Mutex<Option<mpsc::Sender<Option<String>>>> = Mutex::new(None);
 static PICK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STORAGE_ACCESS_REQUESTED: AtomicBool = AtomicBool::new(false);

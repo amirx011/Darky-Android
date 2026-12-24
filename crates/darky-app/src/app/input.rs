@@ -4,49 +4,15 @@ impl App {
     pub(crate) fn set_soft_keyboard(&mut self, show: bool) {
         #[cfg(target_os = "android")]
         {
-            if let Some(window) = &self.window {
-                let result = if show {
-                    let caps = winit::window::ImeCapabilities::new()
-                        .with_hint_and_purpose()
-                        .with_cursor_area();
-                    let data = winit::window::ImeRequestData::default()
-                        .with_hint_and_purpose(
-                            winit::window::ImeHint::NONE,
-                            winit::window::ImePurpose::Normal,
-                        )
-                        .with_cursor_area(
-                            winit::dpi::LogicalPosition::new(0.0, 0.0).into(),
-                            winit::dpi::LogicalSize::new(0.0, 0.0).into(),
-                        );
-                    let result = match winit::window::ImeEnableRequest::new(caps, data) {
-                        Some(enable) => window.request_ime_update(
-                            winit::window::ImeRequest::Enable(enable),
-                        ),
-                        None => {
-                            // Capabilities and initial values are constructed
-                            // together above, so this only happens if winit
-                            // changes their validation; ask Android directly.
-                            log::warn!("could not build IME enable request");
-                            crate::android::show_soft_keyboard();
-                            Ok(())
-                        }
-                    };
-                    if result.is_err() {
-                        // Android hid the keyboard on its own (system Back);
-                        // winit still thinks IME is enabled, so ask directly.
-                        crate::android::show_soft_keyboard();
-                    }
-                    result
-                } else {
-                    let result = window.request_ime_update(winit::window::ImeRequest::Disable);
-                    crate::android::hide_soft_keyboard();
-                    result
-                };
-                log::info!(
-                    "soft keyboard show={show} result={result:?} document={:?}",
-                    crate::android::content_rect()
-                );
+            if show {
+                crate::android::show_soft_keyboard();
+            } else {
+                crate::android::hide_soft_keyboard();
             }
+            log::info!(
+                "soft keyboard show={show} document={:?}",
+                crate::android::content_rect()
+            );
             self.ui.mobile_keyboard = show;
             self.request_redraw();
         }
@@ -222,6 +188,93 @@ impl App {
             self.send_active(&bytes);
         }
         self.request_redraw();
+    }
+
+    #[cfg(target_os = "android")]
+    fn submit_terminal_input(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.last_input = Instant::now();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selection = None;
+        }
+        self.send_active(bytes);
+        self.request_redraw();
+    }
+
+    #[cfg(target_os = "android")]
+    fn emit_ime_key(&mut self, code: u32, text: Option<String>, extra_mods: u8) {
+        let mods = self.mobile_key_mods()
+            | (extra_mods & (KITTY_MOD_SHIFT | KITTY_MOD_ALT | KITTY_MOD_CTRL | KITTY_MOD_SUPER));
+        let bytes = {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            encode_mobile_key_bytes(&tab.terminal, code, text, mods)
+        };
+        self.clear_mobile_key_mods();
+        self.submit_terminal_input(&bytes);
+    }
+
+    /// Queue-driven IME preedit (composing text) shown without sending it.
+    #[cfg(target_os = "android")]
+    pub(crate) fn handle_ime_preedit(&mut self, text: &str) {
+        if self.ui.preedit != text {
+            self.ui.preedit = text.to_string();
+            self.request_redraw();
+        }
+    }
+
+    /// Handle `InputConnection.sendKeyEvent` (Enter, Backspace, arrows, F-keys).
+    #[cfg(target_os = "android")]
+    pub(crate) fn handle_ime_key(&mut self, key_code: i32, meta_state: i32) {
+        let Some((code, text, meta_mods)) = ime_key_event(key_code, meta_state) else {
+            return;
+        };
+        self.emit_ime_key(code, text, meta_mods);
+    }
+
+    /// Handle `deleteSurroundingText(±)` from predictive keyboards.
+    #[cfg(target_os = "android")]
+    pub(crate) fn handle_ime_delete(&mut self, before: i32, after: i32) {
+        let before = before.clamp(0, 128) as usize;
+        let after = after.clamp(0, 128) as usize;
+        if before == 0 && after == 0 {
+            return;
+        }
+        let mods = self.mobile_key_mods();
+        let bytes = {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            let mut out = Vec::new();
+            for _ in 0..before {
+                out.extend_from_slice(&encode_mobile_key_bytes(
+                    &tab.terminal,
+                    KITTY_KEY_BACKSPACE,
+                    Some("\x7f".to_string()),
+                    mods,
+                ));
+            }
+            for _ in 0..after {
+                out.extend_from_slice(&encode_mobile_key_bytes(
+                    &tab.terminal,
+                    KITTY_KEY_DELETE,
+                    None,
+                    mods,
+                ));
+            }
+            out
+        };
+        self.clear_mobile_key_mods();
+        self.submit_terminal_input(&bytes);
+    }
+
+    /// IME action button (Done/Send/Go/Search) behaves like Enter in a shell.
+    #[cfg(target_os = "android")]
+    pub(crate) fn handle_ime_action(&mut self, _action_id: i32) {
+        self.emit_ime_key(KITTY_KEY_ENTER, Some("\r".to_string()), 0);
     }
 
     pub(crate) fn toggle_mobile_modifier(&mut self, ctrl: bool, now: Instant) {

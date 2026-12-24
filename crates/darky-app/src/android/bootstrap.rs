@@ -1306,6 +1306,10 @@ pub(crate) fn start_android_guest_setup(app: &AndroidApp, paths: AndroidGuestPat
                     Ok(()) => {
                         GUEST_SETUP_RUNNING.store(false, Ordering::SeqCst);
                         update_guest_setup(GuestSetupPhase::Ready, 1.0, None);
+                        log::info!(
+                            "Android guest setup ready for {}",
+                            android_abi()
+                        );
                     }
                     Err(err) => mark_fail(&paths, &err),
                 }

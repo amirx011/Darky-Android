@@ -117,9 +117,26 @@ pub(crate) fn android_timezone() -> Option<String> {
     .filter(|value| !value.trim().is_empty())
 }
 
-/// Show the soft keyboard even if winit already believes IME is enabled
-/// (e.g. Android hid it with the system Back gesture).
+/// Show the soft keyboard using the custom IME input view in `DarkyActivity`,
+/// falling back to winit's Android input method when JNI is unavailable.
 pub fn show_soft_keyboard() {
+    let java_result = with_activity_checked(|env, activity| {
+        let shown = env
+            .call_method(
+                activity,
+                jni_str!("showIme"),
+                jni_sig!("()Z"),
+                &[],
+            )?
+            .z()?;
+        Ok(shown)
+    });
+    match java_result {
+        Some(Ok(true)) => return,
+        Some(Ok(false)) => log::debug!("DarkyActivity.showIme() returned false; using winit fallback"),
+        Some(Err(err)) => log::warn!("DarkyActivity.showIme() failed: {err:?}"),
+        None => {}
+    }
     if let Ok(guard) = APP.read() {
         if let Some(app) = guard.as_ref() {
             app.show_soft_input(true);
@@ -128,6 +145,16 @@ pub fn show_soft_keyboard() {
 }
 
 pub fn hide_soft_keyboard() {
+    let java_result = with_activity_checked(|env, activity| {
+        env.call_method(activity, jni_str!("hideIme"), jni_sig!("()V"), &[])?;
+        Ok(())
+    });
+    if matches!(java_result, Some(Ok(()))) {
+        return;
+    }
+    if let Some(Err(err)) = java_result {
+        log::warn!("DarkyActivity.hideIme() failed: {err:?}");
+    }
     if let Ok(guard) = APP.read() {
         if let Some(app) = guard.as_ref() {
             app.hide_soft_input(false);
@@ -751,15 +778,35 @@ pub fn content_rect() -> Option<(i32, i32, i32, i32)> {
     Some((rect.left, rect.top, rect.right, rect.bottom))
 }
 
-/// Space occupied by system bars around the full-screen surface, in physical
-/// pixels, as (left, top, right, bottom).
+/// Space occupied by system bars and the soft keyboard around the
+/// full-screen surface, in physical pixels, as (left, top, right, bottom).
 pub fn content_insets(width: u32, height: u32) -> Option<(f32, f32, f32, f32)> {
-    let (left, top, right, bottom) = content_rect()?;
-    let left = left.clamp(0, width as i32) as f32;
-    let top = top.clamp(0, height as i32) as f32;
-    let right = (width as i32 - right).clamp(0, width as i32) as f32;
-    let bottom = (height as i32 - bottom).clamp(0, height as i32) as f32;
-    Some((left, top, right, bottom))
+    let rect = content_rect();
+    let reported = ime_insets_reported();
+    if rect.is_none() && !reported {
+        return None;
+    }
+    let base = match rect {
+        Some((left, top, right, bottom)) => (
+            left.clamp(0, width as i32) as f32,
+            top.clamp(0, height as i32) as f32,
+            (width as i32 - right).clamp(0, width as i32) as f32,
+            (height as i32 - bottom).clamp(0, height as i32) as f32,
+        ),
+        None => (0.0, 0.0, 0.0, 0.0),
+    };
+    let reported = reported.then(|| {
+        let (left, top, right, bottom, screen_height, use_insets) = ime_inset_values();
+        crate::ReportedSurfaceInsets {
+            left,
+            top,
+            right,
+            bottom,
+            screen_height,
+            use_insets,
+        }
+    });
+    Some(crate::combine_surface_insets(width, height, base, reported))
 }
 
 /// Run the Java-side background survival diagnostics (SDK, battery

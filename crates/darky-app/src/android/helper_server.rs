@@ -344,10 +344,27 @@ pub(crate) fn dispatch_android_helper(args: &[String]) -> (i32, String, String) 
                 )
             }
         }
+        "install-pack" => match args.get(1).map(String::as_str) {
+            Some(pack) if args.len() == 2 => match helper_proto::pack_packages(pack) {
+                Some(packages) => dispatch_install_pack(pack, &packages),
+                None => (
+                    1,
+                    String::new(),
+                    format!(
+                        "Darky helper: unknown pack: {pack} (available: dev)\n"
+                    ),
+                ),
+            },
+            _ => (
+                1,
+                String::new(),
+                "Darky helper: usage: darky install-pack <dev>\n".to_string(),
+            ),
+        },
         "version" => (0, format!("{}\n", env!("CARGO_PKG_VERSION")), String::new()),
         "help" | "--help" | "-h" => (
             0,
-            "Darky helper commands: open-url <url>, clipboard-get, clipboard-set <text>, setup-storage, wake-lock, wake-unlock, rc <subcommand>, share <file>|--text <text>, pick-file, storage-get, toast <message>, notification [--id ID] [--urgency low|default|high] <title> [body], notification-cancel <id>, battery-status, network-info, media-scan <path>, dialog [--title TITLE] <message>, vibrate [ms], reload-settings, rc-intent-enable, rc-intent-disable, version, help\n"
+            "Darky helper commands: open-url <url>, clipboard-get, clipboard-set <text>, setup-storage, wake-lock, wake-unlock, rc <subcommand>, share <file>|--text <text>, pick-file, storage-get, toast <message>, notification [--id ID] [--urgency low|default|high] <title> [body], notification-cancel <id>, battery-status, network-info, media-scan <path>, dialog [--title TITLE] <message>, vibrate [ms], install-pack <dev>, reload-settings, rc-intent-enable, rc-intent-disable, version, help\n"
                 .to_string(),
             String::new(),
         ),
@@ -355,6 +372,48 @@ pub(crate) fn dispatch_android_helper(args: &[String]) -> (i32, String, String) 
             1,
             String::new(),
             format!("Darky helper: unsupported command: {other}\n"),
+        ),
+    }
+}
+
+fn dispatch_install_pack(pack: &str, packages: &[&str]) -> (i32, String, String) {
+    let fmt_output = |output: std::process::Output| -> (i32, String, String) {
+        (
+            output.status.code().unwrap_or(1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    match run_guest_package_command(&["/usr/bin/apt-get", "update"]) {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => return fmt_output(output),
+        Err(err) => {
+            return (
+                1,
+                String::new(),
+                format!("Darky helper: could not update apt lists for pack {pack}: {err}\n"),
+            );
+        }
+    }
+    let mut command: Vec<&str> = vec![
+        "/usr/bin/apt-get",
+        "install",
+        "--yes",
+        "--no-install-recommends",
+    ];
+    command.extend(packages.iter().copied());
+    match run_guest_package_command(&command) {
+        Ok(output) => {
+            let (code, stdout, stderr) = fmt_output(output);
+            if code == 0 {
+                configure_guest_fastfetch();
+            }
+            (code, stdout, stderr)
+        }
+        Err(err) => (
+            1,
+            String::new(),
+            format!("Darky helper: could not install pack {pack}: {err}\n"),
         ),
     }
 }

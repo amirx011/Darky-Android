@@ -185,7 +185,7 @@ impl Terminal {
                 self.active_screen_mut().wrap_next = false;
                 let end = bottom.min(self.dirty_rows.len().saturating_sub(1));
                 if y <= end {
-                    self.dirty_rows[y..=end].fill(true);
+                    self.mark_rows(y, end);
                 }
                 self.dirty = true;
             }
@@ -205,7 +205,7 @@ impl Terminal {
                 self.active_screen_mut().wrap_next = false;
                 let end = bottom.min(self.dirty_rows.len().saturating_sub(1));
                 if y <= end {
-                    self.dirty_rows[y..=end].fill(true);
+                    self.mark_rows(y, end);
                 }
                 self.dirty = true;
             }
@@ -963,9 +963,9 @@ impl Terminal {
                 if self.reverse_video != on {
                     self.reverse_video = on;
                     std::mem::swap(&mut self.default_fg, &mut self.default_bg);
+                    self.touch_colors();
                 }
-                self.dirty = true;
-                self.dirty_rows.fill(true);
+                self.mark_all_dirty();
             }
             6 => {
                 let left = self.horizontal_margins().0;
@@ -1069,8 +1069,7 @@ impl Terminal {
             2026 => {
                 self.synchronized_output = on;
                 if !on {
-                    self.dirty = true;
-                    self.dirty_rows.fill(true);
+                    self.mark_all_dirty();
                 }
             }
             2027 => self.unicode_core = on,

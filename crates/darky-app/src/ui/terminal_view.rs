@@ -1,4 +1,76 @@
 use super::*;
+use darky_render::ShapeTag;
+use std::cell::Cell;
+
+#[inline]
+fn mix_style(mut hash: u64, value: u64) -> u64 {
+    hash ^= value;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    hash.rotate_left(13)
+}
+
+fn terminal_base_style_generation(
+    term: &Terminal,
+    sel: Option<Selection>,
+    sel_bg: darky_term::Rgb,
+    sel_fg: darky_term::Rgb,
+    font_px: f32,
+    cell_h: f32,
+    scale: f32,
+    font_generation: u64,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = mix_style(h, term.palette_generation());
+    h = mix_style(h, font_generation);
+    h = mix_style(h, rgb_bits(sel_bg));
+    h = mix_style(h, rgb_bits(sel_fg));
+    h = mix_style(h, rgb_bits(term.theme_default_bg()));
+    h = mix_style(h, rgb_bits(term.theme_default_fg()));
+    h = mix_style(h, font_px.to_bits() as u64);
+    h = mix_style(h, cell_h.to_bits() as u64);
+    h = mix_style(h, scale.to_bits() as u64);
+    if let Some(sel) = sel {
+        h = mix_style(h, ((sel.anchor.0 as u64) << 32) | sel.anchor.1 as u64);
+        h = mix_style(h, ((sel.head.0 as u64) << 32) | sel.head.1 as u64);
+        h = mix_style(h, sel.mode as u64);
+    }
+    h
+}
+
+fn rgb_bits(rgb: darky_term::Rgb) -> u64 {
+    rgb[0] as u64 | ((rgb[1] as u64) << 8) | ((rgb[2] as u64) << 16)
+}
+
+/// Row-scoped style key: cursor blink/move and per-row glyph metrics only
+/// invalidate the row that actually changed, leaving the rest of the viewport
+/// reused from the shaping cache.
+#[allow(clippy::too_many_arguments)]
+fn terminal_row_style_generation(
+    base: u64,
+    term: &Terminal,
+    row: usize,
+    glyph_px: f32,
+    line_height: f32,
+    advance: f32,
+    cursor: (usize, usize),
+    focused: bool,
+    blink_on: bool,
+    scroll: usize,
+) -> u64 {
+    let mut h = base;
+    h = mix_style(h, glyph_px.to_bits() as u64);
+    h = mix_style(h, line_height.to_bits() as u64);
+    h = mix_style(h, advance.to_bits() as u64);
+    if row == cursor.1 {
+        h = mix_style(h, focused as u64);
+        h = mix_style(h, blink_on as u64);
+        h = mix_style(h, (scroll == 0) as u64);
+        h = mix_style(h, term.cursor_visible as u64);
+        h = mix_style(h, term.cursor_shape as u64);
+        h = mix_style(h, cursor.0 as u64);
+    }
+    h
+}
 
 impl<'a> FrameBuilder<'a> {
     pub(crate) fn draw_terminal(
@@ -78,6 +150,18 @@ impl<'a> FrameBuilder<'a> {
         let (theme_sel_bg, theme_sel_fg) = selection_colors(self.theme);
         let sel_bg = term.selection_bg.unwrap_or(theme_sel_bg);
         let sel_fg = term.selection_fg.unwrap_or(theme_sel_fg);
+        let font_generation = self.renderer.shaping_font_generation();
+        let base_style_generation = terminal_base_style_generation(
+            term,
+            sel,
+            sel_bg,
+            sel_fg,
+            font_px,
+            cell_h,
+            s,
+            font_generation,
+        );
+        let row_style_generation = Cell::new(base_style_generation);
 
         // Kitty graphics placements belong to the screen that created them.
         let top_i64 = term.scrolled_lines as i64 - term.scroll_offset as i64;
@@ -272,6 +356,7 @@ impl<'a> FrameBuilder<'a> {
         }
 
         let mut run: Option<TermRun> = None;
+        let row_tag = Cell::new(None::<(u64, u64)>);
         let flush_run = |scene: &mut Scene,
                          run: &mut Option<TermRun>,
                          draw_y: f32,
@@ -298,6 +383,14 @@ impl<'a> FrameBuilder<'a> {
                 clip.intersect(&Rect::new(x, row_y, w, cell_h))
             };
             let Some(clip_rect) = clip_rect else { return };
+            let shape_tag = row_tag.get().map(|(slot, line_generation)| ShapeTag {
+                slot,
+                line_generation,
+                style_generation: row_style_generation.get(),
+                // The run's start column is stable for a given line
+                // generation, unlike a counter that shifts when runs clip.
+                index: run.start as u32,
+            });
             scene.text(TextItem {
                 x,
                 y: draw_y,
@@ -312,6 +405,7 @@ impl<'a> FrameBuilder<'a> {
                 }],
                 width: None,
                 clip: Some(clip_rect.tuple()),
+                shape_tag,
             });
         };
 
@@ -320,9 +414,17 @@ impl<'a> FrameBuilder<'a> {
             if row_y + cell_h < var_clip.y || row_y > var_clip.bottom() {
                 continue;
             }
-            let Some(line) = term.view_line(row, scroll) else {
+            let Some((line_generation, line)) = term.view_line_with_generation(row, scroll)
+            else {
                 continue;
             };
+            let abs_row = if term.alt_active() {
+                term.scrolled_lines + row as u64
+            } else {
+                term.scrolled_lines.saturating_sub(scroll as u64) + row as u64
+            };
+            let slot = ((tab_id as u64) << 32) | (abs_row & 0xffff_ffff);
+            row_tag.set(Some((slot, line_generation)));
             let row_rtl_mask: Vec<bool> = if line
                 .cells
                 .iter()
@@ -370,6 +472,18 @@ impl<'a> FrameBuilder<'a> {
                     (row_y - cell_h, cell_h * 2.0, clip)
                 }
             };
+            row_style_generation.set(terminal_row_style_generation(
+                base_style_generation,
+                term,
+                row,
+                glyph_px,
+                line_height,
+                advance,
+                cursor,
+                focused,
+                self.blink_on,
+                scroll,
+            ));
             for col_i in 0..cols {
                 let Some(cell) = line.cells.get(col_i) else {
                     break;
@@ -490,6 +604,12 @@ impl<'a> FrameBuilder<'a> {
                                     _ => block.y,
                                 };
                                 let text_color = col(fg_rgb, 1.0);
+                                let shape_tag = row_tag.get().map(|(slot, line_generation)| ShapeTag {
+                                    slot,
+                                    line_generation,
+                                    style_generation: row_style_generation.get(),
+                                    index: col_i as u32,
+                                });
                                 self.scene.text(TextItem {
                                     x: tx,
                                     y: ty,
@@ -504,6 +624,7 @@ impl<'a> FrameBuilder<'a> {
                                     }],
                                     width: None,
                                     clip: Some(clip_rect.tuple()),
+                                    shape_tag,
                                 });
                             }
                         }

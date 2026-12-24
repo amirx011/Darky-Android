@@ -132,6 +132,65 @@ pub fn take_notification_clicks() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Queue one IME edit/key event delivered by the custom InputConnection.
+pub(crate) fn queue_ime_event(event: ImeEvent) {
+    if let Ok(mut queue) = IME_EVENTS.lock() {
+        if queue.len() >= 256 {
+            queue.remove(0);
+        }
+        queue.push(event);
+    }
+    wake_event_loop();
+}
+
+/// Drain queued IME events in arrival order for the winit event loop.
+pub fn take_ime_events() -> Vec<ImeEvent> {
+    IME_EVENTS
+        .lock()
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default()
+}
+
+/// Store the latest IME/system-bar inset report from `DarkyActivity`.
+pub(crate) fn update_ime_insets(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    visible: bool,
+    use_insets: bool,
+    screen_height: i32,
+) {
+    IME_INSET_LEFT.store(left, Ordering::Relaxed);
+    IME_INSET_TOP.store(top, Ordering::Relaxed);
+    IME_INSET_RIGHT.store(right, Ordering::Relaxed);
+    IME_INSET_BOTTOM.store(bottom, Ordering::Relaxed);
+    IME_SCREEN_HEIGHT.store(screen_height, Ordering::Relaxed);
+    IME_VISIBLE.store(visible, Ordering::Relaxed);
+    IME_USE_INSETS.store(use_insets, Ordering::Relaxed);
+    IME_STATE_REPORTED.store(true, Ordering::Release);
+    wake_event_loop();
+}
+
+pub(crate) fn ime_insets_reported() -> bool {
+    IME_STATE_REPORTED.load(Ordering::Acquire)
+}
+
+pub(crate) fn ime_inset_values() -> (f32, f32, f32, f32, f32, bool) {
+    (
+        IME_INSET_LEFT.load(Ordering::Relaxed) as f32,
+        IME_INSET_TOP.load(Ordering::Relaxed) as f32,
+        IME_INSET_RIGHT.load(Ordering::Relaxed) as f32,
+        IME_INSET_BOTTOM.load(Ordering::Relaxed) as f32,
+        IME_SCREEN_HEIGHT.load(Ordering::Relaxed) as f32,
+        IME_USE_INSETS.load(Ordering::Relaxed),
+    )
+}
+
+pub fn ime_visible_reported() -> Option<bool> {
+    ime_insets_reported().then(|| IME_VISIBLE.load(Ordering::Relaxed))
+}
+
 pub(crate) fn queue_notification_click(id: String) {
     if id.is_empty() {
         return;
@@ -255,6 +314,106 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnUiModeChanged<
         log::debug!("system UI mode changed before appearance receiver was ready");
     }
     wake_event_loop();
+}
+
+/// JNI entry point called by `DarkyActivity.nativeOnImeCommit`.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImeCommit<'local>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    text: JString<'local>,
+) {
+    let _ = unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            if text.as_raw().is_null() {
+                return Ok(());
+            }
+            let value = java_string(env, &text)?;
+            queue_ime_event(ImeEvent::Commit(value));
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// JNI entry point called by `DarkyActivity.nativeOnImePreedit`.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImePreedit<'local>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    text: JString<'local>,
+) {
+    let _ = unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            if text.as_raw().is_null() {
+                return Ok(());
+            }
+            let value = java_string(env, &text)?;
+            queue_ime_event(ImeEvent::Preedit(value));
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// JNI entry point called by `DarkyActivity.nativeOnImeDelete`.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImeDelete<'local>(
+    _env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    before_length: jni::sys::jint,
+    after_length: jni::sys::jint,
+) {
+    queue_ime_event(ImeEvent::Delete {
+        before: before_length,
+        after: after_length,
+    });
+}
+
+/// JNI entry point called by `DarkyActivity.nativeOnImeKey`.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImeKey<'local>(
+    _env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    key_code: jni::sys::jint,
+    meta_state: jni::sys::jint,
+) {
+    queue_ime_event(ImeEvent::Key {
+        key_code,
+        meta_state,
+    });
+}
+
+/// JNI entry point called by `DarkyActivity.nativeOnImeAction`.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImeAction<'local>(
+    _env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    action_id: jni::sys::jint,
+) {
+    queue_ime_event(ImeEvent::Action(action_id));
+}
+
+/// JNI entry point called by `DarkyActivity.nativeOnImeState`.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImeState<'local>(
+    _env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    left: jni::sys::jint,
+    top: jni::sys::jint,
+    right: jni::sys::jint,
+    bottom: jni::sys::jint,
+    visible: jni::sys::jboolean,
+    use_insets: jni::sys::jboolean,
+    screen_height: jni::sys::jint,
+) {
+    update_ime_insets(
+        left,
+        top,
+        right,
+        bottom,
+        visible,
+        use_insets,
+        screen_height,
+    );
 }
 
 /// JNI entry point called by `DarkyActivity.nativeOnExitRequested`.

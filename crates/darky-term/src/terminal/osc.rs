@@ -117,8 +117,8 @@ impl Terminal {
                     self.cursor_color = snap.cursor_color;
                     self.selection_bg = snap.selection_bg;
                     self.selection_fg = snap.selection_fg;
-                    self.dirty = true;
-                    self.dirty_rows.fill(true);
+                    self.touch_colors();
+                    self.mark_all_dirty();
                 }
             }
             "4" => {
@@ -168,10 +168,20 @@ impl Terminal {
                         }
                     }
                 }
+                self.touch_colors();
             }
-            "110" => self.default_fg = self.base_fg,
-            "111" => self.default_bg = self.base_bg,
-            "112" => self.cursor_color = self.base_cursor,
+            "110" => {
+                self.default_fg = self.base_fg;
+                self.touch_colors();
+            }
+            "111" => {
+                self.default_bg = self.base_bg;
+                self.touch_colors();
+            }
+            "112" => {
+                self.cursor_color = self.base_cursor;
+                self.touch_colors();
+            }
             "133" => {
                 // Shell integration markers: mark prompt rows for the UI.
                 // Forms: `A`, `B`, `C`, `D`, `D;<exit_code>` (optionally with
@@ -418,12 +428,7 @@ impl Terminal {
             };
             screen.wrap_next = end >= right_m && auto_wrap;
         }
-        for row_offset in 0..span_rows {
-            if let Some(row) = self.dirty_rows.get_mut(y + row_offset) {
-                *row = true;
-            }
-        }
-        self.dirty = true;
+        self.mark_rows(y, y + span_rows.saturating_sub(1));
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
         self.last_printed = text.chars().last();
     }
@@ -743,6 +748,7 @@ impl Terminal {
                     self.push_response(format!("\x1b]10;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
                 } else if let Some(rgb) = parse_osc_color(rest) {
                     self.default_fg = rgb;
+                    self.touch_colors();
                 }
             }
             "11" => {
@@ -751,6 +757,7 @@ impl Terminal {
                     self.push_response(format!("\x1b]11;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
                 } else if let Some(rgb) = parse_osc_color(rest) {
                     self.default_bg = rgb;
+                    self.touch_colors();
                 }
             }
             "12" => {
@@ -759,6 +766,7 @@ impl Terminal {
                     self.push_response(format!("\x1b]12;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
                 } else if let Some(rgb) = parse_osc_color(rest) {
                     self.cursor_color = rgb;
+                    self.touch_colors();
                 }
             }
             "17" => {
@@ -767,6 +775,7 @@ impl Terminal {
                     self.push_response(format!("\x1b]17;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
                 } else if let Some(rgb) = parse_osc_color(rest) {
                     self.selection_bg = Some(rgb);
+                    self.touch_colors();
                     self.dirty = true;
                 }
             }
@@ -776,15 +785,18 @@ impl Terminal {
                     self.push_response(format!("\x1b]19;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
                 } else if let Some(rgb) = parse_osc_color(rest) {
                     self.selection_fg = Some(rgb);
+                    self.touch_colors();
                     self.dirty = true;
                 }
             }
             "117" => {
                 self.selection_bg = None;
+                self.touch_colors();
                 self.dirty = true;
             }
             "119" => {
                 self.selection_fg = None;
+                self.touch_colors();
                 self.dirty = true;
             }
             _ => {}
@@ -793,6 +805,7 @@ impl Terminal {
 
     pub(crate) fn handle_osc_palette(&mut self, rest: &str) {
         let mut out = String::new();
+        let mut changed = false;
         let mut parts = rest.split(';');
         while let Some(idx_str) = parts.next() {
             let Ok(idx) = idx_str.parse::<usize>() else {
@@ -812,7 +825,11 @@ impl Terminal {
                 ));
             } else if let Some(rgb) = parse_osc_color(spec) {
                 self.palette[idx] = rgb;
+                changed = true;
             }
+        }
+        if changed {
+            self.touch_colors();
         }
         if !out.is_empty() {
             self.push_response(out.as_bytes());

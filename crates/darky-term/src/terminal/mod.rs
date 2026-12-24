@@ -7,7 +7,15 @@ mod dcs;
 mod keyboard;
 mod osc;
 
-pub(crate) use csi::*;
+pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_COLOR_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_color_generation() -> u64 {
+    NEXT_COLOR_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+use csi::*;
 pub(crate) use osc::*;
 
 
@@ -307,6 +315,7 @@ pub struct Terminal {
     profile_changes: Vec<String>,
     pub dirty: bool,
     pub dirty_rows: Vec<bool>,
+    palette_generation: u64,
     pub synchronized_output: bool,
     pub auto_wrap: bool,
     pub insert_mode: bool,
@@ -424,6 +433,7 @@ impl Terminal {
             profile_changes: Vec::new(),
             dirty: true,
             dirty_rows: vec![true; rows],
+            palette_generation: next_color_generation(),
             synchronized_output: false,
             auto_wrap: true,
             insert_mode: false,
@@ -699,17 +709,29 @@ impl Terminal {
     /// Return a line from the combined scrollback + active screen. `row` is
     /// 0-based from the top of the visible viewport.
     pub fn view_line(&self, row: usize, offset: usize) -> Option<&Line> {
-        if self.alt_active {
-            return self.alt.lines.get(row);
-        }
-        let history = self.scrollback.len();
-        let start = history.saturating_sub(offset);
-        let index = start + row;
-        if index < history {
-            self.scrollback.lines.get(index)
+        self.view_line_with_generation(row, offset).map(|(_, line)| line)
+    }
+
+    /// Like [`Self::view_line`], also returning the line's content generation
+    /// so the renderer can reuse shaped text for unchanged rows.
+    pub fn view_line_with_generation(
+        &self,
+        row: usize,
+        offset: usize,
+    ) -> Option<(u64, &Line)> {
+        let line = if self.alt_active {
+            self.alt.lines.get(row)?
         } else {
-            self.primary.lines.get(index - history)
-        }
+            let history = self.scrollback.len();
+            let start = history.saturating_sub(offset);
+            let index = start + row;
+            if index < history {
+                self.scrollback.lines.get(index)?
+            } else {
+                self.primary.lines.get(index - history)?
+            }
+        };
+        Some((line.generation(), line))
     }
 
     pub fn max_scroll_offset(&self) -> usize {
@@ -861,6 +883,7 @@ impl Terminal {
             self.base_palette[i] = rgb;
         }
         self.palette = self.base_palette;
+        self.touch_colors();
         if changed && self.color_scheme_updates {
             let code = if light { 2 } else { 1 };
             self.push_response(format!("\x1b[?997;{code}n").as_bytes());
@@ -929,11 +952,53 @@ impl Terminal {
         }
     }
 
+    pub fn palette_generation(&self) -> u64 {
+        self.palette_generation
+    }
+
+    #[inline]
+    pub(crate) fn touch_colors(&mut self) {
+        self.palette_generation = next_color_generation();
+    }
+
     fn mark_row(&mut self, row: usize) {
         self.dirty = true;
         if row < self.dirty_rows.len() {
             self.dirty_rows[row] = true;
         }
+        if let Some(line) = self.active_screen_mut().lines.get_mut(row) {
+            line.touch();
+        }
+    }
+
+    pub(crate) fn mark_rows(&mut self, start: usize, end: usize) {
+        let end = end.min(self.dirty_rows.len().saturating_sub(1));
+        if start > end {
+            return;
+        }
+        self.dirty = true;
+        for row in start..=end {
+            self.dirty_rows[row] = true;
+        }
+        for line in &mut self.active_screen_mut().lines[start..=end] {
+            line.touch();
+        }
+    }
+
+    pub(crate) fn mark_all_rows(&mut self) {
+        self.dirty = true;
+        self.dirty_rows.fill(true);
+        for line in &mut self.active_screen_mut().lines {
+            line.touch();
+        }
+    }
+
+    /// Mark every visible row dirty without invalidating shaped-text
+    /// generations. Used when rows are relocated or only styled (scroll,
+    /// alternate-screen switch, palette/reverse-video changes).
+    pub(crate) fn mark_all_dirty(&mut self) {
+        self.dirty = true;
+        self.dirty_rows.fill(true);
     }
 
     pub fn print_char(&mut self, ch: char) {
@@ -1063,6 +1128,7 @@ impl Terminal {
                 cell.append_extra(ch);
             }
         }
+        self.mark_row(y);
     }
 
     fn wrap_pending(&self, _width: usize) -> bool {
@@ -1078,6 +1144,7 @@ impl Terminal {
             screen.cursor_x = left;
             if let Some(line) = screen.lines.get_mut(y) {
                 line.wrapped = true;
+                line.touch();
             }
         }
         self.line_feed_index();
@@ -1107,6 +1174,7 @@ impl Terminal {
             *cell = Cell::blank(&pen);
         }
         normalize_wide(line, &pen);
+        line.touch();
     }
 
     fn line_feed_index(&mut self) {
@@ -1169,8 +1237,7 @@ impl Terminal {
             }
         }
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
-        self.dirty = true;
-        self.dirty_rows.fill(true);
+        self.mark_all_dirty();
     }
 
     fn scroll_down(&mut self, count: usize) {
@@ -1191,8 +1258,7 @@ impl Terminal {
                 scroll_region_down(&mut self.primary.lines, top, bottom, 1, &pen, left, right);
             }
         }
-        self.dirty = true;
-        self.dirty_rows.fill(true);
+        self.mark_all_dirty();
     }
 
     pub(crate) fn execute_byte(&mut self, byte: u8) {
@@ -1564,8 +1630,7 @@ impl Terminal {
             self.alt.left_margin = 0;
             self.alt.right_margin = cols;
         }
-        self.dirty = true;
-        self.dirty_rows.fill(true);
+        self.mark_all_dirty();
     }
 
     fn leave_alt_screen(&mut self, restore_cursor: bool) {
@@ -1575,8 +1640,7 @@ impl Terminal {
                 self.restore_cursor();
             }
             self.scroll_offset = 0;
-            self.dirty = true;
-            self.dirty_rows.fill(true);
+            self.mark_all_dirty();
         }
     }
 
@@ -1604,8 +1668,7 @@ impl Terminal {
             line.size_attr = LineSize::Normal;
         }
         self.last_printed = None;
-        self.dirty = true;
-        self.dirty_rows.fill(true);
+        self.mark_all_rows();
     }
 
     fn decbi(&mut self) {
@@ -1729,6 +1792,7 @@ impl Terminal {
         self.palette = self.base_palette;
         self.dirty = true;
         self.dirty_rows = vec![true; rows];
+        self.touch_colors();
     }
 
     fn scroll_offset_clear(&mut self) {
@@ -2031,6 +2095,7 @@ fn copy_line_segment(
     right: usize,
     pen: &Pen,
 ) {
+    dst.touch();
     let width = dst.cells.len().min(src_cells.len());
     let full_width = left == 0 && right >= width;
     let left = left.min(width);
@@ -2043,6 +2108,7 @@ fn copy_line_segment(
 }
 
 fn blank_line_segment(line: &mut Line, left: usize, right: usize, pen: &Pen) {
+    line.touch();
     let width = line.cells.len();
     let full_width = left == 0 && right >= width;
     let left = left.min(width);
@@ -2057,6 +2123,7 @@ fn blank_line_segment(line: &mut Line, left: usize, right: usize, pen: &Pen) {
 }
 
 fn shift_line_right(line: &mut Line, left: usize, right: usize, pen: &Pen) {
+    line.touch();
     let width = line.cells.len();
     let left = left.min(width);
     let right = right.min(width);
@@ -2071,6 +2138,7 @@ fn shift_line_right(line: &mut Line, left: usize, right: usize, pen: &Pen) {
 }
 
 fn shift_line_left(line: &mut Line, left: usize, right: usize, pen: &Pen) {
+    line.touch();
     let width = line.cells.len();
     let left = left.min(width);
     let right = right.min(width);

@@ -2565,3 +2565,47 @@ fn decslrm_wide_chars_stay_within_horizontal_margins() {
     assert_eq!(row_text(&nowrap, 0), "ABCDE中H");
     assert_wide_consistent(&nowrap);
 }
+
+#[test]
+fn line_generations_drive_shaping_cache_invalidation() {
+    let mut t = Terminal::new(8, 3, 10);
+    t.feed(b"one\r\ntwo\r\nthree");
+    let gen0 = t.view_line_with_generation(0, 0).unwrap().0;
+    let gen1 = t.view_line_with_generation(1, 0).unwrap().0;
+    let gen2 = t.view_line_with_generation(2, 0).unwrap().0;
+    assert_ne!(gen0, gen1);
+    assert_ne!(gen1, gen2);
+
+    // Writing on the current row invalidates only that row.
+    t.feed(b"!");
+    assert_eq!(t.view_line_with_generation(0, 0).unwrap().0, gen0);
+    assert_eq!(t.view_line_with_generation(1, 0).unwrap().0, gen1);
+    assert_ne!(t.view_line_with_generation(2, 0).unwrap().0, gen2);
+
+    // Cursor motion and style-only changes preserve line generations; the
+    // renderer keys those on the row style generation instead.
+    t.feed(b"\x1b[H");
+    assert_eq!(t.view_line_with_generation(0, 0).unwrap().0, gen0);
+    let palette = t.palette_generation();
+    t.set_theme_colors(
+        [1, 2, 3],
+        [4, 5, 6],
+        [7, 8, 9],
+        [[10, 11, 12]; 16],
+        true,
+    );
+    assert_ne!(t.palette_generation(), palette);
+    assert_eq!(t.view_line_with_generation(0, 0).unwrap().0, gen0);
+    assert_eq!(t.view_line_with_generation(1, 0).unwrap().0, gen1);
+
+    // Full-width scrolling relocates existing Line objects without touching
+    // unchanged rows; the new bottom row gets a fresh generation.
+    let mut t = Terminal::new(4, 2, 10);
+    t.feed(b"aaaa\r\nbbbb");
+    let gen_bbbb = t.view_line_with_generation(1, 0).unwrap().0;
+    let gen_aaaa = t.view_line_with_generation(0, 0).unwrap().0;
+    t.feed(b"\r\ncc");
+    assert_eq!(t.view_line_with_generation(0, 0).unwrap().0, gen_bbbb);
+    assert_eq!(t.view_line_with_generation(0, 1).unwrap().0, gen_aaaa);
+    assert_ne!(t.view_line_with_generation(1, 0).unwrap().0, gen_aaaa);
+}

@@ -32,16 +32,17 @@ impl App {
             .unwrap_or(1.0)
     }
 
-    /// Reconcile the mobile keyboard flag with the real IME inset so that
-    /// system Back (which hides the keyboard without notifying the app) keeps
-    /// taps and the Kbd button in sync.
+    /// Reconcile the mobile keyboard flag with the IME state so that system
+    /// Back (which hides the keyboard without notifying the app) keeps taps
+    /// and the Kbd button in sync.
     #[cfg(target_os = "android")]
     pub(crate) fn sync_keyboard_state(&mut self, bottom: f32) {
         let Some(base) = self.ime_base_bottom else {
             self.ime_base_bottom = Some(bottom);
             return;
         };
-        let visible = bottom > base + 64.0 * self.ui_scale();
+        let visible = crate::android::ime_visible_reported()
+            .unwrap_or(bottom > base + 64.0 * self.ui_scale());
         if self.ui.mobile_keyboard != visible {
             self.ui.mobile_keyboard = visible;
             self.request_redraw();

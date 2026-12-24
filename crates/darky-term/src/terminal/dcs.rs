@@ -43,8 +43,7 @@ impl Terminal {
                 }
                 b"0" => {
                     self.synchronized_output = false;
-                    self.dirty = true;
-                    self.dirty_rows.fill(true);
+                    self.mark_all_dirty();
                     return;
                 }
                 _ => {}
@@ -167,8 +166,7 @@ impl Terminal {
             }
             self.set_cursor(0, y);
         }
-        self.dirty = true;
-        self.dirty_rows.fill(true);
+        self.mark_all_dirty();
     }
 }
 

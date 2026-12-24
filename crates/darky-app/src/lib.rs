@@ -2567,4 +2567,121 @@ mod tests {
         assert!(text.contains("27;"), "{text:?}");
     }
 
+    #[test]
+    fn android_ime_keys_map_to_kitty_codes_and_mods() {
+        assert_eq!(ime_meta_mods(0), 0);
+        assert_eq!(
+            ime_meta_mods(0x1 | 0x40),
+            KITTY_MOD_SHIFT
+        );
+        assert_eq!(ime_meta_mods(0x2 | 0x20), KITTY_MOD_ALT);
+        assert_eq!(ime_meta_mods(0x1000 | 0x4000), KITTY_MOD_CTRL);
+        assert_eq!(ime_meta_mods(0x10000), KITTY_MOD_SUPER);
+        assert_eq!(
+            ime_meta_mods(0x1 | 0x2 | 0x1000 | 0x10000),
+            KITTY_MOD_SHIFT | KITTY_MOD_ALT | KITTY_MOD_CTRL | KITTY_MOD_SUPER
+        );
+
+        assert_eq!(
+            ime_key_event(66, 0),
+            Some((KITTY_KEY_ENTER, Some("\r".to_string()), 0))
+        );
+        assert_eq!(
+            ime_key_event(160, 0x2),
+            Some((KITTY_KEY_ENTER, Some("\r".to_string()), KITTY_MOD_ALT))
+        );
+        assert_eq!(
+            ime_key_event(67, 0),
+            Some((KITTY_KEY_BACKSPACE, Some("\x7f".to_string()), 0))
+        );
+        assert_eq!(ime_key_event(112, 0), Some((KITTY_KEY_DELETE, None, 0)));
+        assert_eq!(
+            ime_key_event(111, 0),
+            Some((KITTY_KEY_ESCAPE, Some("\x1b".to_string()), 0))
+        );
+        assert_eq!(
+            ime_key_event(61, 0),
+            Some((KITTY_KEY_TAB, Some("\t".to_string()), 0))
+        );
+        assert_eq!(ime_key_event(19, 0), Some((KITTY_KEY_UP, None, 0)));
+        assert_eq!(ime_key_event(20, 0), Some((KITTY_KEY_DOWN, None, 0)));
+        assert_eq!(ime_key_event(21, 0), Some((KITTY_KEY_LEFT, None, 0)));
+        assert_eq!(ime_key_event(22, 0), Some((KITTY_KEY_RIGHT, None, 0)));
+        assert_eq!(ime_key_event(122, 0), Some((KITTY_KEY_HOME, None, 0)));
+        assert_eq!(ime_key_event(123, 0), Some((KITTY_KEY_END, None, 0)));
+        assert_eq!(ime_key_event(92, 0), Some((KITTY_KEY_PAGE_UP, None, 0)));
+        assert_eq!(ime_key_event(93, 0), Some((KITTY_KEY_PAGE_DOWN, None, 0)));
+        assert_eq!(ime_key_event(124, 0), Some((KITTY_KEY_INSERT, None, 0)));
+        assert_eq!(ime_key_event(131, 0), Some((KITTY_KEY_F1, None, 0)));
+        assert_eq!(ime_key_event(142, 0), Some((KITTY_KEY_F1 + 11, None, 0)));
+        assert_eq!(ime_key_event(999, 0), None);
+    }
+
+    #[test]
+    fn reported_surface_insets_combine_without_double_subtract() {
+        let report = ReportedSurfaceInsets {
+            left: 30.0,
+            top: 24.0,
+            right: 12.0,
+            bottom: 420.0,
+            screen_height: 2000.0,
+            use_insets: true,
+        };
+        // Edge-to-edge: the surface still spans the screen, so the full IME
+        // inset is applied on the bottom.
+        assert_eq!(
+            combine_surface_insets(1000, 2000, (10.0, 0.0, 0.0, 0.0), Some(report)),
+            (30.0, 24.0, 12.0, 420.0)
+        );
+        // adjustResize: the surface already shrank by the IME height, so the
+        // reported bottom inset must not be subtracted a second time.
+        assert_eq!(
+            combine_surface_insets(1000, 1580, (10.0, 0.0, 0.0, 0.0), Some(report)),
+            (30.0, 24.0, 12.0, 0.0)
+        );
+        // A partially-shrunk surface only adds the remainder.
+        assert_eq!(
+            combine_surface_insets(1000, 1800, (0.0, 0.0, 0.0, 0.0), Some(report)),
+            (30.0, 24.0, 12.0, 220.0)
+        );
+        // Content-rect insets remain as a floor and values are clamped.
+        assert_eq!(
+            combine_surface_insets(
+                300,
+                500,
+                (40.0, 60.0, 20.0, 100.0),
+                Some(ReportedSurfaceInsets {
+                    left: 10.0,
+                    top: 20.0,
+                    right: 15.0,
+                    bottom: 900.0,
+                    screen_height: 500.0,
+                    use_insets: true,
+                })
+            ),
+            (40.0, 60.0, 20.0, 500.0)
+        );
+        // Legacy API reports only visibility; content-rect insets are used.
+        assert_eq!(
+            combine_surface_insets(
+                300,
+                500,
+                (4.0, 8.0, 12.0, 16.0),
+                Some(ReportedSurfaceInsets {
+                    left: 90.0,
+                    top: 90.0,
+                    right: 90.0,
+                    bottom: 90.0,
+                    screen_height: 500.0,
+                    use_insets: false,
+                })
+            ),
+            (4.0, 8.0, 12.0, 16.0)
+        );
+        assert_eq!(
+            combine_surface_insets(300, 500, (0.0, 0.0, 0.0, 0.0), None),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+    }
+
 }
