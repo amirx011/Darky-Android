@@ -13,6 +13,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
+# Local release signing defaults live outside the repository; explicit
+# DARKY_ANDROID_KEYSTORE environment variables still take precedence.
+LOCAL_SIGNING_ENV="${DARKY_ANDROID_SIGNING_ENV:-$HOME/.config/darky-android-release/env.sh}"
+if [ -z "${DARKY_ANDROID_KEYSTORE:-}" ] && [ -f "$LOCAL_SIGNING_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$LOCAL_SIGNING_ENV"
+fi
 IFS=. read -r V_MAJOR V_MINOR V_PATCH <<< "$VERSION"
 VERSION_CODE=$((10#$V_MAJOR * 10000 + 10#$V_MINOR * 100 + 10#$V_PATCH))
 
