@@ -32,9 +32,16 @@ This project is maintained separately from the Linux desktop edition at
 ## What works in the bundled environment
 
 - A real Debian userland with `bash`, `apt`/`apt-get`, `dpkg`, `coreutils`,
-  `curl`, `git`, `less`, `nano` and `procps`, plus any package from the
-  official Debian repositories (`trixie`, `trixie-updates`, `trixie-security`)
-  via `apt-get update` / `apt-get install`.
+  `curl`, `git`, `wget`, `less`, `nano`, `procps` and `tar`, plus archives
+  (`zip`/`unzip`, `bzip2`, `xz-utils`, `zstd`, `cpio`), networking tools
+  (`iproute2`, `net-tools`, `ping`, `dig`/`host`/`nslookup`, `traceroute`,
+  `mtr`, `nc`, `socat`, `whois`, `openssh-client`, `rsync`), shells and
+  terminal tools (`zsh`, `fastfetch`, `starship`, `tmux`, `htop`, `ncdu`,
+  `pv`, `tree`, `file`, `lsof`, `jq`, `fzf`, `ripgrep`, `fd`), `bat`, and
+  any package from the official Debian repositories (`trixie`,
+  `trixie-updates`, `trixie-security`) via `apt-get update` /
+  `apt-get install`. `vim` is intentionally not preinstalled; `nano` is
+  included, and `apt-get install vim` adds Vim when wanted.
 - Host `proot` plus `libtalloc`/`libandroid-shmem` runs the guest with bind
   mounts for guest `/root`, `/run/darky`, `/tmp`, `/var/cache/darky`, `/dev`,
   `/proc`, `/sys`, `/system`, `/apex`, `/vendor`, `/product`, `/system_ext`,

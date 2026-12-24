@@ -71,6 +71,43 @@ BASE_PACKAGES = (
     "lrzsz",
     "nano",
     "procps",
+    # Archivers and compression
+    "zip",
+    "unzip",
+    "bzip2",
+    "xz-utils",
+    "zstd",
+    "cpio",
+    # Editors
+    "bat",
+    # Network tools
+    "wget",
+    "openssh-client",
+    "iproute2",
+    "bind9-dnsutils",
+    "iputils-ping",
+    "traceroute",
+    "mtr-tiny",
+    "net-tools",
+    "netcat-openbsd",
+    "socat",
+    "whois",
+    # Terminal workflow and monitoring
+    "tmux",
+    "htop",
+    "ncdu",
+    "pv",
+    "tree",
+    "file",
+    "lsof",
+    "rsync",
+    "jq",
+    "fzf",
+    "ripgrep",
+    "fd-find",
+    "zsh",
+    "fastfetch",
+    "starship",
 )
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 _DEFAULT_CACHE = pathlib.Path.home() / ".cache" / "darky" / "android"
@@ -886,6 +923,19 @@ def apply_rootfs_config(rootfs: pathlib.Path, abi: str, debian_arch: str) -> Non
     os.chmod(rootfs / "tmp", 0o1777)
     for name in HELPER_SYMLINKS:
         write_symlink(rootfs / "usr/local/bin" / name, "darky")
+    # Debian ships fd as `fdfind` and bat as `batcat`; expose the familiar
+    # command names when those packages are present.
+    for link, target in (
+        ("fd", "fdfind"),
+        ("bat", "batcat"),
+    ):
+        path = rootfs / "usr/bin" / link
+        if (
+            not path.exists()
+            and not path.is_symlink()
+            and (rootfs / "usr/bin" / target).exists()
+        ):
+            write_symlink(path, target)
 
     for rel in ("var/lib/apt/lists", "var/cache/apt", "tmp", "var/tmp"):
         clear_directory(rootfs / rel)

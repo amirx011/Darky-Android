@@ -362,6 +362,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    static QUEUE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn words(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_string).collect()
     }
@@ -466,6 +468,7 @@ mod tests {
 
     #[test]
     fn submit_command_times_out_without_app() {
+        let _guard = QUEUE_TEST_LOCK.lock().unwrap();
         let reply = submit_command(RcCommand::Ls, Duration::from_millis(5));
         assert!(!reply.ok);
         let _ = take_requests();
@@ -473,6 +476,7 @@ mod tests {
 
     #[test]
     fn async_submission_drains_into_requests() {
+        let _guard = QUEUE_TEST_LOCK.lock().unwrap();
         let _ = take_requests();
         submit_command_async(RcCommand::Toast {
             message: "hello".into(),
