@@ -29,50 +29,6 @@ mounted at `/sdcard`.
 This project is maintained separately from the Linux desktop edition at
 [`amirx011/Darky`](https://github.com/amirx011/Darky).
 
-## What works in the bundled environment
-
-- A real Debian userland with `bash`, `apt`/`apt-get`, `dpkg`, `coreutils`,
-  `curl`, `git`, `wget`, `less`, `nano`, `procps` and `tar`, plus archives
-  (`zip`/`unzip`, `bzip2`, `xz-utils`, `zstd`, `cpio`), networking tools
-  (`iproute2`, `net-tools`, `ping`, `dig`/`host`/`nslookup`, `traceroute`,
-  `mtr`, `nc`, `socat`, `whois`, `openssh-client`, `rsync`), shells and
-  terminal tools (`zsh`, `fastfetch`, `starship`, `tmux`, `htop`, `ncdu`,
-  `pv`, `tree`, `file`, `lsof`, `jq`, `fzf`, `ripgrep`, `fd`), `bat`, and
-  any package from the official Debian repositories (`trixie`,
-  `trixie-updates`, `trixie-security`) via `apt-get update` /
-  `apt-get install`. `vim` is intentionally not preinstalled; `nano` is
-  included, and `apt-get install vim` adds Vim when wanted.
-- Host `proot` plus `libtalloc`/`libandroid-shmem` runs the guest with bind
-  mounts for guest `/root`, `/run/darky`, `/tmp`, `/var/cache/darky`, `/dev`,
-  `/proc`, `/sys`, `/system`, `/apex`, `/vendor`, `/product`, `/system_ext`,
-  `/odm`, `/storage`, `/sdcard`, `/mnt`, and Darky's real package data path
-  at `/data/data/dev.darky.darky` and `/data/user/0/dev.darky.darky`; no root
-  is needed.
-- Shared storage: on first launch Darky requests Android storage access and
-  creates `~/storage/{shared,documents,downloads,dcim,pictures,music,movies,…}`
-  symlinks automatically (also available through `darky setup-storage`).
-  New tabs start in Android's shared storage (`/sdcard`) when it exists, so
-  `ls`, `cd`, editors, `cp`/`mv` and other desktop-terminal workflows work
-  directly on Android folders such as `/sdcard/Download` and
-  `/sdcard/Documents`.
-- Native guest helper `/usr/local/bin/darky` (installed by the rootfs builder)
-  with symlinks `darky-open-url`, `darky-clipboard-get`, `darky-clipboard-set`,
-  `darky-setup-storage`, `darky-wake-lock` and `darky-wake-unlock`. It talks
-  to the app over a NUL-framed Unix-socket protocol at `/run/darky/am.sock`
-  (`$DARKY_ANDROID_DATA/apps/run/am.sock` on the host) and implements URL
-  opening, clipboard get/set, storage links, wake-lock acquire/release,
-  `version` and `help`.
-- Shell selection (Bash, Zsh, Fish) persisted in `~/.config/darky/shell`;
-  shells are installed with `apt-get` from Debian. Starship is installed from
-  the pinned official release into `/root/.local/bin/starship` with its
-  config at `/root/.config/starship.toml`.
-- Working-directory tracking for tabs and session restore uses injected
-  `OSC 7` shell integration for bash, zsh and fish (proot keeps the traced
-  shell's kernel cwd at its launch directory); splits and restored tabs use
-  guest paths and new tabs use Android shared storage (`/sdcard`) or fall
-  back to guest `$HOME`.
-- Network access is declared through `INTERNET`/`ACCESS_NETWORK_STATE`.
-
 ## Build requirements
 
 - Rust Android targets, for example `rustup target add aarch64-linux-android`
