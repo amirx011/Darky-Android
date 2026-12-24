@@ -1,4 +1,4 @@
-//! Shell rc helpers and Starship palette syncing.
+//! Shell rc helpers, Starship palette syncing and fastfetch sizing.
 //!
 //! These live inside the app so the settings panel can rewrite the Starship
 //! palette and enable Starship in the configured shell without shelling out
@@ -14,6 +14,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STARSHIP_TEMPLATE: &str = include_str!("../../../legacy/starship.toml");
+pub const FASTFETCH_CONFIG: &str = include_str!("../../../legacy/fastfetch.jsonc");
 
 pub const SHELL_IDS: [&str; 1] = ["bash"];
 
@@ -394,6 +395,63 @@ pub fn find_starship() -> Option<PathBuf> {
     let path_env = std::env::var("PATH").ok();
     let home = home_dir().ok();
     find_starship_in(path_env.as_deref(), home.as_deref())
+}
+
+/// Locate fastfetch in the guest rootfs (Android) or on `PATH`.
+pub fn find_fastfetch() -> Option<PathBuf> {
+    if darky_core::pty::android_guest_active() {
+        for guest in [
+            format!("{}/bin/fastfetch", darky_core::pty::GUEST_PREFIX),
+            "/usr/local/bin/fastfetch".to_string(),
+            format!("{}/.local/bin/fastfetch", darky_core::pty::GUEST_HOME),
+            "/bin/fastfetch".to_string(),
+        ] {
+            let host = darky_core::pty::guest_to_host(&guest);
+            if is_executable(&host) {
+                return Some(PathBuf::from(guest));
+            }
+        }
+        return None;
+    }
+    find_in_env("fastfetch")
+}
+
+pub fn fastfetch_config_path() -> PathBuf {
+    if darky_core::pty::android_guest_active() {
+        if let Ok(home) = home_dir() {
+            return home.join(".config/fastfetch/config.jsonc");
+        }
+    }
+    app_config::config_base().join("fastfetch/config.jsonc")
+}
+
+fn fastfetch_config_for(existing: Option<&str>) -> Option<&'static str> {
+    match existing {
+        None => Some(FASTFETCH_CONFIG),
+        Some(text) if text.trim().is_empty() => Some(FASTFETCH_CONFIG),
+        // Respect an existing user configuration; only add ours when fastfetch
+        // would otherwise fall back to its wide, wrapping default layout.
+        Some(_) => None,
+    }
+}
+
+/// Install the compact fastfetch config once fastfetch is present. Returns
+/// `true` when the config file was created or upgraded.
+pub fn ensure_fastfetch_config() -> Result<bool, String> {
+    if find_fastfetch().is_none() {
+        return Ok(false);
+    }
+    let path = fastfetch_config_path();
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("could not read {}: {err}", path.display())),
+    };
+    let Some(next) = fastfetch_config_for(existing.as_deref()) else {
+        return Ok(false);
+    };
+    write_atomic(&path, next)?;
+    Ok(true)
 }
 
 fn starship_release_arch(machine: &str) -> Option<&'static str> {
@@ -936,5 +994,24 @@ mod tests {
         assert!(text.contains("eval \"$(starship init bash)\"  # Darky"));
         assert!(text.contains("export PATH=\"$HOME/.local/bin:$PATH\"  # Darky"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fastfetch_config_uses_compact_logo_and_no_wrap() {
+        assert!(FASTFETCH_CONFIG.contains("\"type\": \"small\""));
+        assert!(FASTFETCH_CONFIG.contains("\"disableLinewrap\": true"));
+        assert!(FASTFETCH_CONFIG.contains("\"width\": 10"));
+        assert!(FASTFETCH_CONFIG.contains("\"left\": 1"));
+        assert!(FASTFETCH_CONFIG.contains("\"right\": 1"));
+        assert!(FASTFETCH_CONFIG.contains("\"modules\""));
+    }
+
+    #[test]
+    fn fastfetch_config_is_only_created_when_missing_or_empty() {
+        assert_eq!(fastfetch_config_for(None), Some(FASTFETCH_CONFIG));
+        assert_eq!(fastfetch_config_for(Some(" \n")), Some(FASTFETCH_CONFIG));
+        assert_eq!(fastfetch_config_for(Some(FASTFETCH_CONFIG)), None);
+        let custom = "{\"logo\": {\"type\": \"none\"}}\n";
+        assert_eq!(fastfetch_config_for(Some(custom)), None);
     }
 }

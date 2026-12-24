@@ -1171,6 +1171,56 @@ diff --git a/src/tracee/android_seccomp.h b/src/tracee/android_seccomp.h
 +			       bool entry_translated);
 +
 +#endif /* TRACEE_ANDROID_SECCOMP_H */
+diff --git a/src/syscall/exit.c b/src/syscall/exit.c
+--- a/src/syscall/exit.c	2023-05-13 10:38:11.000000000 +0330
++++ b/src/syscall/exit.c
+@@ -54,6 +54,16 @@
+ 	word_t syscall_result;
+ 	int status;
+ 
++	/* Set the tracee's errno if an error occured previously during
++	 * the translation.  This has to happen before the extensions are
++	 * notified, otherwise they would see the raw kernel result (which
++	 * can be stale when an outer seccomp filter trapped the voided
++	 * syscall instead of the kernel returning -ENOSYS). */
++	if (tracee->status < 0) {
++		poke_reg(tracee, SYSARG_RESULT, (word_t) tracee->status);
++		goto end;
++	}
++
+ 	status = notify_extensions(tracee, SYSCALL_EXIT_START, 0, 0);
+ 	if (status < 0) {
+ 		poke_reg(tracee, SYSARG_RESULT, (word_t) status);
+@@ -62,13 +72,6 @@
+ 	if (status > 0)
+ 		return;
+ 
+-	/* Set the tracee's errno if an error occured previously during
+-	 * the translation. */
+-	if (tracee->status < 0) {
+-		poke_reg(tracee, SYSARG_RESULT, (word_t) tracee->status);
+-		goto end;
+-	}
+-
+ 	/* Translate output arguments:
+ 	 * - break: update the syscall result register with "status"
+ 	 * - goto end: nothing else to do.
+diff --git a/src/path/proc.c b/src/path/proc.c
+--- a/src/path/proc.c
++++ b/src/path/proc.c
+@@ -190,6 +190,11 @@
+ 	if (component[0] == '\0')
+ 		return 0;
+ 
+-	action = readlink_proc(tracee, result, base, component, PATH1_IS_PREFIX);
++	/* When referer is directly below /proc (for example "/proc/self"),
++	 * base is "/proc" itself, which is PATHS_ARE_EQUAL rather than
++	 * PATH1_IS_PREFIX.  readlink_proc() asserts and handles the exact
++	 * comparison it is given. */
++	action = readlink_proc(tracee, result, base, component,
++			       compare_paths("/proc", base));
+ 	return (action == CANONICALIZE ? strlen(result) : 0);
+ }
 diff --git a/src/tracee/event.c b/src/tracee/event.c
 --- a/src/tracee/event.c	2023-05-13 10:38:11.000000000 +0330
 +++ b/src/tracee/event.c	2026-12-24 01:07:59.387420141 +0330

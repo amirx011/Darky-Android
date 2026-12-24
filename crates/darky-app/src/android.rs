@@ -1317,6 +1317,14 @@ fn swap_runtime_tree(paths: &AndroidGuestPaths) -> Result<(), String> {
     Ok(())
 }
 
+fn configure_guest_fastfetch() {
+    match crate::integrations::ensure_fastfetch_config() {
+        Ok(true) => log::info!("configured fastfetch for a phone-size terminal"),
+        Ok(false) => {}
+        Err(err) => log::warn!("could not configure fastfetch: {err}"),
+    }
+}
+
 fn extract_android_assets(
     manager: &ndk::asset::AssetManager,
     paths: &AndroidGuestPaths,
@@ -1339,6 +1347,7 @@ fn extract_android_assets(
         cleanup_legacy_guest_data(paths);
         seed_guest_home(paths);
         let _ = write_guest_network_config(paths);
+        configure_guest_fastfetch();
         let _ = fs::write(&paths.ready_marker, "ready\n");
         return Ok(());
     }
@@ -1376,6 +1385,7 @@ fn extract_android_assets(
         cleanup_legacy_guest_data(paths);
         seed_guest_home(paths);
         let _ = write_guest_network_config(paths);
+        configure_guest_fastfetch();
         fs::write(&paths.ready_marker, "ready\n")
             .map_err(|err| format!("could not write ready marker: {err}"))?;
         spawn_guest_package_repair();
@@ -1411,6 +1421,7 @@ fn extract_android_assets(
     cleanup(paths, &rootfs_tmp, &runtime_tmp);
     result?;
     let _ = write_guest_network_config(paths);
+    configure_guest_fastfetch();
     fs::write(&paths.ready_marker, "ready\n")
         .map_err(|err| format!("could not write ready marker: {err}"))?;
     Ok(())
@@ -1671,6 +1682,9 @@ fn start_guest_network_watcher(paths: AndroidGuestPaths) {
                 if let Err(err) = write_guest_network_config(&paths) {
                     log::warn!("could not refresh Android guest DNS: {err}");
                 }
+                // A package installed with apt after launch (for example
+                // fastfetch) gets its config as soon as this watcher sees it.
+                configure_guest_fastfetch();
             }
         });
     if let Err(err) = spawn {

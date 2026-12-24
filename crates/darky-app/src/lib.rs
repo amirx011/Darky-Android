@@ -10207,6 +10207,9 @@ fn open_url(url: &str) {
 }
 
 pub fn run_desktop() {
+    if let Err(err) = integrations::ensure_fastfetch_config() {
+        eprintln!("darky: could not configure fastfetch: {err}");
+    }
     let event_loop = match EventLoop::new() {
         Ok(event_loop) => event_loop,
         Err(err) => {
