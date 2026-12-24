@@ -74,9 +74,10 @@ if [ ! -d "$TOOLCHAIN" ]; then
 fi
 
 MIN_SDK=26
-# targetSdk 28 keeps legacy external storage and W^X compatible with the
-# manifest permissions declared in packaging/android/AndroidManifest.xml.
-TARGET_SDK=28
+# targetSdk 30 is the minimum that avoids Android 16's deprecated-target-SDK
+# install warning. The proot runtime binaries are packaged as native libraries
+# because Android 10+ blocks executing files from writable app data.
+TARGET_SDK=30
 RELEASE=0
 ALLOW_DEBUG_SIGN=0
 OUT=""
@@ -279,10 +280,11 @@ echo "==> Packaging APK"
     --version-name "$VERSION" \
     --auto-add-overlay
 
-# Add the native libraries uncompressed so extractNativeLibs=false works and
-# zipalign can page-align them, and add the bundled Debian guest assets (which
-# are already compressed archives or trivial marker files) without
-# recompression.
+# Add the native libraries uncompressed so zipalign can align them, and add
+# the bundled Debian guest assets (which are already compressed archives or
+# trivial marker files) without recompression. With extractNativeLibs=true,
+# proot/loader/talloc are unpacked into nativeLibraryDir where Android permits
+# executing them; app-data execution is blocked for targetSdk >= 29.
 python3 - "$STAGE/base.apk" "$STAGE" "${TARGETS[@]}" <<'PY'
 import pathlib
 import sys
@@ -306,6 +308,18 @@ with zipfile.ZipFile(apk, "a") as zf:
         guest_abi = guest_abis[target]
         data = (stage / "lib" / abi / "libdarky_app.so").read_bytes()
         zf.writestr(f"lib/{abi}/libdarky_app.so", data, compress_type=zipfile.ZIP_STORED)
+        runtime_zip = stage / "android-assets" / guest_abi / "runtime.zip"
+        with zipfile.ZipFile(runtime_zip) as runtime:
+            for source, name in (
+                ("bin/proot", "libdarky_proot.so"),
+                ("libexec/proot/loader", "libdarky_proot_loader.so"),
+                ("lib/libtalloc.so.2", "libtalloc.so.2"),
+            ):
+                zf.writestr(
+                    f"lib/{abi}/{name}",
+                    runtime.read(source),
+                    compress_type=zipfile.ZIP_STORED,
+                )
         for name in ("rootfs.zip", "runtime.zip", "version"):
             asset = stage / "android-assets" / guest_abi / name
             if not asset.is_file():

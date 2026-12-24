@@ -17,11 +17,12 @@ The APK contains no Java/Kotlin application code and needs no Gradle:
 `android-activity` loads `libdarky_app.so` through
 `android.app.NativeActivity`. Unlike a bare `/system/bin/sh` shell, the app
 boots a bundled **Debian 13 (trixie)** minimal userland through proot: on first
-launch it extracts the official Debian root filesystem and a pinned
-proot/libtalloc/libandroid-shmem runtime from APK assets into the app sandbox,
-then runs a login shell inside proot with `--root-id` (fake root, no
-root/chroot/su required). Guest paths follow the Debian FHS: `$HOME` is
-`/root`, binaries come from
+launch it extracts the official Debian root filesystem and guest runtime assets
+from APK assets into the app sandbox, while the pinned proot binary, its loader
+and `libtalloc` are packaged as native libraries in Android's
+`nativeLibraryDir`. It then runs a login shell inside proot with `--root-id`
+(fake root, no root/chroot/su required). Guest paths follow the Debian FHS:
+`$HOME` is `/root`, binaries come from
 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, apps live in
 `/run/darky`, cache in `/var/cache/darky`, and Android shared storage is
 mounted at `/sdcard`.
@@ -58,7 +59,20 @@ bash scripts/build-android.sh --release --target aarch64-linux-android \
 
 # Shortcut wrapper for a stripped release build (no debug info)
 bash scripts/build-android-release.sh --out packaging/out/darky-android.apk
+
+# Install the newest packaging/out APK over adb (verifies signature first)
+bash scripts/install-android.sh
 ```
+
+Installing an APK from the phone's file manager/browser may still show Google
+Play Protect's unknown-developer / sideload trust prompt for locally signed
+builds; that is a sideloading trust prompt, not a packaging defect. The
+Android 16 "built for an older version of Android" warning is avoided because
+the APK targets API 30. Use `scripts/install-android.sh` (or `adb install -r`)
+for local/hobby builds, and remove an older debug-signed install first if adb
+reports a signature mismatch (`adb uninstall dev.darky.darky`). Public sideload
+distribution on Android devices with Play Protect may additionally require
+Google's developer/package verification or Play Store distribution.
 
 Supported Android ABIs are `aarch64` (`arm64-v8a`) and `x86_64` (`x86_64`);
 32-bit ABIs are rejected because the bundled Debian runtime covers only those
@@ -66,7 +80,10 @@ two. The script compiles each selected ABI, stages the Debian rootfs, proot
 runtime and helper with `scripts/android-rootfs.py`, packages resources with
 `aapt2`, stores native libraries and guest archives uncompressed
 (`ZIP_STORED`) and page-aligned, aligns with `zipalign` and signs with the
-debug keystore by default. `scripts/android-rootfs.py --offline` uses only
+debug keystore by default. The APK uses `extractNativeLibs="true"` so proot,
+its loader and `libtalloc` are unpacked into `nativeLibraryDir` and can be
+executed with targetSdk 30+ (Android 10+ blocks executing app-data files).
+`scripts/android-rootfs.py --offline` uses only
 verified cached artifacts and never touches the network. The pinned upstream
 runtime can also be rebuilt directly with `scripts/build-android-runtime.sh`
 (proot, talloc, libandroid-shmem) and `scripts/build-android-helper.sh`
@@ -83,8 +100,9 @@ the built APKs (debug-signed when the keystore secret is absent). The `CI`
 workflow runs workspace tests, clippy, script/helper syntax checks, Android
 target checks and Java compilation on pushes and pull requests.
 
-The APK targets API 28 with `requestLegacyExternalStorage` for legacy storage
-and W^X compatibility.
+The APK targets API 30, the minimum target that avoids Android 16's
+deprecated-target-SDK install warning, while `requestLegacyExternalStorage`
+keeps older Android storage behaviour compatible.
 
 ## Controls
 
@@ -140,6 +158,7 @@ packaging/
 scripts/
 ├── build-android.sh          # cross-build + package + sign Android APK
 ├── build-android-release.sh  # stripped release build wrapper (no debug info)
+├── install-android.sh        # verify and install the newest APK over adb
 ├── build-android-runtime.sh  # cross-build pinned proot/talloc/shmem runtime
 ├── build-android-helper.sh   # cross-build static guest `darky` helper
 └── android-rootfs.py         # Debian 13 rootfs + runtime/helper asset builder

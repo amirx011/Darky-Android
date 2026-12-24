@@ -793,6 +793,11 @@ fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
         "DARKY_ANDROID_GUEST_PREFIX",
         host_runtime.clone().into_os_string(),
     );
+    if let Some(dir) = android_native_library_dir() {
+        set("DARKY_ANDROID_NATIVE_LIB_DIR", dir.into_os_string());
+    } else {
+        log::warn!("could not determine Android native library directory");
+    }
     set(
         "DARKY_ANDROID_GUEST_HOME",
         host_home.clone().into_os_string(),
@@ -2653,6 +2658,35 @@ fn start_android_helper_server(paths: &AndroidGuestPaths) {
                 }
             }
         });
+}
+
+fn android_native_library_dir() -> Option<PathBuf> {
+    let result = with_activity(|env, activity| -> jni::errors::Result<Option<PathBuf>> {
+        let info = env
+            .call_method(
+                activity,
+                jni_str!("getApplicationInfo"),
+                jni_sig!("()Landroid/content/pm/ApplicationInfo;"),
+                &[],
+            )?
+            .l()?;
+        if info.is_null() {
+            return Ok(None);
+        }
+        let dir = env
+            .get_field(
+                &info,
+                jni_str!("nativeLibraryDir"),
+                jni_sig!("Ljava/lang/String;"),
+            )?
+            .l()?;
+        if dir.is_null() {
+            return Ok(None);
+        }
+        let text = java_string(env, &dir)?;
+        Ok(Some(PathBuf::from(text)))
+    });
+    result.flatten()
 }
 
 /// Called by `android-activity` on the native main loop thread.

@@ -2,7 +2,7 @@
 
 - **مبنای بررسی:** سورس‌کد موجود در Google Drive (`Darky-Android-code-txt`، نسخه 0.4.0، کامیت `6125b6e` در وضعیت dirty، ۵۵ فایل متنی شامل `darky-app`، `darky-core`، `darky-term`، `darky-render`، `packaging/`، `scripts/` و `.github/workflows/`).
 - **تاریخ بررسی:** دسامبر ۲۰۲۶ (دی ۱۴۰۵)
-- **پلتفرم هدف:** Android (`aarch64` / `arm64-v8a` و `x86_64`) با `minSdk=26` و `targetSdk=28`
+- **پلتفرم هدف:** Android (`aarch64` / `arm64-v8a` و `x86_64`) با `minSdk=26` و `targetSdk=30`
 
 ---
 
@@ -34,7 +34,7 @@ Darky for Android یک پورت مستقل و بدون Gradle و بدون کد J
 | مدیریت سشن در پس‌زمینه | فقط `PARTIAL_WAKE_LOCK` (بدون Foreground Service) | Foreground Service + نوتیفیکیشن + WakeLock + هشدار بهینه‌سازی باتری | سرویس پس‌زمینه | وابسته به Termux | تایمر Keep awake داخلی (در Android 17 تا ۱ روز) | استاندارد IDE | اتصال پایدار و Reconnect خودکار |
 | نوار کلیدهای اضافی و ورودی | ۱ ردیف ثابت ۱۱ کلیدی + Ctrl/Alt چسبان | قابل سفارشی‌سازی چندردیفه (`termux.properties`) + دکمه‌های Volume به‌عنوان Ctrl/Fn | کلیدهای پایه | وابسته به Termux | کیبورد سیستم | نوار کدنویسی IDE | نوار کلید اختصاصی SSH |
 | پشتیبانی از SSH / SFTP | فقط از طریق `apt-get install openssh-client` | `pkg install openssh` (CLI) | SSH داخلی برای اتصال به rootfs | وابسته به Termux | `sudo apt install ssh` | SFTP دوپنلی در PocketCode | هاست‌های ذخیره‌شده، Keystore، SFTP، Port Forwarding |
-| سازگاری با Play Store / صفحه ۱۶KB | `targetSdk=28` و `zipalign -p 4` (خارج از Play Store) | نسخه رسمی F-Droid/GitHub با `targetSdk=28` + فورک جداگانه `termux-play-store` | عرضه در Play Store / F-Droid | عرضه در Play Store | داخلی سیستم‌عامل (Android 16/17) | عرضه در Play Store | عرضه در Google Play |
+| سازگاری با Play Store / صفحه ۱۶KB | `targetSdk=30`، بسته‌بندی proot/loader/talloc به‌صورت native lib و `zipalign -P 16` | نسخه رسمی F-Droid/GitHub با `targetSdk=28` + فورک جداگانه `termux-play-store` | عرضه در Play Store / F-Droid | عرضه در Play Store | داخلی سیستم‌عامل (Android 16/17) | عرضه در Play Store | عرضه در Google Play |
 | پشتیبانی بومی فارسی / RTL | ✅ UI فارسی کامل RTL + فونت Vazirmatn تعبیه‌شده | ❌ UI انگلیسی، نمایش پایه LTR | ❌ | ❌ | ❌ | محدود | ❌ |
 
 > **نکتهٔ مهم در مورد Termux (۲۰۲۶):** از سال ۲۰۲۶ دو خط انتشار مجزا در جریان است: مخزن اصلی (`termux/termux-app` روی F-Droid/GitHub با پشتیبانی کامل پلاگین‌ها و `v0.119.0-beta.x`) و فورک `termux-play-store` که برای تطبیق با سیاست‌های Google Play برخی ابزارهای Termux:API را مستقیماً داخل خود اپ گنجانده است. همچنین پروژهٔ JuiceSSH در دسامبر ۲۰۲۵ از Google Play حذف شده و کاربران بیشتری به سمت Termux و کلاینت‌های مدرن مثل ConnectBot، Termius و TermAI حرکت کرده‌اند.
@@ -334,7 +334,7 @@ Darky Android در چند حوزهٔ کلیدی پایه‌ریزی مهندسی
 - [ ] افزودن `darky` CLI مدیریت SSH/SFTP یا بوکمارک هاست‌ها (الهام از ConnectBot/TermAI).
 - [ ] بررسی بکند اختیاری اتصال به Debian VM بومی اندروید (AVF) روی دستگاه‌های دارای پشتیبانی در Android 16/17.
 - [ ] بررسی یکپارچه‌سازی با Termux:X11 یا سرور نمایشی Wayland/X11/VNC برای اجرای اپ‌های گرافیکی Debian.
-- [ ] راه‌اندازی استراتژی انتشار دوگانه (نسخهٔ F-Droid/GitHub با `targetSdk=28` و در صورت نیاز به Google Play، بررسی معماری W^X / API 36 با بسته‌بندی باینری‌ها به‌شکل سازگار). — **جزئی:** workflow انتشار GitHub و `targetSdk=28`/W^X وجود دارد؛ متادیتای F-Droid و ارزیابی Play/API 36 انجام نشده است.
+- [ ] راه‌اندازی استراتژی انتشار دوگانه (نسخهٔ F-Droid/GitHub و در صورت نیاز به Google Play، ادامهٔ پشتیبانی از API 36/W^X). — **جزئی:** هشدار `targetSdk` اندروید ۱۶ با ارتقا به `targetSdk=30` و بسته‌بندی proot/loader/talloc در `nativeLibraryDir` رفع شد و workflow انتشار GitHub وجود دارد؛ متادیتای F-Droid و ارزیابی Play انجام نشده است.
 
 ### چک‌لیست فازهای Handoff (برنامهٔ اصلی پیاده‌سازی)
 

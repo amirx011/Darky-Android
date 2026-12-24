@@ -472,7 +472,23 @@ pub fn android_guest_launch_parts_env(
     let tmp = android_guest_host_tmp().unwrap_or_else(|| home.join("../tmp"));
     let wrapper = env_path("DARKY_ANDROID_GUEST_LAUNCH")
         .ok_or_else(|| "Android guest launch wrapper is not configured".to_string())?;
-    let proot = runtime.join("bin/proot");
+    // Android 10+ blocks executing app-data files for targetSdk >= 29, so the
+    // proot binary, its loader and libtalloc ship as native libraries.
+    let native_lib_dir = env_path("DARKY_ANDROID_NATIVE_LIB_DIR");
+    let proot = native_lib_dir
+        .as_ref()
+        .map(|dir| dir.join("libdarky_proot.so"))
+        .unwrap_or_else(|| runtime.join("bin/proot"));
+    let loader = native_lib_dir
+        .as_ref()
+        .map(|dir| dir.join("libdarky_proot_loader.so"))
+        .unwrap_or_else(|| runtime.join("libexec/proot/loader"));
+    let mut library_path = Vec::new();
+    if let Some(dir) = &native_lib_dir {
+        library_path.push(dir.to_string_lossy().into_owned());
+    }
+    library_path.push(runtime.join("lib").to_string_lossy().into_owned());
+    let library_path = library_path.join(":");
     let cwd = cwd_guest
         .map(str::to_string)
         .filter(|value| !value.is_empty())
@@ -511,16 +527,10 @@ pub fn android_guest_launch_parts_env(
         ),
         ("HOME".to_string(), home.to_string_lossy().into_owned()),
         ("TMPDIR".to_string(), tmp.to_string_lossy().into_owned()),
-        (
-            "LD_LIBRARY_PATH".to_string(),
-            runtime.join("lib").to_string_lossy().into_owned(),
-        ),
+        ("LD_LIBRARY_PATH".to_string(), library_path),
         (
             "PROOT_LOADER".to_string(),
-            runtime
-                .join("libexec/proot/loader")
-                .to_string_lossy()
-                .into_owned(),
+            loader.to_string_lossy().into_owned(),
         ),
         (
             "PROOT_LOADER32".to_string(),
