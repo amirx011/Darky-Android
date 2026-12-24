@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 
@@ -631,10 +632,23 @@ def prepare_base_packages(
     for rel in ("dev", "proc", "sys", "tmp", "root"):
         (tree / rel).mkdir(parents=True, exist_ok=True)
     os.chmod(tree / "tmp", 0o1777)
-    attempts = 3
-    for attempt in range(1, attempts + 1):
+    update_attempts = 6
+    for attempt in range(1, update_attempts + 1):
         try:
             run_rootfs_command(proot, tree, qemu, ["/usr/bin/apt-get", "update"])
+            break
+        except subprocess.CalledProcessError:
+            if attempt == update_attempts:
+                raise
+            delay = min(5 * attempt, 25)
+            log(
+                "retrying apt-get update after transient failure in "
+                f"{delay}s (attempt {attempt}/{update_attempts})"
+            )
+            time.sleep(delay)
+    attempts = 8
+    for attempt in range(1, attempts + 1):
+        try:
             run_rootfs_command(
                 proot,
                 tree,
@@ -655,23 +669,38 @@ def prepare_base_packages(
                 "retrying Debian base package setup after transient failure "
                 f"(attempt {attempt}/{attempts})"
             )
-            # Drop packages left half-installed by an interrupted unpack so the
-            # next apt run can reinstall them instead of refusing on broken state.
-            run_rootfs_command(
-                proot,
-                tree,
-                qemu,
-                [
-                    "/bin/sh",
-                    "-c",
-                    "dpkg-query -W -f='${Package} ${Status}\\n' | "
-                    "while read -r pkg _desired _flag state; do "
-                    "[ \"$state\" = installed ] || "
-                    "dpkg --purge --force-depends --force-remove-reinstreq "
-                    "\"$pkg\" >/dev/null 2>&1 || true; "
-                    "done; dpkg --configure -a >/dev/null 2>&1 || true",
-                ],
-            )
+            # QEMU user-mode emulation occasionally aborts a maintainer
+            # script without damaging the unpacked package; retry pending
+            # configuration in place before falling back to reinstalling.
+            configured = False
+            for _ in range(3):
+                try:
+                    run_rootfs_command(
+                        proot, tree, qemu, ["/usr/bin/dpkg", "--configure", "-a"]
+                    )
+                    configured = True
+                    break
+                except subprocess.CalledProcessError:
+                    time.sleep(1)
+            if not configured:
+                # Drop packages left half-installed by an interrupted unpack so
+                # the next apt run can reinstall them instead of refusing on
+                # broken state.
+                run_rootfs_command(
+                    proot,
+                    tree,
+                    qemu,
+                    [
+                        "/bin/sh",
+                        "-c",
+                        "dpkg-query -W -f='${Package} ${Status}\\n' | "
+                        "while read -r pkg _desired _flag state; do "
+                        "[ \"$state\" = installed ] || "
+                        "dpkg --purge --force-depends --force-remove-reinstreq "
+                        "\"$pkg\" >/dev/null 2>&1 || true; "
+                        "done; dpkg --configure -a >/dev/null 2>&1 || true",
+                    ],
+                )
     for rel in ("var/lib/apt/lists", "var/cache/apt", "tmp"):
         clear_directory(tree / rel)
     (tree / "var/cache/apt/archives/partial").mkdir(parents=True, exist_ok=True)
