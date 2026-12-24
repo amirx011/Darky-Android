@@ -1,5 +1,9 @@
 use super::*;
 
+static HELPER_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static HELPER_RUNNING: AtomicBool = AtomicBool::new(false);
+static HELPER_THREADS: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
 pub(crate) fn url_allowed(url: &str) -> bool {
     if url.is_empty() || url.chars().any(|c| c.is_control()) {
         return false;
@@ -96,8 +100,34 @@ pub(crate) fn dispatch_android_helper(args: &[String]) -> (i32, String, String) 
             ),
         },
         "share" => {
-            let raw = args[1..].join(" ");
-            let guest = raw.trim();
+            let rest = &args[1..];
+            if rest.is_empty() {
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: share needs a file path or --text <text>\n".to_string(),
+                );
+            }
+            if rest[0] == "--text" || rest[0] == "-t" {
+                let text = rest[1..].join(" ");
+                if text.is_empty() {
+                    return (
+                        1,
+                        String::new(),
+                        "Darky helper: share --text needs text to share\n".to_string(),
+                    );
+                }
+                if share_text(&text) {
+                    return (0, String::new(), String::new());
+                }
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: could not share text\n".to_string(),
+                );
+            }
+            let guest = rest.join(" ");
+            let guest = guest.trim();
             if guest.is_empty() {
                 return (
                     1,
@@ -124,7 +154,161 @@ pub(crate) fn dispatch_android_helper(args: &[String]) -> (i32, String, String) 
                 )
             }
         }
-        "pick-file" => match pick_file() {
+        "toast" => {
+            let text = args[1..].join(" ");
+            if text.trim().is_empty() {
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: toast needs a message\n".to_string(),
+                );
+            }
+            if show_toast_message(&text) {
+                (0, String::new(), String::new())
+            } else {
+                (
+                    1,
+                    String::new(),
+                    "Darky helper: could not show toast\n".to_string(),
+                )
+            }
+        }
+        "notification" => match parse_notification_args(&args[1..]) {
+            Ok(parsed) => {
+                if post_notification_rich(
+                    &parsed.title,
+                    &parsed.body,
+                    parsed.id.as_deref(),
+                    parsed.urgency,
+                ) {
+                    (0, String::new(), String::new())
+                } else {
+                    (
+                        1,
+                        String::new(),
+                        "Darky helper: could not post notification\n".to_string(),
+                    )
+                }
+            }
+            Err(err) => (
+                1,
+                String::new(),
+                format!(
+                    "Darky helper: notification: {err}\nusage: darky-notification [--id ID] [--urgency low|default|high] <title> [body...]\n"
+                ),
+            ),
+        },
+        "notification-cancel" => {
+            let id = args.get(1).map(|value| value.trim()).unwrap_or("");
+            if id.is_empty() {
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: notification-cancel needs an id\n".to_string(),
+                );
+            }
+            if cancel_android_notification(id) {
+                (0, String::new(), String::new())
+            } else {
+                (
+                    1,
+                    String::new(),
+                    format!("Darky helper: could not cancel notification: {id}\n"),
+                )
+            }
+        }
+        "battery-status" => match battery_status() {
+            Some(json) if !json.trim().is_empty() => (0, format!("{json}\n"), String::new()),
+            _ => (
+                1,
+                String::new(),
+                "Darky helper: battery status unavailable\n".to_string(),
+            ),
+        },
+        "network-info" => match network_info() {
+            Some(json) if !json.trim().is_empty() => (0, format!("{json}\n"), String::new()),
+            _ => (
+                1,
+                String::new(),
+                "Darky helper: network info unavailable\n".to_string(),
+            ),
+        },
+        "media-scan" => {
+            let path = args[1..].join(" ");
+            let path = path.trim();
+            if path.is_empty() {
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: media-scan needs a path\n".to_string(),
+                );
+            }
+            if media_scan(path) {
+                (0, String::new(), String::new())
+            } else {
+                (
+                    1,
+                    String::new(),
+                    format!("Darky helper: could not scan {path}\n"),
+                )
+            }
+        }
+        "dialog" => match parse_dialog_args(&args[1..]) {
+            Ok(parsed) => {
+                if show_dialog(&parsed.title, &parsed.message) {
+                    (0, String::new(), String::new())
+                } else {
+                    (
+                        1,
+                        String::new(),
+                        "Darky helper: could not show dialog\n".to_string(),
+                    )
+                }
+            }
+            Err(err) => (
+                1,
+                String::new(),
+                format!(
+                    "Darky helper: dialog: {err}\nusage: darky-dialog [--title TITLE] <message...>\n"
+                ),
+            ),
+        },
+        "vibrate" => {
+            let ms = match args.get(1) {
+                Some(value) => match value.trim().parse::<u64>() {
+                    Ok(ms) => ms,
+                    Err(_) => {
+                        return (
+                            1,
+                            String::new(),
+                            format!("Darky helper: invalid vibration duration: {value}\n"),
+                        )
+                    }
+                },
+                None => 200,
+            };
+            if vibrate(ms) {
+                (0, String::new(), String::new())
+            } else {
+                (
+                    1,
+                    String::new(),
+                    "Darky helper: could not vibrate\n".to_string(),
+                )
+            }
+        }
+        "reload-settings" => {
+            if request_settings_reload() {
+                (0, String::new(), String::new())
+            } else {
+                (
+                    1,
+                    String::new(),
+                    "Darky helper: event loop is not ready for settings reload\n".to_string(),
+                )
+            }
+        }
+        "pick-file" | "storage-get" => match pick_file() {
             Some(path) => (0, format!("{path}\n"), String::new()),
             None => (
                 1,
@@ -163,7 +347,7 @@ pub(crate) fn dispatch_android_helper(args: &[String]) -> (i32, String, String) 
         "version" => (0, format!("{}\n", env!("CARGO_PKG_VERSION")), String::new()),
         "help" | "--help" | "-h" => (
             0,
-            "Darky helper commands: open-url <url>, clipboard-get, clipboard-set <text>, setup-storage, wake-lock, wake-unlock, rc <subcommand>, share <file>, pick-file, rc-intent-enable, rc-intent-disable, version, help\n"
+            "Darky helper commands: open-url <url>, clipboard-get, clipboard-set <text>, setup-storage, wake-lock, wake-unlock, rc <subcommand>, share <file>|--text <text>, pick-file, storage-get, toast <message>, notification [--id ID] [--urgency low|default|high] <title> [body], notification-cancel <id>, battery-status, network-info, media-scan <path>, dialog [--title TITLE] <message>, vibrate [ms], reload-settings, rc-intent-enable, rc-intent-disable, version, help\n"
                 .to_string(),
             String::new(),
         ),
@@ -296,6 +480,10 @@ pub(crate) fn handle_helper_client(mut stream: UnixStream) {
 }
 
 pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
+    if HELPER_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    HELPER_SHUTDOWN.store(false, Ordering::SeqCst);
     if let Some(parent) = paths.helper_socket.parent() {
         let _ = fs::create_dir_all(parent);
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
@@ -304,6 +492,7 @@ pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
     let listener = match UnixListener::bind(&paths.helper_socket) {
         Ok(listener) => listener,
         Err(err) => {
+            HELPER_RUNNING.store(false, Ordering::SeqCst);
             log::warn!(
                 "could not bind Darky helper socket {}: {err}",
                 paths.helper_socket.display()
@@ -311,6 +500,11 @@ pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
             return;
         }
     };
+    if let Err(err) = listener.set_nonblocking(true) {
+        HELPER_RUNNING.store(false, Ordering::SeqCst);
+        log::warn!("could not configure Darky helper listener: {err}");
+        return;
+    }
     let _ = fs::set_permissions(&paths.helper_socket, fs::Permissions::from_mode(0o600));
     // The guest sees base/apps at /run/darky, so expose the socket there as
     // /run/darky/am.sock through a relative alias while the canonical server
@@ -332,38 +526,87 @@ pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
     }
     let (tx, rx) = mpsc::sync_channel::<UnixStream>(HELPER_QUEUE);
     let rx = Arc::new(Mutex::new(rx));
+    let mut handles = Vec::with_capacity(HELPER_WORKERS + 1);
     for worker in 0..HELPER_WORKERS {
         let rx = Arc::clone(&rx);
-        let _ = thread::Builder::new()
+        match thread::Builder::new()
             .name(format!("darky-helper-{worker}"))
             .spawn(move || loop {
+                if HELPER_SHUTDOWN.load(Ordering::SeqCst) {
+                    break;
+                }
                 let stream = {
                     let Ok(queue) = rx.lock() else { break };
-                    match queue.recv() {
+                    match queue.recv_timeout(Duration::from_millis(50)) {
                         Ok(stream) => stream,
-                        Err(_) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 };
                 handle_helper_client(stream);
-            });
+            }) {
+            Ok(handle) => handles.push(handle),
+            Err(err) => log::warn!("could not start helper worker: {err}"),
+        }
     }
-    let _ = thread::Builder::new()
+    match thread::Builder::new()
         .name("darky-helper-server".into())
         .spawn(move || {
-            for stream in listener.incoming() {
-                match stream {
-                    Ok(stream) => match tx.try_send(stream) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(stream)) => {
-                            log::warn!("Darky helper queue is full; dropping connection");
-                            drop(stream);
+            while !HELPER_SHUTDOWN.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        match tx.try_send(stream) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(stream)) => {
+                                log::warn!("Darky helper queue is full; dropping connection");
+                                drop(stream);
+                            }
+                            Err(TrySendError::Disconnected(_)) => break,
                         }
-                        Err(TrySendError::Disconnected(_)) => break,
-                    },
-                    Err(err) => log::warn!("Darky helper socket accept failed: {err}"),
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => {
+                        log::warn!("Darky helper socket accept failed: {err}");
+                        thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
-        });
+            HELPER_RUNNING.store(false, Ordering::SeqCst);
+        }) {
+        Ok(handle) => handles.push(handle),
+        Err(err) => {
+            HELPER_RUNNING.store(false, Ordering::SeqCst);
+            log::warn!("could not start helper server thread: {err}");
+        }
+    }
+    if let Ok(mut slot) = HELPER_THREADS.lock() {
+        *slot = handles;
+    }
+}
+
+/// Stop the helper listener and workers. Called when the native loop ends so
+/// an Activity recreation does not leak threads or hold the old socket.
+pub(crate) fn stop_android_helper_server() {
+    if !HELPER_RUNNING.load(Ordering::SeqCst) && HELPER_THREADS.lock().map(|h| h.is_empty()).unwrap_or(true) {
+        return;
+    }
+    HELPER_SHUTDOWN.store(true, Ordering::SeqCst);
+    let handles = HELPER_THREADS
+        .lock()
+        .map(|mut slot| std::mem::take(&mut *slot))
+        .unwrap_or_default();
+    for handle in handles {
+        let _ = handle.join();
+    }
+    HELPER_RUNNING.store(false, Ordering::SeqCst);
 }
 
 pub(crate) fn android_native_library_dir() -> Option<PathBuf> {

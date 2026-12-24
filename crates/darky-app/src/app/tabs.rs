@@ -175,7 +175,11 @@ impl App {
             self.system_light,
         )
         .is_some_and(|t| t.light);
-        let queued = Arc::clone(&self.pty_events);
+        let queued = Arc::new(PtyQueue {
+            events: Mutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
+        });
+        self.pty_queues.insert(tab_id, Arc::clone(&queued));
         let proxy = self.proxy.clone();
         let pty_id = match self.pty.spawn(
             shell,
@@ -188,18 +192,29 @@ impl App {
             pixel_h.min(u16::MAX as u32) as u16,
             light_theme,
             move |event| {
-                if let Ok(mut queue) = queued.lock() {
-                    queue.push_back((tab_id, event));
+                if queued.closed.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
                 }
+                if let Ok(mut queue) = queued.events.lock() {
+                    if queued.closed.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    queue.push_back(event);
+                }
+                // Wake the event loop before back-pressure so the UI can drain
+                // this tab's queue even while another tab is producing heavily.
+                proxy.wake_up();
                 // Back-pressure: let the kernel buffer fill so the child slows down.
-                while queued.lock().map(|q| q.len() > 256).unwrap_or(false) {
+                while !queued.closed.load(std::sync::atomic::Ordering::Relaxed)
+                    && queued.events.lock().map(|q| q.len() > 256).unwrap_or(false)
+                {
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                proxy.wake_up();
             },
         ) {
             Ok(id) => Some(id),
             Err(err) => {
+                self.pty_queues.remove(&tab_id);
                 let message = format!(
                     "\r\n\x1b[31m{}{}\x1b[0m\r\n",
                     messages(self.lang).could_not_start_shell,
@@ -283,6 +298,9 @@ impl App {
         let tab = self.tabs.remove(index);
         let tab_id = tab.id;
         let group = tab.group;
+        if let Some(queue) = self.pty_queues.get(&tab_id) {
+            queue.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Some(id) = tab.pty {
             let _ = self.pty.close(id);
         }
@@ -306,6 +324,7 @@ impl App {
         if self.tabs.is_empty() {
             self.active = 0;
             self.flush_save();
+            #[cfg(not(target_os = "android"))]
             self.save_session();
             return;
         }
@@ -336,6 +355,27 @@ impl App {
         }
         self.save_session();
         self.request_redraw();
+    }
+
+    /// Finish a close action: desktop exits when the last tab closes, while
+    /// Android keeps the session alive with a fresh shell and never exits the
+    /// process from a tab close.
+    pub(crate) fn after_tab_closed(&mut self, _event_loop: &dyn ActiveEventLoop) {
+        if !self.tabs.is_empty() {
+            self.save_session();
+            return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.add_tab();
+            self.save_session();
+            self.request_redraw();
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.save_session();
+            _event_loop.exit();
+        }
     }
 
     pub(crate) fn select_tab(&mut self, index: usize) {

@@ -139,61 +139,100 @@ pub fn parse_shell_words(input: &str) -> Result<Vec<String>, String> {
             '$' if chars.peek() == Some(&'\'') => {
                 chars.next();
                 in_token = true;
+                let mut bytes: Vec<u8> = Vec::new();
                 loop {
                     match chars.next() {
                         Some('\'') => break,
                         Some('\\') => match chars.next() {
-                            Some('n') => current.push('\n'),
-                            Some('r') => current.push('\r'),
-                            Some('t') => current.push('\t'),
-                            Some('a') => current.push('\x07'),
-                            Some('b') => current.push('\x08'),
-                            Some('f') => current.push('\x0c'),
-                            Some('v') => current.push('\x0b'),
-                            Some('e') | Some('E') => current.push('\x1b'),
-                            Some('\\') => current.push('\\'),
-                            Some('\'') => current.push('\''),
-                            Some('"') => current.push('"'),
-                            Some('?') => current.push('?'),
+                            Some('n') => bytes.push(b'\n'),
+                            Some('r') => bytes.push(b'\r'),
+                            Some('t') => bytes.push(b'\t'),
+                            Some('a') => bytes.push(0x07),
+                            Some('b') => bytes.push(0x08),
+                            Some('f') => bytes.push(0x0c),
+                            Some('v') => bytes.push(0x0b),
+                            Some('e') | Some('E') => bytes.push(0x1b),
+                            Some('\\') => bytes.push(b'\\'),
+                            Some('\'') => bytes.push(b'\''),
+                            Some('"') => bytes.push(b'"'),
+                            Some('?') => bytes.push(b'?'),
                             Some('x') => {
-                                let mut hex = String::new();
-                                for _ in 0..2 {
+                                let mut value = 0u8;
+                                let mut digits = 0;
+                                while digits < 2 {
                                     if let Some(c) = chars.peek().copied() {
-                                        if c.is_ascii_hexdigit() {
-                                            hex.push(c);
+                                        if let Some(d) = c.to_digit(16) {
+                                            value = value << 4 | d as u8;
                                             chars.next();
-                                        } else {
-                                            break;
+                                            digits += 1;
+                                            continue;
                                         }
                                     }
+                                    break;
                                 }
-                                if let Ok(value) = u8::from_str_radix(&hex, 16) {
-                                    current.push(value as char);
+                                if digits > 0 {
+                                    bytes.push(value);
+                                } else {
+                                    // Bash keeps a bare `\x` without digits.
+                                    bytes.extend_from_slice(b"\\x");
                                 }
                             }
                             Some(c) if ('0'..='7').contains(&c) => {
-                                let mut oct = String::from(c);
+                                let mut value = c.to_digit(8).unwrap_or(0) as u8;
                                 for _ in 0..2 {
-                                    if let Some(c) = chars.peek().copied() {
-                                        if ('0'..='7').contains(&c) {
-                                            oct.push(c);
+                                    if let Some(next) = chars.peek().copied() {
+                                        if let Some(d) = next.to_digit(8) {
+                                            value = (value << 3) | d as u8;
                                             chars.next();
-                                        } else {
-                                            break;
+                                            continue;
                                         }
                                     }
+                                    break;
                                 }
-                                if let Ok(value) = u8::from_str_radix(&oct, 8) {
-                                    current.push(value as char);
+                                bytes.push(value);
+                            }
+                            Some(esc @ ('u' | 'U')) => {
+                                // `\uHHHH` / `\UHHHHHHHH` produce a Unicode scalar.
+                                let max = if esc == 'u' { 4 } else { 8 };
+                                let mut value = 0u32;
+                                let mut digits = 0;
+                                while digits < max {
+                                    if let Some(c) = chars.peek().copied() {
+                                        if let Some(d) = c.to_digit(16) {
+                                            value = value << 4 | d;
+                                            chars.next();
+                                            digits += 1;
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
+                                if digits > 0 {
+                                    let ch = char::from_u32(value).unwrap_or('\u{FFFD}');
+                                    let mut buf = [0u8; 4];
+                                    bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                                } else {
+                                    bytes.push(b'\\');
+                                    bytes.push(esc as u8);
                                 }
                             }
-                            Some(c) => current.push(c),
+                            Some(c) => {
+                                bytes.push(b'\\');
+                                let mut buf = [0u8; 4];
+                                bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                            }
                             None => return Err("unterminated ANSI-C quote".to_string()),
                         },
-                        Some(c) => current.push(c),
+                        Some(c) => {
+                            let mut buf = [0u8; 4];
+                            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                        }
                         None => return Err("unterminated ANSI-C quote".to_string()),
                     }
                 }
+                let decoded = String::from_utf8(bytes)
+                    .map_err(|_| "invalid UTF-8 in ANSI-C quote".to_string())?;
+                current.push_str(&decoded);
             }
             c => {
                 in_token = true;
@@ -245,6 +284,109 @@ pub fn safe_share_file_name(path: &Path) -> String {
         .and_then(|name| name.to_str())
         .unwrap_or("file");
     safe_share_name(raw)
+}
+
+pub struct NotificationArgs {
+    pub id: Option<String>,
+    pub urgency: u8,
+    pub title: String,
+    pub body: String,
+}
+
+fn parse_urgency(value: &str) -> Result<u8, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "low" | "min" | "0" => Ok(0),
+        "default" | "normal" | "1" => Ok(1),
+        "high" | "urgent" | "2" => Ok(2),
+        other => Err(format!("invalid urgency: {other}")),
+    }
+}
+
+/// Parse `[--id ID] [--urgency low|default|high] <title> [body...]`.
+pub fn parse_notification_args(args: &[String]) -> Result<NotificationArgs, String> {
+    let mut id = None;
+    let mut urgency = 1u8;
+    let mut positional = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--id" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--id needs a value".to_string());
+            };
+            if value.trim().is_empty() {
+                return Err("--id needs a value".to_string());
+            }
+            id = Some(value.clone());
+        } else if let Some(value) = arg.strip_prefix("--id=") {
+            if value.trim().is_empty() {
+                return Err("--id needs a value".to_string());
+            }
+            id = Some(value.to_string());
+        } else if arg == "--urgency" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--urgency needs low, default or high".to_string());
+            };
+            urgency = parse_urgency(value)?;
+        } else if let Some(value) = arg.strip_prefix("--urgency=") {
+            urgency = parse_urgency(value)?;
+        } else if arg == "--" {
+            positional.extend(args[index + 1..].iter().cloned());
+            break;
+        } else {
+            positional.push(arg.clone());
+        }
+        index += 1;
+    }
+    let Some(title) = positional.first().cloned() else {
+        return Err("missing title".to_string());
+    };
+    let body = positional[1..].join(" ");
+    Ok(NotificationArgs {
+        id,
+        urgency,
+        title,
+        body,
+    })
+}
+
+pub struct DialogArgs {
+    pub title: String,
+    pub message: String,
+}
+
+/// Parse `[--title TITLE] <message...>`.
+pub fn parse_dialog_args(args: &[String]) -> Result<DialogArgs, String> {
+    let mut title = None;
+    let mut positional = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--title" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--title needs a value".to_string());
+            };
+            title = Some(value.clone());
+        } else if let Some(value) = arg.strip_prefix("--title=") {
+            title = Some(value.to_string());
+        } else {
+            positional.push(arg.clone());
+        }
+        index += 1;
+    }
+    let message = positional.join(" ");
+    if message.trim().is_empty() {
+        return Err("missing message".to_string());
+    }
+    Ok(DialogArgs {
+        title: title
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "Darky".to_string()),
+        message,
+    })
 }
 
 #[cfg(test)]
@@ -308,6 +450,11 @@ mod tests {
             parse_shell_words("rc send-text $'line\\necho\\ta'").unwrap(),
             vec!["rc", "send-text", "line\necho\ta"]
         );
+        assert_eq!(
+            parse_shell_words("$'caf\\xc3\\xa9 \\303\\251 \\u00e9'").unwrap(),
+            vec!["café é é"]
+        );
+        assert!(parse_shell_words("$'\\xff'").is_err());
         assert!(parse_shell_words("\"unterminated").is_err());
         assert!(parse_shell_words("'unterminated").is_err());
     }
@@ -324,5 +471,42 @@ mod tests {
         assert_eq!(expand_guest_path("~/notes.txt"), "/root/notes.txt");
         assert_eq!(expand_guest_path("~"), "/root");
         assert_eq!(expand_guest_path("/sdcard/a"), "/sdcard/a");
+    }
+
+    #[test]
+    fn notification_and_dialog_options_parse_and_validate() {
+        let args: Vec<String> = ["--id", "job-1", "--urgency", "high", "Build", "finished", "ok"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let parsed = parse_notification_args(&args).unwrap();
+        assert_eq!(parsed.id.as_deref(), Some("job-1"));
+        assert_eq!(parsed.urgency, 2);
+        assert_eq!(parsed.title, "Build");
+        assert_eq!(parsed.body, "finished ok");
+
+        let args: Vec<String> = ["--id=abc", "--urgency=low", "Title"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let parsed = parse_notification_args(&args).unwrap();
+        assert_eq!(parsed.id.as_deref(), Some("abc"));
+        assert_eq!(parsed.urgency, 0);
+        assert_eq!(parsed.body, "");
+        assert!(parse_notification_args(&[]).is_err());
+        assert!(parse_notification_args(&["--id".into()]).is_err());
+        assert!(parse_notification_args(&["--urgency".into(), "huge".into(), "T".into()]).is_err());
+
+        let args: Vec<String> = ["--title", "Notice", "hello", "world"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let parsed = parse_dialog_args(&args).unwrap();
+        assert_eq!(parsed.title, "Notice");
+        assert_eq!(parsed.message, "hello world");
+        let args: Vec<String> = vec!["hello".to_string()];
+        assert_eq!(parse_dialog_args(&args).unwrap().title, "Darky");
+        assert!(parse_dialog_args(&["--title".into()]).is_err());
+        assert!(parse_dialog_args(&["--title".into(), "T".into()]).is_err());
     }
 }

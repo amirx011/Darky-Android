@@ -368,10 +368,10 @@ pub struct Terminal {
     /// navigation, gutter status and output selection.
     shell_marks: Vec<ShellMark>,
     pub key_stack: Vec<Vec<u8>>,
-    /// DECSLRM state: left margin (inclusive) and right margin (exclusive).
+    /// DECSLRM mode: horizontal margins live per screen so alt-screen apps
+    /// do not inherit primary margins.
     slrm_enabled: bool,
-    left_margin: usize,
-    right_margin: usize,
+    reverse_video: bool,
     pointer_shape: PointerShape,
 }
 
@@ -478,8 +478,7 @@ impl Terminal {
             shell_marks: Vec::new(),
             key_stack: Vec::new(),
             slrm_enabled: false,
-            left_margin: 0,
-            right_margin: cols,
+            reverse_video: false,
             pointer_shape: PointerShape::Default,
         }
     }
@@ -599,8 +598,6 @@ impl Terminal {
         }
         self.cols = cols;
         self.rows = rows;
-        self.left_margin = 0;
-        self.right_margin = cols;
         self.tab_stops = (0..cols).map(|i| i % 8 == 0).collect();
         self.dirty_rows = vec![true; rows];
         self.dirty = true;
@@ -855,6 +852,7 @@ impl Terminal {
         self.base_bg = bg;
         self.base_cursor = cursor;
         self.light_theme = light;
+        let (fg, bg) = if self.reverse_video { (bg, fg) } else { (fg, bg) };
         self.default_fg = fg;
         self.default_bg = bg;
         self.cursor_color = cursor;
@@ -973,6 +971,11 @@ impl Terminal {
                 right_m.saturating_sub(1)
             };
         }
+        let mut width = width;
+        if width == 2 && right_m.saturating_sub(left_m) < 2 {
+            // A double-width glyph cannot fit in a 1-column DECSLRM region.
+            width = 1;
+        }
         let x = self.active_screen().cursor_x;
         if width == 2 && x + 2 > right_m {
             if self.auto_wrap {
@@ -983,6 +986,9 @@ impl Terminal {
             }
         }
         let x = self.active_screen().cursor_x;
+        if width == 2 && x + 2 > right_m {
+            width = 1;
+        }
         let y = self.active_screen().cursor_y;
         if self.insert_mode {
             self.insert_blanks_at(x, width);
@@ -1134,6 +1140,10 @@ impl Terminal {
         let alt = self.alt_active;
         let top = self.active_screen().scroll_top.min(rows - 1);
         let bottom = self.active_screen().scroll_bottom.min(rows - 1).max(top);
+        let count = count.min(bottom - top + 1);
+        if count == 0 {
+            return;
+        }
         let (left, right) = self.horizontal_margins();
         let pen = self.erase_pen();
         if alt {
@@ -1168,6 +1178,10 @@ impl Terminal {
         let alt = self.alt_active;
         let top = self.active_screen().scroll_top.min(rows - 1);
         let bottom = self.active_screen().scroll_bottom.min(rows - 1).max(top);
+        let count = count.min(bottom - top + 1);
+        if count == 0 {
+            return;
+        }
         let (left, right) = self.horizontal_margins();
         let pen = self.erase_pen();
         if alt {
@@ -1362,11 +1376,12 @@ impl Terminal {
 
     /// Active horizontal margins as `(left, right)` with right exclusive.
     fn horizontal_margins(&self) -> (usize, usize) {
+        let screen = self.active_screen();
         if self.slrm_enabled
-            && self.left_margin < self.right_margin
-            && self.right_margin <= self.cols
+            && screen.left_margin < screen.right_margin
+            && screen.right_margin <= self.cols
         {
-            (self.left_margin, self.right_margin)
+            (screen.left_margin, screen.right_margin)
         } else {
             (0, self.cols)
         }
@@ -1397,6 +1412,10 @@ impl Terminal {
         let cols = self.cols;
         let start = start.min(cols);
         let end = end_exclusive.min(cols);
+        if start >= end {
+            self.mark_row(y);
+            return;
+        }
         let pen = self.erase_pen();
         let screen = self.active_screen_mut();
         if let Some(line) = screen.lines.get_mut(y) {
@@ -1511,11 +1530,15 @@ impl Terminal {
     }
 
     fn enter_alt_screen(&mut self, save_cursor: bool, clear: bool) {
+        let cols = self.cols;
         if !self.alt_active {
             if save_cursor {
                 self.save_cursor();
             }
             self.alt_active = true;
+            // Horizontal margins belong to each screen; alt apps start full-width.
+            self.alt.left_margin = 0;
+            self.alt.right_margin = cols;
             let pen = Pen::default();
             if clear {
                 for line in &mut self.alt.lines {
@@ -1536,6 +1559,10 @@ impl Terminal {
             }
             self.alt.cursor_x = 0;
             self.alt.cursor_y = 0;
+            self.alt.scroll_top = 0;
+            self.alt.scroll_bottom = self.rows - 1;
+            self.alt.left_margin = 0;
+            self.alt.right_margin = cols;
         }
         self.dirty = true;
         self.dirty_rows.fill(true);
@@ -1558,12 +1585,12 @@ impl Terminal {
         let rows = self.rows;
         let pen = Pen::default();
         self.slrm_enabled = false;
-        self.left_margin = 0;
-        self.right_margin = cols;
         self.scroll_offset_clear();
         let screen = self.active_screen_mut();
         screen.scroll_top = 0;
         screen.scroll_bottom = rows.saturating_sub(1);
+        screen.left_margin = 0;
+        screen.right_margin = cols;
         screen.origin_mode = false;
         screen.cursor_x = 0;
         screen.cursor_y = 0;
@@ -1689,8 +1716,7 @@ impl Terminal {
         self.color_stack.clear();
         self.window_ops.clear();
         self.slrm_enabled = false;
-        self.left_margin = 0;
-        self.right_margin = cols;
+        self.reverse_video = false;
         self.graphics.clear();
         self.hyperlinks.clear();
         self.hyperlink_ids.clear();
@@ -1753,8 +1779,10 @@ impl Terminal {
         self.active_screen_mut().scroll_bottom = self.rows - 1;
         self.active_screen_mut().saved_cursor = None;
         self.slrm_enabled = false;
-        self.left_margin = 0;
-        self.right_margin = self.cols;
+        let cols = self.cols;
+        let screen = self.active_screen_mut();
+        screen.left_margin = 0;
+        screen.right_margin = cols;
     }
 
     pub(crate) fn esc_dispatch(&mut self, intermediates: &[u8], final_byte: u8) {

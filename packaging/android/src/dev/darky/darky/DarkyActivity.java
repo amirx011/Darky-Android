@@ -4,6 +4,7 @@ import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -13,6 +14,7 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
@@ -30,6 +32,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -298,6 +301,174 @@ public class DarkyActivity extends NativeActivity {
     public void postSessionNotificationRich(
             String title, String body, String notificationId, int urgency) {
         DarkyNotifications.postMessage(this, title, body, notificationId, urgency);
+    }
+
+    /** Called from Rust through JNI for helper `toast` commands. */
+    public void showToast(final String text) {
+        if (text == null || text.isEmpty()) {
+            return;
+        }
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Toast.makeText(getApplicationContext(), text, Toast.LENGTH_SHORT).show();
+                } catch (RuntimeException ignored) {
+                    // Toast can fail while the activity is finishing.
+                }
+            }
+        });
+    }
+
+    /** Called from Rust through JNI for helper `notification` commands. */
+    public void postNotification(String id, String title, String body, int urgency) {
+        DarkyNotifications.postMessage(this, title, body, id, urgency);
+    }
+
+    /** Called from Rust through JNI for helper `notification-cancel`. */
+    public void cancelNotification(String id) {
+        DarkyNotifications.cancelMessage(this, id);
+    }
+
+    /** Called from Rust through JNI for helper `battery-status`. */
+    public String batteryStatus() {
+        try {
+            Intent intent = registerReceiver(
+                    null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (intent == null) {
+                return null;
+            }
+            int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+            int statusCode = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+            int pluggedCode = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+            int healthCode = intent.getIntExtra(BatteryManager.EXTRA_HEALTH, -1);
+            int temperature = intent.getIntExtra(
+                    BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
+            int voltage = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, Integer.MIN_VALUE);
+            String status;
+            switch (statusCode) {
+                case BatteryManager.BATTERY_STATUS_CHARGING: status = "charging"; break;
+                case BatteryManager.BATTERY_STATUS_DISCHARGING: status = "discharging"; break;
+                case BatteryManager.BATTERY_STATUS_FULL: status = "full"; break;
+                case BatteryManager.BATTERY_STATUS_NOT_CHARGING: status = "not_charging"; break;
+                default: status = "unknown"; break;
+            }
+            String plugged;
+            switch (pluggedCode) {
+                case BatteryManager.BATTERY_PLUGGED_AC: plugged = "ac"; break;
+                case BatteryManager.BATTERY_PLUGGED_USB: plugged = "usb"; break;
+                case BatteryManager.BATTERY_PLUGGED_WIRELESS: plugged = "wireless"; break;
+                default: plugged = "unknown"; break;
+            }
+            String health;
+            switch (healthCode) {
+                case BatteryManager.BATTERY_HEALTH_GOOD: health = "good"; break;
+                case BatteryManager.BATTERY_HEALTH_OVERHEAT: health = "overheat"; break;
+                case BatteryManager.BATTERY_HEALTH_DEAD: health = "dead"; break;
+                case BatteryManager.BATTERY_HEALTH_OVER_VOLTAGE: health = "overvoltage"; break;
+                case BatteryManager.BATTERY_HEALTH_COLD: health = "cold"; break;
+                default: health = "unknown"; break;
+            }
+            int percentage = (level >= 0 && scale > 0)
+                    ? Math.round(level * 100.0f / scale)
+                    : -1;
+            StringBuilder json = new StringBuilder();
+            json.append("{\"percentage\":").append(percentage);
+            json.append(",\"status\":\"").append(status).append("\"");
+            json.append(",\"plugged\":\"").append(plugged).append("\"");
+            json.append(",\"health\":\"").append(health).append("\"");
+            if (temperature != Integer.MIN_VALUE) {
+                json.append(",\"temperature\":")
+                        .append(String.format(Locale.ROOT, "%.1f", temperature / 10.0));
+            }
+            if (voltage != Integer.MIN_VALUE) {
+                json.append(",\"voltage\":")
+                        .append(String.format(Locale.ROOT, "%.3f", voltage / 1000.0));
+            }
+            json.append("}");
+            return json.toString();
+        } catch (RuntimeException err) {
+            return null;
+        }
+    }
+
+    /** Called from Rust through JNI for helper `network-info`. */
+    public String networkInfo() {
+        try {
+            ConnectivityManager manager =
+                    (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (manager == null) {
+                return null;
+            }
+            Network network = manager.getActiveNetwork();
+            NetworkCapabilities caps =
+                    network != null ? manager.getNetworkCapabilities(network) : null;
+            if (caps == null) {
+                return "{\"connected\":false,\"validated\":false,"
+                        + "\"metered\":false,\"transport\":\"none\",\"vpn\":false}";
+            }
+            boolean wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+            boolean cellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+            boolean ethernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+            boolean bluetooth = caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH);
+            boolean vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+            String transport = wifi ? "wifi"
+                    : cellular ? "cellular"
+                    : ethernet ? "ethernet"
+                    : bluetooth ? "bluetooth"
+                    : vpn ? "vpn"
+                    : "other";
+            boolean validated = caps.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            boolean metered = !caps.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+            return "{\"connected\":true"
+                    + ",\"validated\":" + validated
+                    + ",\"metered\":" + metered
+                    + ",\"transport\":\"" + transport + "\""
+                    + ",\"vpn\":" + vpn + "}";
+        } catch (RuntimeException err) {
+            return null;
+        }
+    }
+
+    /** Called from Rust through JNI for helper `media-scan`. */
+    public boolean mediaScan(String path) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        try {
+            String target = path;
+            if (target.equals("/sdcard") || target.startsWith("/sdcard/")) {
+                String root = android.os.Environment
+                        .getExternalStorageDirectory().getAbsolutePath();
+                target = root + target.substring("/sdcard".length());
+            }
+            android.media.MediaScannerConnection.scanFile(
+                    getApplicationContext(), new String[]{target}, null, null);
+            return true;
+        } catch (RuntimeException err) {
+            return false;
+        }
+    }
+
+    /** Called from Rust through JNI for helper `dialog`. */
+    public void showDialog(final String title, final String message) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    new android.app.AlertDialog.Builder(DarkyActivity.this)
+                            .setTitle(title == null || title.isEmpty() ? "Darky" : title)
+                            .setMessage(message == null ? "" : message)
+                            .setPositiveButton("OK", null)
+                            .show();
+                } catch (RuntimeException ignored) {
+                    // Activity is finishing or no UI thread window is available.
+                }
+            }
+        });
     }
 
     /** Called from Rust through JNI for the remote-control vibrate command. */

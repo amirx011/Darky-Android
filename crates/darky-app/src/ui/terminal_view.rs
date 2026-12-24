@@ -806,7 +806,7 @@ impl<'a> FrameBuilder<'a> {
                     }
                     CursorShape::Underline => {
                         let h = (2.0 * self.s()).max(2.0);
-                        self.quad(cx, cy + cell_h - h, cell_w, h, cursor_col);
+                        self.quad(cx, cy + cell_h - h, cursor_w, h, cursor_col);
                     }
                 }
             }

@@ -48,15 +48,8 @@ impl Terminal {
                 self.title = rest.to_string();
             }
             "7" => {
-                if !rest.is_empty() {
-                    let path = rest.strip_prefix("file://").unwrap_or(rest);
-                    // file://hostname/path -> /path
-                    let path = if let Some(idx) = path.find('/') {
-                        &path[idx..]
-                    } else {
-                        path
-                    };
-                    self.cwd = Some(percent_decode(path));
+                if let Some(cwd) = parse_osc7(rest) {
+                    self.cwd = Some(cwd);
                 }
             }
             "8" => {
@@ -921,7 +914,44 @@ pub(crate) fn format_rgb_osc(rgb: Rgb) -> String {
     )
 }
 
-pub(crate) fn percent_decode(s: &str) -> String {
+
+/// Parse an OSC 7 working-directory URI. RFC 8089 style
+/// `file://host/abs/path` is accepted, query/fragment components are dropped,
+/// and only absolute, valid UTF-8 paths survive strict percent-decoding.
+pub(crate) fn parse_osc7(rest: &str) -> Option<String> {
+    let raw = rest
+        .split(|ch| ch == '?' || ch == '#')
+        .next()
+        .unwrap_or("");
+    if raw.len() < 7 || !raw.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
+        return None;
+    }
+    let after_scheme = &raw[7..];
+    let slash = after_scheme.find('/')?;
+    let host = &after_scheme[..slash];
+    if host
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '@' | '\\'))
+    {
+        return None;
+    }
+    let path = &after_scheme[slash..];
+    if !path.starts_with('/') || path.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(path)?;
+    if decoded.is_empty()
+        || !decoded.starts_with('/')
+        || decoded.chars().any(|ch| ch.is_control() || ch == '\0')
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Strict percent-decoding: malformed `%` escapes and decoded invalid UTF-8
+/// are rejected instead of being silently preserved or replaced.
+pub(crate) fn percent_decode(s: &str) -> Option<String> {
     fn hex(b: u8) -> Option<u8> {
         match b {
             b'0'..=b'9' => Some(b - b'0'),
@@ -934,15 +964,45 @@ pub(crate) fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push(h << 4 | l);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%' {
+            let high = bytes.get(i + 1).copied().and_then(hex)?;
+            let low = bytes.get(i + 2).copied().and_then(hex)?;
+            out.push((high << 4) | low);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc7_parsing_is_strict_about_host_percent_and_utf8() {
+        assert_eq!(
+            parse_osc7("file://host/tmp/some%20dir"),
+            Some("/tmp/some dir".to_string())
+        );
+        assert_eq!(
+            parse_osc7("FILE:///tmp/%C3%A9?x=1#frag"),
+            Some("/tmp/é".to_string())
+        );
+        assert_eq!(parse_osc7("file://host/"), Some("/".to_string()));
+        assert_eq!(parse_osc7("file://host"), None);
+        assert_eq!(parse_osc7("file://bad host/tmp"), None);
+        assert_eq!(parse_osc7("file://user@host/tmp"), None);
+        assert_eq!(parse_osc7("file://host\\tmp/a"), None);
+        assert_eq!(parse_osc7("https://host/tmp"), None);
+        assert_eq!(parse_osc7("file://host/tmp/%ZZ"), None);
+        assert_eq!(parse_osc7("file://host/tmp/%aé"), None);
+        assert_eq!(parse_osc7("file://host/tmp/%FF"), None);
+        assert_eq!(parse_osc7("file://host/tmp/%0Aevil"), None);
+        assert_eq!(percent_decode("a%2Fb"), Some("a/b".to_string()));
+        assert_eq!(percent_decode("a%2"), None);
+        assert_eq!(percent_decode("%FF"), None);
+    }
 }

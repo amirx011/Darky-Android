@@ -10,11 +10,16 @@ is no Gradle project and no Kotlin:
   loaded by `android.app.NativeActivity` through `android-activity`.
 - `packaging/android/src/dev/darky/darky/` contains four Java classes compiled
   directly with `javac -source 8 -target 8` and dexed with `d8`:
-  `DarkyActivity` (the `NativeActivity` host plus JNI callbacks and clipboard
-  marshalling), `DarkyService` (foreground session service and wake lock),
-  `DarkyNotifications` (notification channel and builder helpers) and
-  `DarkyClipboardProvider` (minimal provider that shares clipboard images and
-  picked files through a content URI).
+  `DarkyActivity` (the `NativeActivity` host, JNI callbacks, clipboard
+  marshalling, and native bridges for toasts, notifications, battery/network
+  status, media scan, dialogs, vibration, pointer icon, storage/system
+  settings and share intents), `DarkyService` (foreground session service and
+  wake lock), `DarkyNotifications` (notification channel and builder helpers
+  with stable ID, urgency and cancel support) and `DarkyClipboardProvider`
+  (read-only content provider under authority `dev.darky.darky.fileprovider`
+  that serves clipboard PNGs and safe copies of shared files from
+  `cacheDir/shared/`; it is not a full `FileProvider` and there is no
+  `DocumentsProvider`).
 - `crates/darky-app/src/android/` is split into `bootstrap`, `helper_server`,
   `jni_bridge`, `lifecycle`, `storage` and `mod`; the shared app logic lives in
   `crates/darky-app/src/app/` and `crates/darky-app/src/ui/`. Desktop-only
@@ -52,11 +57,14 @@ across backgrounding so tabs and shells survive relaunch.
   blur strength maps to at most six downsample/upsample pairs and is bounded by
   the surface size. Opaque frames whose surface format matches the offscreen
   render format render directly to the swapchain; transparent or other-format
-  frames render to the offscreen texture and are composited afterwards.
+  frames render to the offscreen texture and are composited afterwards. The
+  `ShapedKey` cache is still rebuilt by hashing/cloning every row each frame;
+  generation/dirty-row caching is not implemented yet.
 - **Fonts.** `fontdb` does not scan Android's font directories, so Android
   builds embed JetBrains Mono (regular, medium, bold, italic) and Vazirmatn
   from `assets/fonts/` with their OFL licences and select them by default
-  (`JetBrains Mono` for mono, `Vazirmatn` for UI). The first frame renders
+  (`JetBrains Mono` for mono, `Vazirmatn` for UI). `JetBrainsMono-BoldItalic.otf`
+  is not bundled, so bold-italic uses a fallback face. The first frame renders
   immediately with those bundled faces. In parallel, a background loader scans
   `/system/fonts`, `/system_ext/fonts`, `/product/fonts`, `/vendor/fonts` and
   `/odm/fonts` for regular `.ttf/.otf/.ttc/.otc` files, prioritising emoji,
@@ -79,22 +87,32 @@ the keyboard without delivering a key event. The app falls back to
 `show_soft_input`/`hide_soft_input` when winit's IME state is stale.
 
 The desktop title bar and window controls are hidden. The top toolbar keeps
-tab chips, new tab, search, command palette and settings; the bottom keybar adds
-`Esc`, `Ctrl`, `Alt`, `Tab`, arrows, localized `Copy`/`Paste` and `Kbd`.
+tab chips, new tab, search, command palette and settings; the bottom keybar has
+three pages switched by horizontal swipe or the `1/3` / `2/3` / `3/3` page
+button: page 1 has `Esc`, `Ctrl`, `Alt`, `Tab`, arrows, localized
+`Copy`/`Paste` and `Kbd`; page 2 has `Home`, `End`, `PgUp`, `PgDn`, `Del`,
+`Ins`, `|`, `/`, `~`, `-` and `More` (palette); page 3 has `F1`–`F6`,
+`Super`, `Hints`, `Zoom`, `Bcast` and `RO`. `F7`–`F12`, `Shift`, braces,
+colon, hold-to-repeat and an editable keybar config file are not implemented.
 `Ctrl`/`Alt` latch for the next key or IME commit. Touch gestures distinguish
 tap (open keyboard / clear selection), vertical drag (scrollback or settings
 panel), horizontal drag (selection), long press (word selection), double tap
 (word) and triple tap (line). Long-press and flexible selections expose
 draggable start/end handles and a floating **Copy** / **Paste** / **Select
-all** toolbar; touch selection still works while a program requests mouse
-reporting (long press selects, dragging forwards mouse events). Selection uses
-the active theme's selection colours. The floating Paste action routes through
-`HitAction::PasteClipboard` -> `paste_into_terminal()`, keeping the same
-bracketed-paste and unsafe-paste confirmation guards as desktop. Hardware
-keyboards can use configurable `Ctrl+Shift+C`/`Ctrl+Shift+V` or the classic
-`Ctrl+Insert`/`Shift+Insert` aliases. Back dismisses open overlays, dialogs,
-search/palette and settings before hiding the IME, and otherwise saves state
-and moves the task to the background so the live session survives.
+all** / **Block** toolbar; when applicable it adds **Open URL**, **Select
+Output** and, on Android, **Share**. Touch selection still works while a
+program requests mouse reporting (long press selects, dragging forwards mouse
+events). Selection uses the active theme's selection colours. The floating
+Paste action routes through `HitAction::PasteClipboard` ->
+`paste_into_terminal()`, keeping the same bracketed-paste and unsafe-paste
+confirmation guards as desktop. Hardware keyboards can use configurable
+`Ctrl+Shift+C`/`Ctrl+Shift+V` or the classic `Ctrl+Insert`/`Shift+Insert`
+aliases. The search bar has `↑`/`↓` result navigation, `×` to close, and
+`Aa`/`.*`/`W` toggles plus a result counter; the command palette has no `×`
+button, and overflowing tab chips are clipped rather than scrollable. Back
+dismisses open overlays, dialogs, search/palette and settings, then clears the
+active selection, then hides the IME, and otherwise saves state and moves the
+task to the background so the live session survives.
 
 ## Clipboard
 
@@ -169,7 +187,9 @@ rewritten on every runtime update rather than deleted: `profile.d`/fish hooks
 and `/etc/zsh/zshrc.d/00-darky-osc7.zsh`, with `/etc/zsh/zshrc` patched to
 source the drop-in using `(N)` nullglob-safe iteration while preserving
 dpkg-installed hooks. The helper binary is installed to `/usr/local/bin/darky`
-and linked to the nine command names below.
+and linked to the 21 command names below. `ensure_helper_symlinks` also runs
+when the runtime is already up to date, so new command aliases appear without
+re-extracting the runtime.
 
 The launch wrapper (`/system/bin/sh`) waits for the ready marker, reports the
 fail marker on error, and probes proot seccomp handling once per runtime:
@@ -183,7 +203,8 @@ paths follow Debian FHS conventions: guest `/` is the extracted rootfs,
 `/data/data/dev.darky.darky` and `/data/user/0/dev.darky.darky` are bound in.
 The host environment sets `LD_LIBRARY_PATH`, `PROOT_LOADER` and
 `PROOT_TMP_DIR`; guest environment sets `HOME=/root`, `USER=root`,
-`LANG=C.UTF-8`, `TERM`, `COLORTERM=truecolor`, `TERM_PROGRAM=darky`,
+`LANG` (from the Android locale) and `TZ`, `TERM`, `COLORTERM=truecolor`,
+`TERM_PROGRAM=darky`,
 `EXTERNAL_STORAGE=/sdcard`, `DARKY_ANDROID_SOCKET=/run/darky/am.sock` and the
 guest PATH with `/usr/local/{sbin,bin}` first. Because proot keeps the traced
 kernel cwd at the launch directory, shell hooks report the working directory
@@ -192,31 +213,50 @@ state and never needs a periodic `/proc/<pid>/cwd` poll.
 
 ## Guest helper protocol and remote control
 
-The static C helper installed as `/usr/local/bin/darky` has nine symlinks:
+The static C helper installed as `/usr/local/bin/darky` has 21 symlinks:
 `darky-open-url`, `darky-clipboard-get`, `darky-clipboard-set`,
 `darky-setup-storage`, `darky-wake-lock`, `darky-wake-unlock`, `darky-rc`,
-`darky-share` and `darky-pick-file`. It encodes the invocation as POSIX-like
-shell words and sends a request to the canonical host socket
-`<files-dir>/apps/run/am.sock`; the guest reaches it at `/run/darky/am.sock`
-through a relative symlink alias. New requests are `DKY1` + big-endian payload
-length + payload (maximum frame 1 MiB) and responses are `DKY1` + big-endian
-exit code + stdout length + stderr length + raw stdout/stderr. The server also
-accepts the older NUL-framed request format and replies with the matching
-NUL-framed response when the request was legacy, so older helper binaries keep
-working. Requests read/write timeout after 5 seconds; the server uses a bounded
-queue (32) and eight worker threads, dropping a connection when full, with the
-socket directory `0700` and socket `0600`.
+`darky-share`, `darky-pick-file`, `darky-storage-get`, `darky-toast`,
+`darky-notification`, `darky-notification-cancel`, `darky-battery-status`,
+`darky-network-info`, `darky-media-scan`, `darky-dialog`, `darky-vibrate`,
+`darky-reload-settings`, `darky-rc-intent-enable` and
+`darky-rc-intent-disable`. The list is shared by Rust (`HELPER_SYMLINKS`) and
+`scripts/android-rootfs.py`; the symlinks are refreshed on runtime install and
+again on `GuestUpdate::UpToDate`, so existing installs get new commands without
+a rootfs version bump. It encodes the invocation as POSIX-like shell words and
+sends a request to the canonical host socket `<files-dir>/apps/run/am.sock`;
+the guest reaches it at `/run/darky/am.sock` through a relative symlink alias.
+New requests are `DKY1` + big-endian payload length + payload (maximum frame
+1 MiB) and responses are `DKY1` + big-endian exit code + stdout length +
+stderr length + raw stdout/stderr. The server also accepts the older
+NUL-framed request format and replies with the matching NUL-framed response
+when the request was legacy, so older helper binaries keep working. Requests
+read/write timeout after 5 seconds; the server uses a bounded queue (32) and
+eight worker threads, dropping a connection when full, with the socket
+directory `0700` and socket `0600`. Shared argument/parser helpers live in
+`crates/darky-app/src/helper_proto.rs`.
 
 The helper commands are `open-url`, `clipboard-get`, `clipboard-set`,
 `setup-storage`, `wake-lock`, `wake-unlock`, `rc`, `share`, `pick-file`,
-`rc-intent-enable`, `rc-intent-disable`, `version` and `help`. `open-url`
-accepts only `http://`, `https://`, `mailto:`, `tel:`, `sms:`, `geo:` or
-`content://dev.darky.darky*` URLs without control characters; `share` maps a
-guest file through the bind mounts and shares a safe cache copy through
-`DarkyClipboardProvider`; `pick-file` drives Android's document picker and
-returns `/tmp/picked/<file>`; `rc` forwards a parsed RC command and returns the
-JSON reply; `wake-lock`/`wake-unlock` toggle the foreground wake lock;
-`setup-storage` refreshes the storage links and requests approval.
+`storage-get`, `toast`, `notification`, `notification-cancel`,
+`battery-status`, `network-info`, `media-scan`, `dialog`, `vibrate`,
+`reload-settings`, `rc-intent-enable`, `rc-intent-disable`, `version` and
+`help`. `open-url` accepts only `http://`, `https://`, `mailto:`, `tel:`,
+`sms:`, `geo:` or `content://dev.darky.darky*` URLs without control
+characters; `file://` is rejected on Android. `share` accepts a guest file or
+`--text <text>`/`-t <text>`, copies a file to `cacheDir/shared/` under a safe
+name and shares it through content URI authority `dev.darky.darky.fileprovider`
+(`DarkyClipboardProvider`). `pick-file`/`storage-get` drives Android's document
+picker and returns `/tmp/picked/<file>`. `notification` accepts
+`--id ID`/`--urgency low|default|high` and `notification-cancel <id>` cancels
+by ID. `battery-status` prints JSON with `percentage`, `status`, `plugged`,
+`health`, `temperature` and `voltage`; `network-info` prints JSON with
+`connected`, `validated`, `metered`, `transport` and `vpn`. `reload-settings`
+asks the Rust event loop to reload config from disk and exits `1` when the
+event loop/notification proxy is not connected. `rc` forwards a parsed RC
+command and returns the JSON reply; `wake-lock`/`wake-unlock` toggle the
+foreground wake lock; `setup-storage` refreshes the storage links and requests
+approval.
 
 The exported `dev.darky.darky.action.RUN_COMMAND` Intent bridge is opt-in. Java
 stores `rc_intent_enabled` and `rc_intent_token` in private

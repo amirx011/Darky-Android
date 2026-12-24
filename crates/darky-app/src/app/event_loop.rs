@@ -3,7 +3,33 @@ use crate::*;
 impl ApplicationHandler for App {
     fn resumed(&mut self, _event_loop: &dyn ActiveEventLoop) {
         #[cfg(target_os = "android")]
-        crate::android::start_session_service();
+        {
+            self.suspended_background = false;
+            crate::android::start_session_service();
+        }
+    }
+
+    fn suspended(&mut self, _event_loop: &dyn ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        {
+            self.suspended_background = true;
+            self.focused = false;
+            self.cancel_touch_gesture();
+            if let Some(window) = &self.window {
+                let _ = window.request_ime_update(winit::window::ImeRequest::Disable);
+            }
+            self.flush_save();
+            self.save_session();
+        }
+    }
+
+    fn destroy_surfaces(&mut self, _event_loop: &dyn ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        {
+            self.teardown_surfaces();
+            self.flush_save();
+            self.save_session();
+        }
     }
 
     fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
@@ -13,7 +39,7 @@ impl ApplicationHandler for App {
             .with_min_surface_size(LogicalSize::new(640.0, 400.0))
             .with_decorations(false)
             .with_resizable(true)
-            .with_transparent(true);
+            .with_transparent(!cfg!(target_os = "android"));
         if cfg!(not(target_os = "android")) {
             if let Some(icon) = window_icon() {
                 attributes = attributes.with_window_icon(Some(icon));
@@ -23,7 +49,6 @@ impl ApplicationHandler for App {
             Ok(window) => window,
             Err(err) => {
                 eprintln!("darky: could not create window: {err}");
-                event_loop.exit();
                 return;
             }
         };
@@ -47,7 +72,6 @@ impl ApplicationHandler for App {
             Ok(surface) => surface,
             Err(err) => {
                 eprintln!("darky: could not create surface: {err}");
-                event_loop.exit();
                 return;
             }
         };
@@ -61,7 +85,6 @@ impl ApplicationHandler for App {
                 Ok(adapter) => adapter,
                 Err(err) => {
                     eprintln!("darky: no compatible GPU adapter: {err}");
-                    event_loop.exit();
                     return;
                 }
             };
@@ -85,7 +108,6 @@ impl ApplicationHandler for App {
                 Ok(pair) => pair,
                 Err(err) => {
                     eprintln!("darky: could not create GPU device: {err}");
-                    event_loop.exit();
                     return;
                 }
             };
@@ -119,7 +141,8 @@ impl ApplicationHandler for App {
 
         // Ask the platform IME to deliver composed text (Persian, CJK, dead keys).
         // Android starts with the soft keyboard hidden and shows it on tap.
-        if cfg!(not(target_os = "android")) {
+        #[cfg(not(target_os = "android"))]
+        {
             #[allow(deprecated)]
             if let Some(window) = &self.window {
                 window.set_ime_allowed(true);
@@ -181,12 +204,21 @@ impl ApplicationHandler for App {
         #[cfg(target_os = "android")]
         {
             crate::android::handle_network_change();
+            if crate::android::take_settings_reload() {
+                if self.reload_config_from_disk() {
+                    self.show_toast("Settings reloaded", false);
+                } else {
+                    self.show_toast("Settings file not found", true);
+                }
+            }
             if crate::android::take_exit_requested() {
                 self.flush_save();
                 self.save_session();
                 self.pty.close_all();
+                crate::android::set_wake_lock(false);
                 crate::android::stop_session_service();
-                std::process::exit(0);
+                event_loop.exit();
+                return;
             }
         }
         self.drain_rc_requests();
@@ -199,6 +231,12 @@ impl ApplicationHandler for App {
         self.poll_starship_install();
         self.request_redraw();
         if self.config.close_on_exit && self.tabs.is_empty() {
+            #[cfg(target_os = "android")]
+            {
+                self.flush_save();
+                crate::android::move_task_to_back();
+            }
+            #[cfg(not(target_os = "android"))]
             event_loop.exit();
         }
     }
@@ -216,6 +254,9 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => {
                 self.flush_save();
                 self.save_session();
+                #[cfg(target_os = "android")]
+                crate::android::move_task_to_back();
+                #[cfg(not(target_os = "android"))]
                 event_loop.exit();
             }
             WindowEvent::RedrawRequested => self.draw(),
@@ -401,6 +442,11 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if self.suspended_background {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         self.drain_rc_requests();
         self.poll_zmodem_pick();
         self.finish_zmodem_if_done();
@@ -519,6 +565,13 @@ impl ApplicationHandler for App {
         if let Some(deadline) = self.save_deadline {
             if now >= deadline {
                 self.flush_save();
+            } else {
+                wake = wake.min(deadline);
+            }
+        }
+        if let Some(deadline) = self.session_save_deadline {
+            if now >= deadline {
+                self.flush_session_save();
             } else {
                 wake = wake.min(deadline);
             }

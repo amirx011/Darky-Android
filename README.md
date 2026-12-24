@@ -115,12 +115,19 @@ never touches the network.
 The runtime archive (`runtime.zip`) contains only the static guest helper
 (`bin/darky-helper`), `THIRD_PARTY_NOTICES.txt` and `artifacts.txt`; the native
 host binaries are packaged separately in `lib/<abi>/`. At runtime the helper is
-installed as `/usr/local/bin/darky` with nine command symlinks
-(`darky-open-url`, `darky-clipboard-get`, `darky-clipboard-set`,
+installed as `/usr/local/bin/darky` with 21 command symlinks:
+`darky-open-url`, `darky-clipboard-get`, `darky-clipboard-set`,
 `darky-setup-storage`, `darky-wake-lock`, `darky-wake-unlock`, `darky-rc`,
-`darky-share`, `darky-pick-file`). The pinned upstream runtime can be rebuilt
-directly with `scripts/build-android-runtime.sh` (proot 5.4.0 with the Android
-seccomp compatibility patch, and talloc 2.4.3) and
+`darky-share`, `darky-pick-file`, `darky-storage-get`, `darky-toast`,
+`darky-notification`, `darky-notification-cancel`, `darky-battery-status`,
+`darky-network-info`, `darky-media-scan`, `darky-dialog`, `darky-vibrate`,
+`darky-reload-settings`, `darky-rc-intent-enable` and
+`darky-rc-intent-disable`. The symlinks are refreshed both on a fresh runtime
+install and after runtime updates (`GuestUpdate::UpToDate`), so existing
+installs receive new helper commands without a rootfs version bump. The pinned
+upstream runtime can be rebuilt directly with
+`scripts/build-android-runtime.sh` (proot 5.4.0 with the Android seccomp
+compatibility patch, and talloc 2.4.3) and
 `scripts/build-android-helper.sh` (static guest helper).
 
 For a release keystore set `DARKY_ANDROID_KEYSTORE`,
@@ -143,20 +150,31 @@ screen inside the system bars and IME insets:
 
 - Top toolbar: tab chips, **+** for a new tab, search and command-palette
   buttons, and the settings button.
-- Bottom keybar: `Esc`, `Ctrl`, `Alt`, `Tab`, arrow keys, localized `Copy`
-  and `Paste` buttons, and `Kbd`. `Ctrl`/`Alt` latch until the next key and
-  combine with soft-keyboard input; `Kbd` toggles the IME explicitly.
+- Bottom keybar has three pages switched by a horizontal swipe or the
+  `1/3` / `2/3` / `3/3` page button:
+  - Page 1: `Esc`, `Ctrl`, `Alt`, `Tab`, arrow keys, localized `Copy` and
+    `Paste`, and `Kbd`. `Ctrl`/`Alt` latch until the next key and combine with
+    soft-keyboard input; `Kbd` toggles the IME explicitly.
+  - Page 2: `Home`, `End`, `PgUp`, `PgDn`, `Del`, `Ins`, `|`, `/`, `~`, `-`
+    and `More` (opens the command palette).
+  - Page 3: `F1`–`F6`, `Super`, `Hints`, `Zoom`, `Bcast` and `RO`
+    (read-only).
 - Tap the terminal to open the soft keyboard. **Back** dismisses an open
-  menu, dialog, search/palette overlay or settings panel first, then hides
-  the keyboard, and otherwise moves the task to the background so the
-  terminal session stays alive.
+  menu, dialog, search/palette overlay or settings panel first, then clears
+  the active selection, then hides the keyboard, and otherwise moves the task
+  to the background so the terminal session stays alive.
+- Search bar has `↑` / `↓` result navigation and `×` to close, alongside
+  case (`Aa`), regex (`.*`) and whole-word (`W`) toggles and the result
+  counter. The command palette has no `×` button.
 - Drag vertically to scroll scrollback, drag horizontally to select text,
   double/triple tap to select a word or line, or **long-press** a word and drag
-  the selection handles. A floating **Copy** / **Paste** / **Select all**
-  toolbar appears with the selection. `Copy` and `Paste` use the Android
-  system clipboard marshalled onto the UI thread and show a toast for success,
-  empty selection and clipboard errors. Hardware keyboards can also use
-  `Ctrl+Shift+C`/`Ctrl+Shift+V` (configurable) or `Ctrl+Insert`/`Shift+Insert`.
+  the selection handles. A floating **Copy** / **Paste** / **Select all** /
+  **Block** toolbar appears with the selection; when applicable it also offers
+  **Open URL**, **Select Output** and, on Android, **Share**. `Copy` and
+  `Paste` use the Android system clipboard marshalled onto the UI thread and
+  show a toast for success, empty selection and clipboard errors. Hardware
+  keyboards can also use `Ctrl+Shift+C`/`Ctrl+Shift+V` (configurable) or
+  `Ctrl+Insert`/`Shift+Insert`.
 - The settings panel is an edge card over the terminal and scrolls with a
   vertical drag; all controls respect display cutouts, status/navigation bars
   and the soft keyboard. On Android it includes a storage/background survival

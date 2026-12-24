@@ -404,9 +404,9 @@ impl Terminal {
                     };
                     if left < right && right <= self.cols {
                         let left0 = left - 1;
-                        self.left_margin = left0;
-                        self.right_margin = right;
                         let s = self.active_screen_mut();
+                        s.left_margin = left0;
+                        s.right_margin = right;
                         s.cursor_x = left0;
                         s.cursor_y = 0;
                         s.wrap_next = false;
@@ -908,6 +908,7 @@ impl Terminal {
         }
         match mode {
             1 => on(self.app_cursor_keys),
+            5 => on(self.reverse_video),
             6 => on(self.active_screen().origin_mode),
             45 => on(self.reverse_wraparound),
             67 => on(self.backarrow_bs),
@@ -957,13 +958,11 @@ impl Terminal {
         match mode {
             1 => self.app_cursor_keys = on,
             5 => {
-                // DECSCNM reverse video swaps the default fg/bg colours.
-                if on {
-                    self.default_fg = self.base_bg;
-                    self.default_bg = self.base_fg;
-                } else {
-                    self.default_fg = self.base_fg;
-                    self.default_bg = self.base_bg;
+                // DECSCNM reverse video swaps the current default fg/bg
+                // colours so OSC 10/11 overrides survive toggling.
+                if self.reverse_video != on {
+                    self.reverse_video = on;
+                    std::mem::swap(&mut self.default_fg, &mut self.default_bg);
                 }
                 self.dirty = true;
                 self.dirty_rows.fill(true);
@@ -982,8 +981,10 @@ impl Terminal {
             69 => {
                 self.slrm_enabled = on;
                 if !on {
-                    self.left_margin = 0;
-                    self.right_margin = self.cols;
+                    let cols = self.cols;
+                    let s = self.active_screen_mut();
+                    s.left_margin = 0;
+                    s.right_margin = cols;
                 }
             }
             12 => self.cursor_blink = on,

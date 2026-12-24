@@ -50,6 +50,19 @@ impl App {
         true
     }
 
+    /// Force a reload of `config.json` from disk (used by the Android helper
+    /// `reload-settings` command where periodic desktop polling is disabled).
+    #[cfg(target_os = "android")]
+    pub(crate) fn reload_config_from_disk(&mut self) -> bool {
+        let Some(raw) = app_config::load_config() else {
+            return false;
+        };
+        self.config = Config::from_json(&raw, &self.presets);
+        self.config_stamp = config_stamp();
+        self.apply_config();
+        true
+    }
+
     pub(crate) fn blink_on(&self, now: Instant) -> bool {
         let term_blink = self
             .tabs

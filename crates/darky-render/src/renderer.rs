@@ -1977,6 +1977,33 @@ fn pick_family(name: &str, installed: bool, mono: bool) -> Family<'_> {
     }
 }
 
+/// Choose the surface alpha mode. Android has no translucent compositor
+/// guarantee and a translucent surface hurts full-screen presentation, so
+/// prefer opaque whenever the backend offers it.
+fn choose_alpha_mode(modes: &[CompositeAlphaMode]) -> CompositeAlphaMode {
+    if cfg!(target_os = "android") {
+        if modes.contains(&CompositeAlphaMode::Opaque) {
+            return CompositeAlphaMode::Opaque;
+        }
+        return modes
+            .first()
+            .copied()
+            .unwrap_or(CompositeAlphaMode::Opaque);
+    }
+    if modes.contains(&CompositeAlphaMode::PreMultiplied) {
+        CompositeAlphaMode::PreMultiplied
+    } else if modes.contains(&CompositeAlphaMode::Auto) {
+        CompositeAlphaMode::Auto
+    } else if modes.contains(&CompositeAlphaMode::Opaque) {
+        CompositeAlphaMode::Opaque
+    } else {
+        modes
+            .first()
+            .copied()
+            .unwrap_or(CompositeAlphaMode::PostMultiplied)
+    }
+}
+
 /// Pick a surface configuration compatible with a transparent window when the
 /// compositor supports it.
 pub fn configure_surface(
@@ -1992,19 +2019,9 @@ pub fn configure_surface(
         .iter()
         .copied()
         .find(|f| f.is_srgb())
-        .unwrap_or(caps.formats[0]);
-    let alpha_mode = if caps
-        .alpha_modes
-        .contains(&CompositeAlphaMode::PreMultiplied)
-    {
-        CompositeAlphaMode::PreMultiplied
-    } else if caps.alpha_modes.contains(&CompositeAlphaMode::Auto) {
-        CompositeAlphaMode::Auto
-    } else if caps.alpha_modes.contains(&CompositeAlphaMode::Opaque) {
-        CompositeAlphaMode::Opaque
-    } else {
-        CompositeAlphaMode::PostMultiplied
-    };
+        .or_else(|| caps.formats.first().copied())
+        .unwrap_or(TextureFormat::Bgra8UnormSrgb);
+    let alpha_mode = choose_alpha_mode(&caps.alpha_modes);
     let transparent = matches!(
         alpha_mode,
         CompositeAlphaMode::PreMultiplied | CompositeAlphaMode::PostMultiplied
@@ -2014,7 +2031,8 @@ pub fn configure_surface(
         .iter()
         .copied()
         .find(|m| *m == wgpu::PresentMode::Fifo)
-        .unwrap_or(caps.present_modes[0]);
+        .or_else(|| caps.present_modes.first().copied())
+        .unwrap_or(wgpu::PresentMode::Fifo);
     let config = SurfaceConfiguration {
         usage: TextureUsages::RENDER_ATTACHMENT,
         format,

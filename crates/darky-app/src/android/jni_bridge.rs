@@ -256,6 +256,134 @@ pub fn share_file(path: &Path) -> bool {
     }
 }
 
+/// Show a short Android toast notification.
+pub fn show_toast_message(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    let result = with_activity_checked(|env, activity| {
+        let value = env.new_string(text)?;
+        env.call_method(
+            activity,
+            jni_str!("showToast"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(value.as_ref())],
+        )?;
+        Ok(())
+    });
+    matches!(result, Some(Ok(())))
+}
+
+/// Cancel a notification posted with an explicit id.
+pub fn cancel_android_notification(id: &str) -> bool {
+    if id.trim().is_empty() {
+        return false;
+    }
+    let result = with_activity_checked(|env, activity| {
+        let value = env.new_string(id)?;
+        env.call_method(
+            activity,
+            jni_str!("cancelNotification"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(value.as_ref())],
+        )?;
+        Ok(())
+    });
+    matches!(result, Some(Ok(())))
+}
+
+/// Battery level/status as a compact JSON object from Android's sticky
+/// battery broadcast.
+pub fn battery_status() -> Option<String> {
+    let result = with_activity_checked(|env, activity| {
+        let value = env
+            .call_method(
+                activity,
+                jni_str!("batteryStatus"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(java_string(env, &value)?))
+    });
+    match result {
+        Some(Ok(value)) => value,
+        Some(Err(err)) => {
+            log::warn!("could not read Android battery status: {err:?}");
+            None
+        }
+        None => None,
+    }
+}
+
+/// Active network capabilities as a compact JSON object.
+pub fn network_info() -> Option<String> {
+    let result = with_activity_checked(|env, activity| {
+        let value = env
+            .call_method(
+                activity,
+                jni_str!("networkInfo"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(java_string(env, &value)?))
+    });
+    match result {
+        Some(Ok(value)) => value,
+        Some(Err(err)) => {
+            log::warn!("could not read Android network info: {err:?}");
+            None
+        }
+        None => None,
+    }
+}
+
+/// Ask Android's media scanner to index a file (for gallery/file managers).
+pub fn media_scan(path: &str) -> bool {
+    if path.trim().is_empty() {
+        return false;
+    }
+    let result = with_activity_checked(|env, activity| {
+        let value = env.new_string(path)?;
+        let scanned = env
+            .call_method(
+                activity,
+                jni_str!("mediaScan"),
+                jni_sig!("(Ljava/lang/String;)Z"),
+                &[JValue::Object(value.as_ref())],
+            )?
+            .z()?;
+        Ok(scanned)
+    });
+    matches!(result, Some(Ok(true)))
+}
+
+/// Show a simple Android alert dialog with an OK button.
+pub fn show_dialog(title: &str, message: &str) -> bool {
+    let result = with_activity_checked(|env, activity| {
+        let title = env.new_string(title)?;
+        let message = env.new_string(message)?;
+        env.call_method(
+            activity,
+            jni_str!("showDialog"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+            &[
+                JValue::Object(title.as_ref()),
+                JValue::Object(message.as_ref()),
+            ],
+        )?;
+        Ok(())
+    });
+    matches!(result, Some(Ok(())))
+}
+
 pub(crate) fn deliver_pick_result(result: Option<String>) {
     let sender = PICK_RESULT.lock().ok().and_then(|mut slot| slot.take());
     PICK_ACTIVE.store(false, Ordering::SeqCst);
@@ -555,6 +683,10 @@ pub fn clipboard_load() -> Option<String> {
 
 /// Open a URL in another Android app via `Intent.ACTION_VIEW`.
 pub fn open_url(url: &str) {
+    if !url_allowed(url) {
+        log::warn!("refusing unsupported Android URL: {url}");
+        return;
+    }
     let Some(app) = APP.read().ok().and_then(|guard| guard.clone()) else {
         log::warn!("could not open URL {url}: Activity unavailable");
         return;

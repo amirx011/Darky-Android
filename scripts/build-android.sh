@@ -20,7 +20,16 @@ if [ -z "${DARKY_ANDROID_KEYSTORE:-}" ] && [ -f "$LOCAL_SIGNING_ENV" ]; then
     # shellcheck disable=SC1090
     . "$LOCAL_SIGNING_ENV"
 fi
-IFS=. read -r V_MAJOR V_MINOR V_PATCH <<< "$VERSION"
+# Ignore pre-release/build suffixes when deriving the numeric version code so
+# versions such as 0.4.0-beta.1 still build.
+VERSION_CORE="${VERSION%%[-+]*}"
+if [[ ! "$VERSION_CORE" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    echo "build-android: VERSION must start with MAJOR.MINOR.PATCH: $VERSION" >&2
+    exit 1
+fi
+V_MAJOR="${BASH_REMATCH[1]}"
+V_MINOR="${BASH_REMATCH[2]}"
+V_PATCH="${BASH_REMATCH[3]}"
 VERSION_CODE=$((10#$V_MAJOR * 10000 + 10#$V_MINOR * 100 + 10#$V_PATCH))
 
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
@@ -316,14 +325,22 @@ guest_abis = {
     "aarch64-linux-android": "aarch64",
     "x86_64-linux-android": "x86_64",
 }
+def add_file(zf, path, arcname, *, compress_type):
+    if not path.is_file():
+        raise SystemExit(f"missing Android APK payload: {path}")
+    # zipfile.write streams from disk, avoiding whole-APK payload buffers.
+    zf.write(path, arcname, compress_type=compress_type)
+
+
 with zipfile.ZipFile(apk, "a") as zf:
-    dex = (stage / "classes.dex").read_bytes()
-    zf.writestr("classes.dex", dex, compress_type=zipfile.ZIP_DEFLATED)
+    add_file(zf, stage / "classes.dex", "classes.dex",
+             compress_type=zipfile.ZIP_DEFLATED)
     for target in sys.argv[3:]:
         abi = abis[target]
         guest_abi = guest_abis[target]
-        data = (stage / "lib" / abi / "libdarky_app.so").read_bytes()
-        zf.writestr(f"lib/{abi}/libdarky_app.so", data, compress_type=zipfile.ZIP_STORED)
+        add_file(zf, stage / "lib" / abi / "libdarky_app.so",
+                 f"lib/{abi}/libdarky_app.so",
+                 compress_type=zipfile.ZIP_STORED)
         native_dir = stage / "android-assets" / guest_abi / "native"
         for name in (
             "libdarky_proot.so",
@@ -332,21 +349,17 @@ with zipfile.ZipFile(apk, "a") as zf:
         ):
             library = native_dir / name
             if not library.is_file():
-                raise SystemExit(f"missing Android native runtime library: {library}")
-            zf.writestr(
-                f"lib/{abi}/{name}",
-                library.read_bytes(),
-                compress_type=zipfile.ZIP_STORED,
-            )
+                raise SystemExit(
+                    f"missing Android native runtime library: {library}"
+                )
+            add_file(zf, library, f"lib/{abi}/{name}",
+                     compress_type=zipfile.ZIP_STORED)
         for name in ("rootfs.zip", "runtime.zip", "version"):
             asset = stage / "android-assets" / guest_abi / name
             if not asset.is_file():
                 raise SystemExit(f"missing Android guest asset: {asset}")
-            zf.writestr(
-                f"assets/android/{guest_abi}/{name}",
-                asset.read_bytes(),
-                compress_type=zipfile.ZIP_STORED,
-            )
+            add_file(zf, asset, f"assets/android/{guest_abi}/{name}",
+                     compress_type=zipfile.ZIP_STORED)
 PY
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$STAGE/base.apk" "$STAGE/aligned.apk"
 

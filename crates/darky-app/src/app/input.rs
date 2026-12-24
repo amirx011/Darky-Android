@@ -18,10 +18,19 @@ impl App {
                             winit::dpi::LogicalPosition::new(0.0, 0.0).into(),
                             winit::dpi::LogicalSize::new(0.0, 0.0).into(),
                         );
-                    let request = winit::window::ImeRequest::Enable(
-                        winit::window::ImeEnableRequest::new(caps, data).unwrap(),
-                    );
-                    let result = window.request_ime_update(request);
+                    let result = match winit::window::ImeEnableRequest::new(caps, data) {
+                        Some(enable) => window.request_ime_update(
+                            winit::window::ImeRequest::Enable(enable),
+                        ),
+                        None => {
+                            // Capabilities and initial values are constructed
+                            // together above, so this only happens if winit
+                            // changes their validation; ask Android directly.
+                            log::warn!("could not build IME enable request");
+                            crate::android::show_soft_keyboard();
+                            Ok(())
+                        }
+                    };
                     if result.is_err() {
                         // Android hid the keyboard on its own (system Back);
                         // winit still thinks IME is enabled, so ask directly.
@@ -57,6 +66,35 @@ impl App {
             mods |= KITTY_MOD_SUPER;
         }
         mods
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn cancel_touch_gesture(&mut self) {
+        if let Some(touch) = self.touch.take() {
+            if touch.mouse_sent {
+                if let Some((col, row)) =
+                    self.mouse_report_point(touch.last.0, touch.last.1, true)
+                {
+                    self.send_mouse_report(0, MouseReport::Release, col, row);
+                }
+                self.mouse_button_down = None;
+            }
+        }
+        self.ui.hover = None;
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn clear_active_selection(&mut self) -> bool {
+        let had = self
+            .tabs
+            .get_mut(self.active)
+            .is_some_and(|tab| tab.selection.take().is_some());
+        if had {
+            self.selection_drag = false;
+            self.selection_drag_keep = false;
+            self.selection_handle_drag = None;
+        }
+        had
     }
 
     pub(crate) fn clear_mobile_key_mods(&mut self) {
@@ -288,9 +326,7 @@ impl App {
         }
         if self.action_pressed("close_tab", &binding) {
             self.close_tab(self.active);
-            if self.tabs.is_empty() {
-                event_loop.exit();
-            }
+            self.after_tab_closed(event_loop);
             return true;
         }
         if self.action_pressed("copy", &binding) {
@@ -439,7 +475,10 @@ impl App {
             } else if self.ui.settings_open {
                 self.close_settings();
             } else if self.ui.mobile_keyboard {
+                self.clear_active_selection();
                 self.set_soft_keyboard(false);
+            } else if self.clear_active_selection() {
+                self.request_redraw();
             } else {
                 self.flush_save();
                 self.save_session();
@@ -969,9 +1008,7 @@ impl App {
                         (Some(MouseButton::Middle), HitAction::SelectTab(i)) => {
                             let i = *i;
                             self.close_group_at(i);
-                            if self.tabs.is_empty() {
-                                event_loop.exit();
-                            }
+                            self.after_tab_closed(event_loop);
                         }
                         _ => {}
                     }

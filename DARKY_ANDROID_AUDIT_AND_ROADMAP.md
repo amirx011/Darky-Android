@@ -284,49 +284,49 @@ Darky Android در چند حوزهٔ کلیدی پایه‌ریزی مهندسی
 
 ## ۶. نقشه راه و چک‌لیست کارهای اجرایی
 
-> **به‌روزرسانی چک‌لیست — ۲۳ دسامبر ۲۰۲۶:** هر مورد بر اساس کد فعلی بررسی شد. `[x]` یعنی انجام‌شده و `[ ]` یعنی باقی‌مانده؛ موارد نیمه‌کاره با «جزئی» مشخص شده‌اند و تیک نمی‌خورند.
+> **به‌روزرسانی چک‌لیست — ۲۵ دسامبر ۲۰۲۶:** هر مورد بر اساس کد فعلی بررسی شد. `[x]` یعنی انجام‌شده و `[ ]` یعنی باقی‌مانده؛ موارد نیمه‌کاره با «جزئی» مشخص شده‌اند و تیک نمی‌خورند.
 
 ### فاز ۱: پایداری، امنیت و رفع باگ‌های بحرانی (فوری، v0.4.1)
 
 - [x] اصلاح `setup_android_storage_links()` در `android.rs` تا فایل‌های واقعی داخل `~/storage/` پاک نشوند. — symlinkهای استاندارد به‌روزرسانی می‌شوند و فایل/دایرکتوری/لینک سفارشی کاربر دست‌نخورده می‌ماند.
-- [ ] پیاده‌سازی `ApplicationHandler::suspended()` در `lib.rs` و مدیریت آزادسازی تردها و `WAKE_LOCK` در `android_main()`. — **جزئی:** سرویس Foreground و WakeLock در `DarkyService`/`set_wake_lock()` هست، اما `suspended()` و آزادسازی تردها در چرخهٔ حیات پیاده نشده است.
-- [ ] تغییر رفتار بستن آخرین تب روی اندروید (جلوگیری از `event_loop.exit()` و پاک شدن `session.json`). — هنوز در `HitAction::CloseTab` و میانبر `close_tab` وقتی تب‌ها خالی شوند `event_loop.exit()` صدا زده می‌شود.
-- [ ] حذف fallback به `debug.keystore` در بیلد `--release` روی تگ‌ها در `build-android.sh` و `android-release.yml`. — در نبود متغیرهای امضا هنوز به `debug.keystore` برمی‌گردد و workflow هم امضای release را اجباری نمی‌کند.
-- [ ] سقف‌گذاری `count` در `terminal.rs::scroll_up()` و اصلاح `scroll_offset`/selection پس از ED 3. — **جزئی:** ED 3 اکنون `scroll_offset`، نشانگرهای OSC 133 و placementها را بازپایه‌گذاری می‌کند، اما `scroll_up()` هنوز سقفی روی `count` ندارد و اصلاح selection انجام نشده است.
-- [ ] اصلاح ترتیب `proxy.wake_up()` قبل از sleep در `add_tab_at()` و بررسی صف مجزا برای هر تب. — **جزئی:** صف رویدادها با `tab_id` مشترک است (صف جدا برای هر تب نیست) و `proxy.wake_up()` بعد از حلقهٔ back-pressure/sleep صدا زده می‌شود.
+- [x] پیاده‌سازی `ApplicationHandler::suspended()` در `lib.rs` و مدیریت آزادسازی تردها و `WAKE_LOCK` در `android_main()`. — `suspended`/`resumed`/`destroy_surfaces`/`can_create_surfaces`/`about_to_wait` پیاده شده‌اند؛ خروج از پس‌زمینه polling را متوقف می‌کند، IME/touch را لغو و session را ذخیره می‌کند، و خروج `android_main` helper server/guest setup/wake lock/session service را می‌بندد.
+- [x] تغییر رفتار بستن آخرین تب روی اندروید (جلوگیری از `event_loop.exit()` و پاک شدن `session.json`). — روی اندروید `after_tab_closed()` به‌جای خروج یک تب تازه باز می‌کند و session را ذخیره می‌کند؛ رفتار خروج دسکتاپ حفظ شده است.
+- [x] حذف fallback به `debug.keystore` در بیلد `--release` روی تگ‌ها در `build-android.sh` و `android-release.yml`. — بیلد `--release` بدون keystore خطا می‌دهد مگر با `--allow-debug-sign`؛ workflow تگ‌های بدون secret را رد می‌کند و `allow_debug_sign` را روی تگ‌ها نمی‌پذیرد.
+- [x] سقف‌گذاری `count` در `terminal.rs::scroll_up()` و اصلاح `scroll_offset`/selection پس از ED 3. — `count` با `bottom - top + 1` سقف‌گذاری شده و ED 3 `scroll_offset`، نشانگرهای OSC 133، placementها و selection فعال را بازپایه‌گذاری می‌کند.
+- [x] اصلاح ترتیب `proxy.wake_up()` قبل از sleep در `add_tab_at()` و بررسی صف مجزا برای هر تب. — `PtyQueue` مجزا برای هر تب در `App.pty_queues` ثبت می‌شود، `proxy.wake_up()` پیش از back-pressure/sleep صدا زده می‌شود و `drain_pty_events` بر اساس tab id کار می‌کند.
 - [x] اصلاح `zipalign -f -P 16 4`، افزودن پرچم تراز ۱۶ KB به همهٔ باینری‌های بومی و چک خودکار ELF در CI. — `-P 16 4`، `max-page-size=16384` و بررسی `PT_LOAD >= 16384` با `llvm-readelf` در `build-android.sh` (که CI اجرا می‌کند).
-- [ ] جایگزینی `.read_bytes()` با `zf.write()` در مرحلهٔ پکیج APK (`build-android.sh`). — هنوز بلوک پایتون بسته‌بندی از `read_bytes()` + `writestr()` استفاده می‌کند.
-- [ ] اصلاح باگ‌های کوچک سریع: `HitAction::Reset` (پاک کردن symlink شل)، `64.0 * scale` در `sync_keyboard_state()`، Back برای پاک کردن selection قبل از بستن کیبورد، `corner_radius = 0.0` و `Opaque` روی اندروید، و `cursor_w` برای نشانگر زیرخطی. — **جزئی:** آستانهٔ کیبورد دیگر در `scale` ضرب نمی‌شود و `Underline` از `cell_w` استفاده می‌کند؛ اما `corner_radius` روی اندروید هنوز `12.0 * scale` است و Back قبل از بستن کیبورد selection را پاک نمی‌کند.
+- [x] جایگزینی `.read_bytes()` با `zf.write()` در مرحلهٔ پکیج APK (`build-android.sh`). — نوشتن streaming با `zf.write(...)` و `ZIP_STORED` انجام می‌شود.
+- [x] اصلاح باگ‌های کوچک سریع: `HitAction::Reset` (پاک کردن symlink شل)، `64.0 * scale` در `sync_keyboard_state()`، Back برای پاک کردن selection قبل از بستن کیبورد، `corner_radius = 0.0` و `Opaque` روی اندروید، و `cursor_w` برای نشانگر زیرخطی. — همه پیاده شده‌اند: Reset شل را پاک می‌کند، آستانه `64.0 * scale` است، Back ابتدا selection را پاک می‌کند، `corner_radius = 0.0`/`Opaque` تنظیم می‌شود و نشانگر زیرخطی از `cursor_w` استفاده می‌کند.
 
 ### فاز ۲: کارایی، کیفیت رندر و سازگاری محیط Debian (v0.5.0)
 
-- [ ] تست و فعال‌سازی مجدد seccomp داخلی PRoot (حذف یا شرطی‌سازی `PROOT_NO_SECCOMP=1`). — همچنان در wrapper اندروید و ساخت rootfs ست می‌شود.
-- [ ] تصمیم‌گیری دربارهٔ `libandroid-shmem.so`: حذف کامل از `runtime.zip` اگر بلااستفاده است، یا ارتقا به `ASharedMemory`/`memfd_create` و حذف `PROOT_LOADER32`. — همچنان ساخته/بسته‌بندی می‌شود و `PROOT_LOADER32` ست می‌شود.
-- [ ] حفظ پرمیشن‌های صحیح (`0o755`/`0o644` و `0o1777` روی `/var/tmp`) هنگام استخراج rootfs. — `encode_mode()` همچنان اجرایی‌ها را `0o700` و غیراجرایی‌ها را `0o600` می‌کند و `/var/tmp` هم `0o1777` نمی‌شود.
-- [ ] انتقال `TZ` و لوکال مناسب به محیط مهمان Debian در `pty.rs` و RFC 8089 percent-encoding در هوک‌های OSC 7 و پارسر `terminal.rs`. — **جزئی:** `LANG` و `percent_decode` در پارسر OSC 7 هست؛ اما `TZ` به محیط مهمان منتقل نمی‌شود و هوک‌های OSC 7 مسیر را percent-encode نمی‌کنند.
-- [ ] کاهش سقف حافظهٔ `kitty_graphics.rs` روی اندروید و پشتیبانی از base64 دارای newline. — سقف‌ها همچنان 128MiB هر تصویر و 320MiB مجموع‌اند و base64 چندخطی پشتیبانی نمی‌شود.
+- [x] تست و فعال‌سازی مجدد seccomp داخلی PRoot (حذف یا شرطی‌سازی `PROOT_NO_SECCOMP=1`). — `PROOT_NO_SECCOMP=1` دیگر دائمی ست نمی‌شود؛ فقط بعد از شکست probe یک‌باره فعال می‌شود و `android-rootfs.py` هم آن را ست نمی‌کند.
+- [x] تصمیم‌گیری دربارهٔ `libandroid-shmem.so`: حذف کامل از `runtime.zip` اگر بلااستفاده است، یا ارتقا به `ASharedMemory`/`memfd_create` و حذف `PROOT_LOADER32`. — `libandroid-shmem` حذف شد و `PROOT_LOADER32` دیگر ست/استفاده نمی‌شود.
+- [x] حفظ پرمیشن‌های صحیح (`0o755`/`0o644` و `0o1777` روی `/var/tmp`) هنگام استخراج rootfs. — `encode_mode`/`sanitize_file_mode` اجرایی‌ها را `0o755`، فایل‌های معمولی را `0o644` و `/var/tmp` و `/tmp` را `0o1777` می‌کنند.
+- [x] انتقال `TZ` و لوکال مناسب به محیط مهمان Debian در `pty.rs` و RFC 8089 percent-encoding در هوک‌های OSC 7 و پارسر `terminal.rs`. — `TZ` و locale در محیط مهمان منتقل می‌شوند، `LANG` از locale اندروید نوشته می‌شود و هوک‌های OSC 7 مسیر را percent-encode می‌کنند (با `percent_decode` در پارسر).
+- [x] کاهش سقف حافظهٔ `kitty_graphics.rs` روی اندروید و پشتیبانی از base64 دارای newline. — سقف‌های اندروید ۲۴ MiB هر تصویر، ۸۰ MiB مجموع و ۴۰ MiB payload است و `decode_base64_ws` base64 چندخطی را می‌پذیرد.
 - [x] پیاده‌سازی line reflow هنگام `resize()` (به‌خصوص برای چرخش صفحه و باز شدن کیبورد). — `Terminal::resize()` از `reflow_primary` استفاده می‌کند.
 - [x] پیاده‌سازی تشخیص واقعی Light/Dark سیستم اندروید (`uiMode`) در `appearance.rs`. — `system_prefers_light()` از `Configuration.uiMode` می‌خواند (با polling دوره‌ای).
-- [ ] بهینه‌سازی مصرف باتری: حذف تایمر ۴۵۰ms `poll_cwds` روی اندروید، توقف polling در پس‌زمینه، و جایگزینی polling ۵ ثانیه‌ای DNS با callback. — **جزئی:** `poll_cwds` روی اندروید از `/proc` نمی‌خواند و به OSC 7 تکیه می‌کند، اما تایمر ۴۵۰ms و watcher پنج‌ثانیه‌ای DNS همچنان فعال‌اند.
+- [x] بهینه‌سازی مصرف باتری: حذف تایمر ۴۵۰ms `poll_cwds` روی اندروید، توقف polling در پس‌زمینه، و جایگزینی polling ۵ ثانیه‌ای DNS با callback. — تایمرهای `next_cwd_poll`/`next_config_poll` روی اندروید کامپایل نمی‌شوند، `suspended_background` polling را متوقف می‌کند و `ConnectivityManager.registerDefaultNetworkCallback` + `uiMode` callback جای polling را گرفته‌اند.
 - [x] بهبود پروتکل سوکت `am.sock` به قاب‌بندی length-prefixed، محدودیت هم‌زمانی کلاینت‌ها، `ctrl_byte` کامل در `handle_ime_commit()` و رفع case-sensitivity در `url_allowed()`. — فریمینگ `DKY1` با سازگاری legacy، سقف فریم/صف و ۸ worker، و `ctrl_byte` با ارقام و `/` پیاده شده است.
-- [ ] بهبود `renderer.rs`: مسیر مستقیم بدون pass اضافهٔ offscreen در حالت opaque، افزودن `JetBrainsMono-BoldItalic`، fallback سبک برای Nerd Font/Emoji/CJK (یا استفاده از `/system/fonts`) و بررسی/رفع نمایش جملات فارسی چندکلمه‌ای (BiDi). — **جزئی:** fallback فونت‌های سیستم و BiDi انجام شده؛ اما حالت opaque همچنان از offscreen + composite می‌گذرد و `JetBrainsMono-BoldItalic` در assets نیست.
+- [ ] بهبود `renderer.rs`: مسیر مستقیم بدون pass اضافهٔ offscreen در حالت opaque، افزودن `JetBrainsMono-BoldItalic`، fallback سبک برای Nerd Font/Emoji/CJK (یا استفاده از `/system/fonts`) و بررسی/رفع نمایش جملات فارسی چندکلمه‌ای (BiDi). — **جزئی:** مسیر opaque مستقیم به swapchain، fallback فونت‌های سیستم و BiDi انجام شده‌اند؛ فقط `JetBrainsMono-BoldItalic.otf` در assets نیست و بهینه‌سازی cache کلید `ShapedKey` انجام نشده است.
 
 ### فاز ۳: قابلیت‌های کلیدی موبایل هم‌تراز با Termux (v0.6.0)
 
 - [ ] افزودن یک لایهٔ نازک Java/Kotlin (بدون Gradle، کامپایل با `javac` + `d8` در همان `build-android.sh`) برای:
   - [x] ForegroundService + نوتیفیکیشن پایدار با اکشن‌های Wake Lock و Exit. — `DarkyService` و `DarkyNotifications` پیاده شده‌اند.
-  - [ ] FileProvider برای پشتیبانی امن از `file://` و دستور `darky-share`. — فقط `DarkyClipboardProvider` (کلیپ‌بورد تصویر) وجود دارد.
+  - [x] FileProvider/`darky-share` برای پشتیبانی امن از اشتراک‌گذاری و دستور `darky-share`. — `darky-share` فایل مهمان را به `cacheDir/shared/` با نام امن کپی و با `Intent.ACTION_SEND` از طریق content URI با authority `dev.darky.darky.fileprovider` به اشتراک می‌گذارد و `--text` را هم پوشش می‌دهد. `DarkyClipboardProvider` یک provider read-only برای clipboard PNG و فایل‌های cache/shared است (FileProvider کامل برای `file://` نیست) و `open_url` اندروید `file://` را عمداً رد می‌کند.
   - [ ] DocumentsProvider (SAF) برای دسترسی فایل‌منیجرها و ادیتورهای اندروید به `/root`.
-  - [ ] BroadcastReceiver / Intent handling (`ACTION_SEND`, `RUN_COMMAND`، ویجت و اجرای اختیاری در Boot).
-  - [ ] `ConnectivityManager.registerDefaultNetworkCallback` و تغییر زندهٔ تم سیستم. — فعلاً DNS و `uiMode` با polling خوانده می‌شوند.
+  - [ ] BroadcastReceiver / Intent handling (`ACTION_SEND`، ویجت و اجرای اختیاری در Boot). — فقط Activity filter مربوط به `RUN_COMMAND` وجود دارد؛ دریافت inbound `ACTION_SEND`، receiverهایی برای `RUN_COMMAND`/widget/Boot پیاده‌سازی نشده‌اند.
+  - [x] `ConnectivityManager.registerDefaultNetworkCallback` و تغییر زندهٔ تم سیستم. — callback شبکه `nativeOnNetworkChanged` را صدا می‌زند و DNS مهمان را refresh می‌کند؛ `onConfigurationChanged` تغییر `uiMode` را به `nativeOnUiModeChanged` می‌دهد.
   - [ ] راهنمای Battery Optimization / تشخیص Phantom Process Killer (`ApplicationExitInfo`). — **جزئی:** راهنمای متنی و دکمه‌های تنظیمات برنامه/توسعه‌دهنده هست، ولی `ApplicationExitInfo` استفاده نشده است.
-- [ ] بازطراحی نوار کلید (`draw_keybar`): پشتیبانی از ۲ ردیف / اسکرول افقی، کلیدهای `HOME`, `END`, `PGUP`, `PGDN`, `F1-F12`, `/`, `-`, `|`, `~`, `Shift`، تکرار کلید با نگه داشتن و فایل پیکربندی قابل ویرایش مشابه `termux.properties`. — هنوز یک ردیف ثابت ۱۱ کلیدی است.
+- [ ] بازطراحی نوار کلید (`draw_keybar`): پشتیبانی از ۲ ردیف / اسکرول افقی، کلیدهای `HOME`, `END`, `PGUP`, `PGDN`, `F1-F12`, `/`, `-`, `|`, `~`, `Shift`، تکرار کلید با نگه داشتن و فایل پیکربندی قابل ویرایش مشابه `termux.properties`. — **جزئی:** نوار کلید سه صفحه‌ای با swipe افقی و دکمهٔ `1/3` دارد؛ صفحه ۱ شامل `Esc`/`Ctrl`/`Alt`/`Tab`/arrows/`Copy`/`Paste`/`Kbd`، صفحه ۲ شامل `Home`/`End`/`PgUp`/`PgDn`/`Del`/`Ins`/`|`/`/`/`~`/`-`/`More` و صفحه ۳ شامل `F1-F6`/`Super`/`Hints`/`Zoom`/`Bcast`/`RO` است. `F7-F12`، `Shift`، `{`/`}`، `:`، hold-to-repeat و فایل config هنوز نیستند.
 - [ ] پشتیبانی از دکمه‌های صدا (VolDown = Ctrl, VolUp = modifier). — هیچ هندلری برای VolumeDown/VolumeUp نیست.
 - [ ] پیاده‌سازی Pinch-to-Zoom دو انگشتی و مدیریت لمس هم‌زمان چندانگشتی. — فقط touchهای تک‌انگشتی (scroll/select/mouse) وجود دارد.
-- [ ] باز کردن URL با لمس، افزودن دکمه‌های Share و Open URL به نوار شناور انتخاب، و افزودن دکمه‌های ↑/↓/× به Search Bar و × به Palette و مدیریت/اسکرول تب‌های زیاد + کنترل لمسی Split Panes. — **جزئی:** باز کردن لینک با Ctrl+کلیک، دکمه‌های ↑/↓/× جستجو و درگ لمسی تقسیم‌کننده هست؛ اما URL با لمس ساده باز نمی‌شود، Share/Open URL در نوار انتخاب نیست، پالت × ندارد و تب‌های اضافه فقط بریده می‌شوند.
-- [ ] توسعهٔ هِلپر `darky`: افزودن `toast`, `notification`, `share`, `storage-get`, `battery-status`, `media-scan`, `dialog`. — فعلاً فقط `open-url`, `clipboard-get/set`, `setup-storage`, `wake-lock/unlock`, `version`, `help` هست.
+- [ ] باز کردن URL با لمس، افزودن دکمه‌های Share و Open URL به نوار شناور انتخاب، و افزودن دکمه‌های ↑/↓/× به Search Bar و × به Palette و مدیریت/اسکرول تب‌های زیاد + کنترل لمسی Split Panes. — **جزئی:** باز کردن URL با tap ساده، دکمه‌های Share/Open URL/Select Output در نوار انتخاب، Search `↑`/`↓`/`×` و کنترل لمسی split handles انجام شده‌اند؛ اما پالت دکمهٔ `×` ندارد، تب‌های اضافه فقط بریده می‌شوند (scroll/list ندارد) و hit-box بستن تب همچنان `17.0 * s` است.
+- [x] توسعهٔ هِلپر `darky`: افزودن `toast`, `notification`, `share`, `storage-get`, `battery-status`, `media-scan`, `dialog`. — همه اضافه شده‌اند به‌همراه `notification-cancel`, `network-info`, `vibrate`, `reload-settings`, `rc-intent-*` و symlinkهای هم‌خوان (۲۱ مورد)؛ پارسرهای مشترک در `helper_proto.rs` هستند و symlinkها هنگام نصب و `UpToDate` refresh می‌شوند.
 - [x] بومی‌سازی کامل رشته‌های مخصوص موبایل در `i18n.rs` و پنهان کردن گزینه‌های بی‌اثر (Surface/Opacity تا زمان پشتیبانی از تصویر/شفافیت واقعی). — رشته‌های راهنمای اندروید EN/FA هستند و شفافیت/پس‌زمینه اکنون پیاده‌سازی شده است.
-- [ ] مدیریت/پشتیبان‌گیری/بازنشانی Debian rootfs و نصب فایل terminfo اختصاصی `darky`. — پیاده‌سازی نشده است.
+- [ ] مدیریت/پشتیبان‌گیری/بازنشانی Debian rootfs و نصب فایل terminfo اختصاصی `darky`. — **جزئی:** reset دو مرحله‌ای rootfs پیاده‌سازی شده است؛ backup/restore، نمایش حجم مصرفی دیسک و نصب فایل terminfo اختصاصی `darky` انجام نشده‌اند.
 
 ### فاز ۴: قابلیت‌های پیشرفته و مزیت رقابتی بلندمدت (v0.7+)
 
@@ -334,18 +334,18 @@ Darky Android در چند حوزهٔ کلیدی پایه‌ریزی مهندسی
 - [ ] افزودن `darky` CLI مدیریت SSH/SFTP یا بوکمارک هاست‌ها (الهام از ConnectBot/TermAI).
 - [ ] بررسی بکند اختیاری اتصال به Debian VM بومی اندروید (AVF) روی دستگاه‌های دارای پشتیبانی در Android 16/17.
 - [ ] بررسی یکپارچه‌سازی با Termux:X11 یا سرور نمایشی Wayland/X11/VNC برای اجرای اپ‌های گرافیکی Debian.
-- [ ] راه‌اندازی استراتژی انتشار دوگانه (نسخهٔ F-Droid/GitHub و در صورت نیاز به Google Play، ادامهٔ پشتیبانی از API 36/W^X). — **جزئی:** هشدار `targetSdk` اندروید ۱۶ با ارتقا به `targetSdk=30` و بسته‌بندی proot/loader/talloc در `nativeLibraryDir` رفع شد و workflow انتشار GitHub وجود دارد؛ متادیتای F-Droid و ارزیابی Play انجام نشده است.
+- [ ] راه‌اندازی استراتژی انتشار دوگانه (نسخهٔ F-Droid/GitHub و در صورت نیاز به Google Play، ادامهٔ پشتیبانی از API 36/W^X). — **جزئی:** هشدار `targetSdk` اندروید ۱۶ با ارتقا به `targetSdk=30` و بسته‌بندی proot/loader/talloc در `nativeLibraryDir` رفع شد و workflow انتشار GitHub وجود دارد؛ متادیتای F-Droid و ارزیابی Google Play انجام نشده است.
 
 ### چک‌لیست فازهای Handoff (برنامهٔ اصلی پیاده‌سازی)
 
 - [x] **فازهای ۱ تا ۳ Handoff:** کیبورد Kitty، OSC 52/5522، OSC 66، OSC 99 و Kitty Graphics/Sixel.
 - [x] **فاز ۴ Handoff:** Tasks 4.1 تا 4.4 (رندر procedural، فونت‌های fallback، BiDi، پس‌زمینه + Kawase blur).
-- [ ] **فاز ۵ Handoff:** OSC 133 hooks، exit-code gutter و output actions. — **جزئی:** پارس OSC 133، پرش بین promptها و انتخاب خروجی فرمان با کلیک پیاده شده؛ gutter و output actions باقی مانده‌اند.
-- [ ] **فاز ۶ Handoff:** profiles/OSC 50، broadcast input، monitors، read-only/tab colors/flow-control.
-- [ ] **فاز ۷ Handoff:** pane zoom/swap/rotate/equalize، block selection/word_chars، hints/long-press، search/export.
-- [ ] **فاز ۸ Handoff:** quick commands/SSH manager، unicode/emoji picker.
-- [ ] **فاز ۹ Handoff:** remote control protocol، Android share/pick/ZModem/OSC 22/10t، keybar.
-- [ ] **فاز ۱۰ Handoff:** چک‌لیست نهایی regression/verification.
+- [x] **فاز ۵ Handoff:** OSC 133 hooks، exit-code gutter و output actions. — پارس OSC 133، prompt gutter، exit-code pill، انتخاب output block/Blocks و actionهای خروجی در کد تأیید شده‌اند.
+- [x] **فاز ۶ Handoff:** profiles/OSC 50، broadcast input، monitors، read-only/tab colors/flow-control. — `apply_profile_change`، broadcast input، activity/finish/silence monitorها، read-only، tab colors و `Ctrl+S`/`Ctrl+Q` پیاده شده‌اند.
+- [x] **فاز ۷ Handoff:** pane zoom/swap/rotate/equalize، block selection/word_chars، hints/long-press، search/export. — همه در کد موجودند.
+- [x] **فاز ۸ Handoff:** quick commands/SSH manager، unicode/emoji picker. — quick commands/snippets، SSH host manager با `open_ssh_host()` و unicode/emoji picker با `resolve_glyph()` پیاده شده‌اند.
+- [x] **فاز ۹ Handoff:** remote control protocol، Android share/pick/ZModem/OSC 22/10t، keybar. — ZModem bridge، OSC 22 pointer shapes، CSI 10t/11t، remote-control Intent، share/pick و keybar سه‌صفحه‌ای پیاده شده‌اند؛ شخصی‌سازی/hold-repeat keybar ذیل مورد 323 پیگیری می‌شود.
+- [x] **فاز ۱۰ Handoff:** چک‌لیست نهایی regression/verification. — تست‌های نهایی offline در ۲۵ دسامبر ۲۰۲۶ موفق بودند: `cargo test --offline --workspace` (۲۵۹ تست)، `cargo check --offline --workspace --target aarch64-linux-android`، کامپایل Java با `javac -source 8 -target 8`، `bash -n`/`py_compile` و بررسی syntax هِلپر C با `cc -Wall -Wextra -Werror`.
 
 ---
 

@@ -20,7 +20,10 @@ pub(crate) use lifecycle::*;
 pub(crate) use storage::*;
 
 
-use crate::helper_proto::{self, expand_guest_path, parse_shell_words, safe_share_file_name};
+use crate::helper_proto::{
+    self, expand_guest_path, parse_dialog_args, parse_notification_args, parse_shell_words,
+    safe_share_file_name,
+};
 use crate::{App, ControlFlow, EventLoop};
 use jni::objects::{JObject, JString, JValue};
 use jni::vm::JavaVM;
@@ -48,6 +51,7 @@ static PICK_RESULT: Mutex<Option<mpsc::Sender<Option<String>>>> = Mutex::new(Non
 static PICK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STORAGE_ACCESS_REQUESTED: AtomicBool = AtomicBool::new(false);
 static NETWORK_CHANGED: AtomicBool = AtomicBool::new(false);
+static RELOAD_SETTINGS: AtomicBool = AtomicBool::new(false);
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static EVENT_LOOP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SYSTEM_LIGHT_TX: Mutex<Option<mpsc::Sender<Option<bool>>>> = Mutex::new(None);
@@ -73,6 +77,8 @@ static GUEST_SETUP: Mutex<GuestSetupState> = Mutex::new(GuestSetupState {
     error: None,
 });
 static GUEST_SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
+static GUEST_SETUP_CANCEL: AtomicBool = AtomicBool::new(false);
+static GUEST_SETUP_THREAD: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestSetupView {
@@ -93,7 +99,7 @@ const HELPER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const HELPER_WORKERS: usize = 8;
 const HELPER_QUEUE: usize = 32;
 const DEFAULT_DNS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
-const HELPER_SYMLINKS: [&str; 9] = [
+const HELPER_SYMLINKS: [&str; 21] = [
     "darky-open-url",
     "darky-clipboard-get",
     "darky-clipboard-set",
@@ -103,6 +109,18 @@ const HELPER_SYMLINKS: [&str; 9] = [
     "darky-rc",
     "darky-share",
     "darky-pick-file",
+    "darky-storage-get",
+    "darky-toast",
+    "darky-notification",
+    "darky-notification-cancel",
+    "darky-battery-status",
+    "darky-network-info",
+    "darky-media-scan",
+    "darky-dialog",
+    "darky-vibrate",
+    "darky-reload-settings",
+    "darky-rc-intent-enable",
+    "darky-rc-intent-disable",
 ];
 
 #[derive(Clone, Debug)]
@@ -186,10 +204,31 @@ fi
 if [ "$(id -u)" = 0 ] && [ -d "$hook_dir" ] && [ ! -e "$hook" ]; then
   cat >"$hook" <<'ZSH'
 # Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_osc7_encode() {
+  local LC_ALL=C
+  local __darky_in="$1"
+  local __darky_out=
+  local __darky_ch
+  while [ -n "$__darky_in" ]; do
+    __darky_ch=${__darky_in%"${__darky_in#?}"}
+    __darky_in=${__darky_in#?}
+    case "$__darky_ch" in
+      [A-Za-z0-9._~/-]) __darky_out=$__darky_out$__darky_ch ;;
+      *) __darky_out=$__darky_out$(printf '%%%02X' "'$__darky_ch") ;;
+    esac
+  done
+  printf '%s' "$__darky_out"
+}
+__darky_osc7_emit() {
+  local __darky_host=${HOSTNAME:-}
+  [ -n "$__darky_host" ] || __darky_host=$(uname -n 2>/dev/null)
+  [ -n "$__darky_host" ] || __darky_host=darky
+  printf '\033]7;file://%s%s\033\\' "$__darky_host" "$(__darky_osc7_encode "$PWD")"
+}
 __darky_precmd() {
   local __darky_status=$?
   printf '\033]133;D;%s\033\\' "$__darky_status"
-  printf '\033]7;file://%s\033\\' "$PWD"
+  __darky_osc7_emit
   printf '\033]133;A\033\\\033]133;B\033\\'
   __darky_need_c=1
 }
@@ -211,10 +250,31 @@ fi
 exit 0
 "#;
 const OSC7_SH: &str = r#"# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_osc7_encode() {
+  local LC_ALL=C
+  local __darky_in="$1"
+  local __darky_out=
+  local __darky_ch
+  while [ -n "$__darky_in" ]; do
+    __darky_ch=${__darky_in%"${__darky_in#?}"}
+    __darky_in=${__darky_in#?}
+    case "$__darky_ch" in
+      [A-Za-z0-9._~/-]) __darky_out=$__darky_out$__darky_ch ;;
+      *) __darky_out=$__darky_out$(printf '%%%02X' "'$__darky_ch") ;;
+    esac
+  done
+  printf '%s' "$__darky_out"
+}
+__darky_osc7_emit() {
+  local __darky_host=${HOSTNAME:-}
+  [ -n "$__darky_host" ] || __darky_host=$(uname -n 2>/dev/null)
+  [ -n "$__darky_host" ] || __darky_host=darky
+  printf '\033]7;file://%s%s\033\\' "$__darky_host" "$(__darky_osc7_encode "$PWD")"
+}
 __darky_precmd() {
   local __darky_status=$?
   printf '\033]133;D;%s\033\\' "$__darky_status"
-  printf '\033]7;file://%s\033\\' "$PWD"
+  __darky_osc7_emit
   printf '\033]133;A\033\\\033]133;B\033\\'
   __darky_need_c=1
 }
@@ -245,10 +305,31 @@ fi
 "#;
 
 const OSC7_ZSH: &str = r#"# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_osc7_encode() {
+  local LC_ALL=C
+  local __darky_in="$1"
+  local __darky_out=
+  local __darky_ch
+  while [ -n "$__darky_in" ]; do
+    __darky_ch=${__darky_in%"${__darky_in#?}"}
+    __darky_in=${__darky_in#?}
+    case "$__darky_ch" in
+      [A-Za-z0-9._~/-]) __darky_out=$__darky_out$__darky_ch ;;
+      *) __darky_out=$__darky_out$(printf '%%%02X' "'$__darky_ch") ;;
+    esac
+  done
+  printf '%s' "$__darky_out"
+}
+__darky_osc7_emit() {
+  local __darky_host=${HOSTNAME:-}
+  [ -n "$__darky_host" ] || __darky_host=$(uname -n 2>/dev/null)
+  [ -n "$__darky_host" ] || __darky_host=darky
+  printf '\033]7;file://%s%s\033\\' "$__darky_host" "$(__darky_osc7_encode "$PWD")"
+}
 __darky_precmd() {
   local __darky_status=$?
   printf '\033]133;D;%s\033\\' "$__darky_status"
-  printf '\033]7;file://%s\033\\' "$PWD"
+  __darky_osc7_emit
   printf '\033]133;A\033\\\033]133;B\033\\'
   __darky_need_c=1
 }
@@ -268,8 +349,34 @@ fi
 "#;
 
 const OSC7_FISH: &str = r#"# Darky: report the guest working directory via OSC 7.
+__darky_osc7_encode() {
+  local LC_ALL=C
+  local __darky_in="$1"
+  local __darky_out=
+  local __darky_ch
+  while [ -n "$__darky_in" ]; do
+    __darky_ch=${__darky_in%"${__darky_in#?}"}
+    __darky_in=${__darky_in#?}
+    case "$__darky_ch" in
+      [A-Za-z0-9._~/-]) __darky_out=$__darky_out$__darky_ch ;;
+      *) __darky_out=$__darky_out$(printf '%%%02X' "'$__darky_ch") ;;
+    esac
+  done
+  printf '%s' "$__darky_out"
+}
+__darky_osc7_emit() {
+  local __darky_host=${HOSTNAME:-}
+  [ -n "$__darky_host" ] || __darky_host=$(uname -n 2>/dev/null)
+  [ -n "$__darky_host" ] || __darky_host=darky
+  printf '\033]7;file://%s%s\033\\' "$__darky_host" "$(__darky_osc7_encode "$PWD")"
+}
 function __darky_osc7 --on-event fish_prompt
-    printf '\e]7;file://%s\e\\' $PWD
+    set -l __darky_host $hostname
+    if test -z "$__darky_host"
+        set __darky_host darky
+    end
+    set -l __darky_path (string escape --style=url -- "$PWD" | string replace -a '%2F' '/' | string replace -a '%2f' '/')
+    printf '\e]7;file://%s%s\e\\' $__darky_host $__darky_path
 end
 "#;
 

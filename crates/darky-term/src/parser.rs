@@ -123,8 +123,14 @@ impl Parser {
                 0x30..=0x3b => {
                     if self.params.len() < MAX_CSI_PARAMS {
                         self.params.push(byte);
+                        self.state = State::CsiParam;
+                    } else {
+                        // Too many parameter bytes: ignore the whole
+                        // sequence instead of silently dispatching a
+                        // truncated (and potentially misleading) sequence.
+                        self.clear_sequence();
+                        self.state = State::CsiIgnore;
                     }
-                    self.state = State::CsiParam;
                 }
                 0x20..=0x2f => {
                     if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
@@ -152,6 +158,9 @@ impl Parser {
                 0x30..=0x3b => {
                     if self.params.len() < MAX_CSI_PARAMS {
                         self.params.push(byte);
+                    } else {
+                        self.clear_sequence();
+                        self.state = State::CsiIgnore;
                     }
                 }
                 0x3c..=0x3f => {

@@ -226,6 +226,31 @@ pub(crate) fn restore_scroll_after_feed(term: &mut Terminal, offset_before: usiz
     }
 }
 
+/// Rebase absolute selection rows after the terminal drops saved scrollback
+/// (ED 3 resets `scrolled_lines`). Selections touching erased history are
+/// removed; selections on the visible screen shift to the new row base.
+pub(crate) fn rebase_selection_after_scrolled_reset(
+    selection: Option<Selection>,
+    scrolled_before: u64,
+    scrolled_after: u64,
+) -> Option<Selection> {
+    let selection = selection?;
+    if scrolled_after >= scrolled_before {
+        return Some(selection);
+    }
+    let removed = scrolled_before - scrolled_after;
+    let anchor_row = selection.anchor.0 as u64;
+    let head_row = selection.head.0 as u64;
+    if anchor_row < removed || head_row < removed {
+        return None;
+    }
+    Some(Selection {
+        anchor: ((anchor_row - removed) as usize, selection.anchor.1),
+        head: ((head_row - removed) as usize, selection.head.1),
+        mode: selection.mode,
+    })
+}
+
 pub(crate) fn view_selection(term: &Terminal, selection: Option<Selection>) -> Option<Selection> {
     let selection = selection?;
     let mode = selection.mode;

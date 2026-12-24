@@ -1,6 +1,20 @@
 use crate::*;
 
 impl App {
+    pub(crate) fn schedule_session_save(&mut self) {
+        self.session_dirty = true;
+        self.session_save_deadline = Some(Instant::now() + Duration::from_millis(250));
+    }
+
+    pub(crate) fn flush_session_save(&mut self) {
+        if !self.session_dirty {
+            return;
+        }
+        self.session_dirty = false;
+        self.session_save_deadline = None;
+        self.save_session();
+    }
+
     pub(crate) fn save_session(&self) {
         if !self.config.restore_session || self.tabs.is_empty() {
             if let Err(err) = app_config::remove_session() {

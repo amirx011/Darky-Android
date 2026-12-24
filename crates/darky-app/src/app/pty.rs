@@ -53,6 +53,7 @@ impl App {
     }
 
     pub(crate) fn process_tab_effects(&mut self, index: usize) {
+        let mut cwd_changed = false;
         let (
             responses,
             clipboard_requests,
@@ -86,6 +87,7 @@ impl App {
                 if !cwd.is_empty() && cwd != tab.cwd {
                     tab.cwd = cwd;
                     tab.title = directory_title(&tab.cwd);
+                    cwd_changed = true;
                 }
             }
             let marks_len = tab.terminal.shell_marks().len();
@@ -110,6 +112,10 @@ impl App {
             )
         };
         let _ = responses;
+        if cwd_changed {
+            self.schedule_session_save();
+            self.request_redraw();
+        }
         self.handle_clipboard_requests(tab_id, pty_id, clipboard_requests);
         self.handle_mime_clipboard_requests(tab_id, pty_id, mime_requests);
         self.handle_notification_events(tab_id, notifications);
@@ -580,10 +586,19 @@ impl App {
     }
 
     pub(crate) fn drain_pty_events(&mut self) {
-        let events: Vec<(usize, PtyEvent)> = match self.pty_events.lock() {
-            Ok(mut queue) => queue.drain(..).collect(),
-            Err(_) => return,
-        };
+        let mut events: Vec<(usize, PtyEvent)> = Vec::new();
+        let mut finished = Vec::new();
+        for (tab_id, queue) in &self.pty_queues {
+            if let Ok(mut pending) = queue.events.lock() {
+                events.extend(pending.drain(..).map(|event| (*tab_id, event)));
+            }
+            if queue.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                finished.push(*tab_id);
+            }
+        }
+        for tab_id in finished {
+            self.pty_queues.remove(&tab_id);
+        }
         if events.is_empty() {
             return;
         }
@@ -596,15 +611,22 @@ impl App {
             match event {
                 PtyEvent::Data { data } => {
                     let data = self.filter_zmodem_data(index, data);
-                    {
-                        let tab = &mut self.tabs[index];
-                        tab.last_output_at = now;
-                        tab.silence_notified = false;
-                    }
-                    let term = &mut self.tabs[index].terminal;
+                    let tab = &mut self.tabs[index];
+                    tab.last_output_at = now;
+                    tab.silence_notified = false;
+                    let term = &mut tab.terminal;
                     let (offset_before, pushed_before) = (term.scroll_offset, term.scrolled_lines);
+                    let scrolled_before = term.scrolled_lines;
                     term.feed(&data);
                     restore_scroll_after_feed(term, offset_before, pushed_before);
+                    let scrolled_after = term.scrolled_lines;
+                    if scrolled_after < scrolled_before {
+                        tab.selection = rebase_selection_after_scrolled_reset(
+                            tab.selection,
+                            scrolled_before,
+                            scrolled_after,
+                        );
+                    }
                     self.process_tab_effects(index);
                     let activity = {
                         let tab = &mut self.tabs[index];
@@ -712,6 +734,9 @@ impl App {
                     changed = true;
                 }
             }
+        }
+        if changed {
+            self.schedule_session_save();
         }
         changed
     }

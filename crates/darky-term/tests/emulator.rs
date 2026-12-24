@@ -605,11 +605,13 @@ fn hostile_osc_strings_do_not_panic() {
     let mut t = Terminal::new(80, 24, 100);
     // Multibyte UTF-8 must never be split inside percent or hex decoding.
     t.feed("\x1b]7;file:///tmp/%aé\x07".as_bytes());
+    assert!(t.cwd.is_none());
+    t.feed("\x1b]7;file:///tmp/%C3%A9\x07".as_bytes());
+    assert_eq!(t.cwd.as_deref(), Some("/tmp/é"));
     t.feed("\x1b]11;#aébcd\x07".as_bytes());
     t.feed("\x1b]4;1;#ééé\x07".as_bytes());
     t.feed("\x1b]10;rgb:é/12/34\x07".as_bytes());
     t.feed(b"\x1b]52;c;not-base64!\x07");
-    assert!(t.cwd.is_some());
     assert!(t.default_bg == [0x15, 0x1c, 0x24] || t.default_bg != [0, 0, 0]);
 }
 
@@ -2509,4 +2511,57 @@ fn osc22_pointer_shapes_update_terminal_state() {
     t.feed(b"\x1b]22;bogus\x1b\\");
     assert_eq!(t.pointer_shape(), PointerShape::Pointer);
     assert_eq!(PointerShape::from_name("xterm"), Some(PointerShape::Text));
+}
+
+#[test]
+fn decscnm_preserves_osc_color_overrides_across_toggles() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(b"\x1b]10;#112233\x07\x1b]11;#445566\x07");
+    assert_eq!(t.default_fg, [0x11, 0x22, 0x33]);
+    assert_eq!(t.default_bg, [0x44, 0x55, 0x66]);
+    t.feed(b"\x1b[?5h");
+    assert_eq!(t.default_fg, [0x44, 0x55, 0x66]);
+    assert_eq!(t.default_bg, [0x11, 0x22, 0x33]);
+    t.feed(b"\x1b[?5l");
+    assert_eq!(t.default_fg, [0x11, 0x22, 0x33]);
+    assert_eq!(t.default_bg, [0x44, 0x55, 0x66]);
+    // Repeated mode sets do not swap again.
+    t.feed(b"\x1b[?5h\x1b[?5h");
+    assert_eq!(t.default_fg, [0x44, 0x55, 0x66]);
+    assert_eq!(t.default_bg, [0x11, 0x22, 0x33]);
+}
+
+#[test]
+fn decslrm_wide_chars_stay_within_horizontal_margins() {
+    let mut t = Terminal::new(8, 2, 10);
+    t.feed(b"ABCDEFGH\x1b[?69h\x1b[3;7s");
+    t.feed("中中中".as_bytes());
+    assert_eq!(t.cursor_position(), (4, 1));
+    assert_eq!(row_text(&t, 0), "AB中中GH");
+    assert_eq!(row_text(&t, 1), "  中");
+    assert_wide_consistent(&t);
+
+    // A two-column DECSLRM region fits one wide glyph exactly at its right
+    // edge without touching columns outside the margins.
+    let mut exact = Terminal::new(6, 2, 10);
+    exact.feed(b"abcdef\x1b[?69h\x1b[3;4s");
+    exact.feed("中".as_bytes());
+    assert_eq!(exact.cursor_position(), (3, 0));
+    assert_eq!(row_text(&exact, 0), "ab中ef");
+    assert_eq!(exact.lines()[0].cells[2].width, 2);
+    assert_wide_consistent(&exact);
+    exact.feed(b"X");
+    assert_eq!(exact.cursor_position(), (3, 1));
+    assert_eq!(row_text(&exact, 1), "  X");
+    // Invalid zero-width margins (equal values) are rejected.
+    exact.feed(b"\x1b[?69h\x1b[3;3sY");
+    assert_eq!(row_text(&exact, 1), "  XY");
+
+    // With autowrap disabled a wide glyph slides left to fit the right margin.
+    let mut nowrap = Terminal::new(8, 2, 10);
+    nowrap.feed(b"ABCDEFGH\x1b[?69h\x1b[3;7s\x1b[?7l\x1b[1;7H");
+    nowrap.feed("中".as_bytes());
+    assert_eq!(nowrap.cursor_position(), (6, 0));
+    assert_eq!(row_text(&nowrap, 0), "ABCDE中H");
+    assert_wide_consistent(&nowrap);
 }

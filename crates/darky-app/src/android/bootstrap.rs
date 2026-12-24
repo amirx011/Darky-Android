@@ -273,9 +273,25 @@ pub(crate) fn read_asset_string(manager: &ndk::asset::AssetManager, name: &str) 
     Ok(text)
 }
 
-pub(crate) fn encode_mode(mode: u32) -> fs::Permissions {
+/// Normalize an extracted zip mode: keep owner/group/other read and execute
+/// bits, drop setuid/setgid/sticky and group/other write bits, and always keep
+/// the owner able to read/write. Debian executables become 0755 and regular
+/// files 0644 instead of collapsing everything to 0700/0600.
+pub(crate) fn sanitize_file_mode(mode: u32) -> u32 {
     let executable = mode & 0o111 != 0;
-    fs::Permissions::from_mode(if executable { 0o700 } else { 0o600 })
+    if executable {
+        (mode & 0o755) | 0o700
+    } else {
+        (mode & 0o644) | 0o600
+    }
+}
+
+pub(crate) fn sanitize_dir_mode(mode: u32) -> u32 {
+    (mode & 0o755) | 0o700
+}
+
+pub(crate) fn encode_mode(mode: u32) -> fs::Permissions {
+    fs::Permissions::from_mode(sanitize_file_mode(mode))
 }
 
 pub(crate) fn safe_relative(name: &str) -> Option<PathBuf> {
@@ -327,7 +343,7 @@ pub(crate) fn ensure_zip_parent(dest: &Path, relative: &Path) -> Result<(), Stri
                 fs::create_dir(&current).map_err(|err| {
                     format!("could not create directory {}: {err}", current.display())
                 })?;
-                let _ = fs::set_permissions(&current, fs::Permissions::from_mode(0o700));
+                let _ = fs::set_permissions(&current, fs::Permissions::from_mode(0o755));
             }
             Err(err) => {
                 return Err(format!(
@@ -387,6 +403,9 @@ where
         .map_err(|err| format!("invalid zip {}: {err}", archive_path.display()))?;
     let total = archive.len().max(1);
     for index in 0..archive.len() {
+        if guest_setup_cancelled() {
+            return Err("guest setup cancelled".to_string());
+        }
         if index % 16 == 0 || index + 1 == total {
             on_progress((index + 1) as f32 / total as f32);
         }
@@ -436,7 +455,10 @@ where
                     ))
                 }
             }
-            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(
+                &target,
+                fs::Permissions::from_mode(sanitize_dir_mode(mode)),
+            );
             continue;
         }
         ensure_zip_parent(dest, &relative)?;
@@ -477,7 +499,7 @@ where
             || clean_name.starts_with("lib/apt/apt-helper")
             || clean_name.starts_with("lib/apt/methods");
         let permissions = if executable {
-            fs::Permissions::from_mode(0o700)
+            fs::Permissions::from_mode((mode & 0o755) | 0o700)
         } else {
             encode_mode(mode)
         };
@@ -492,9 +514,28 @@ pub(crate) fn write_guest_file(path: &Path, content: &str, mode: u32) -> Result<
         fs::create_dir_all(parent)
             .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
     }
-    fs::write(path, content).map_err(|err| format!("could not write {}: {err}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|err| format!("could not chmod {}: {err}", path.display()))
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("darky-file");
+    let sequence = ATOMIC_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.darky-tmp-{}-{sequence}",
+        std::process::id()
+    ));
+    let result = (|| -> Result<(), String> {
+        fs::write(&tmp, content)
+            .map_err(|err| format!("could not write {}: {err}", path.display()))?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
+            .map_err(|err| format!("could not chmod {}: {err}", path.display()))?;
+        fs::rename(&tmp, path)
+            .map_err(|err| format!("could not replace {}: {err}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 pub(crate) fn patch_zshrc(path: &Path) -> Result<(), String> {
@@ -527,6 +568,21 @@ pub(crate) fn patch_zshrc(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_helper_symlinks(staging: &Path) -> Result<(), String> {
+    let helper = staging.join("usr/local/bin/darky");
+    if !helper.is_file() {
+        return Err("Android guest rootfs is missing /usr/local/bin/darky".to_string());
+    }
+    let _ = fs::set_permissions(&helper, fs::Permissions::from_mode(0o755));
+    for name in HELPER_SYMLINKS {
+        let link = staging.join("usr/local/bin").join(name);
+        let _ = fs::remove_file(&link);
+        symlink("darky", &link)
+            .map_err(|err| format!("could not create /usr/local/bin/{name}: {err}"))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_runtime_overrides(
     staging: &Path,
     runtime: Option<&Path>,
@@ -546,6 +602,7 @@ pub(crate) fn apply_runtime_overrides(
         "sdcard",
         "mnt",
         "tmp",
+        "var/tmp",
         "dev/shm",
         "root",
         "run/darky",
@@ -564,7 +621,11 @@ pub(crate) fn apply_runtime_overrides(
         fs::create_dir_all(staging.join(rel))
             .map_err(|err| format!("could not create rootfs directory {rel}: {err}"))?;
     }
-    let _ = fs::set_permissions(staging.join("tmp"), fs::Permissions::from_mode(0o1777));
+    for rel in ["tmp", "var/tmp"] {
+        let dir = staging.join(rel);
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o1777));
+    }
 
     write_guest_file(
         &staging.join("etc/apt/sources.list.d/debian.sources"),
@@ -638,12 +699,7 @@ pub(crate) fn apply_runtime_overrides(
         return Err("Android guest rootfs is missing /usr/local/bin/darky".to_string());
     }
     let _ = fs::set_permissions(&helper, fs::Permissions::from_mode(0o755));
-    for name in HELPER_SYMLINKS {
-        let link = staging.join("usr/local/bin").join(name);
-        let _ = fs::remove_file(&link);
-        symlink("darky", &link)
-            .map_err(|err| format!("could not create /usr/local/bin/{name}: {err}"))?;
-    }
+    ensure_helper_symlinks(staging)?;
 
     write_guest_file(
         &staging.join("etc/darky/rootfs-version"),
@@ -772,9 +828,13 @@ pub(crate) fn extract_android_assets(
     let rootfs_ready = paths.rootfs.join("etc/debian_version").is_file();
     let runtime_ready = paths.host_runtime.join("bin/darky-helper").is_file();
     let version_matches = current.as_deref() == Some(version.as_str());
+    if guest_setup_cancelled() {
+        return Err("guest setup cancelled".to_string());
+    }
     let action = guest_update_action(rootfs_ready, runtime_ready, version_matches);
     set_guest_setup_progress(0.05);
     if action == GuestUpdate::UpToDate {
+        ensure_helper_symlinks(&paths.rootfs)?;
         seed_guest_home(paths);
         let _ = write_guest_network_config(paths);
         let _ = fs::write(&paths.ready_marker, "ready\n");
@@ -811,6 +871,9 @@ pub(crate) fn extract_android_assets(
         let _ = write_guest_network_config(paths);
         set_guest_setup_progress(0.92);
         configure_guest_fastfetch();
+        if guest_setup_cancelled() {
+            return Err("guest setup cancelled".to_string());
+        }
         set_guest_setup_progress(0.96);
         fs::write(&paths.ready_marker, "ready\n")
             .map_err(|err| format!("could not write ready marker: {err}"))?;
@@ -845,6 +908,9 @@ pub(crate) fn extract_android_assets(
         extract_zip(&runtime_tmp, &paths.runtime_staging, |frac| {
             set_guest_setup_progress(0.76 + frac * 0.08);
         })?;
+        if guest_setup_cancelled() {
+            return Err("guest setup cancelled".to_string());
+        }
         set_guest_setup_progress(0.85);
         apply_runtime_overrides(
             &paths.rootfs_staging,
@@ -852,6 +918,9 @@ pub(crate) fn extract_android_assets(
             &version,
         )?;
         set_guest_setup_progress(0.90);
+        if guest_setup_cancelled() {
+            return Err("guest setup cancelled".to_string());
+        }
         swap_guest_tree(paths)?;
         seed_guest_home(paths);
         Ok(())
@@ -860,6 +929,9 @@ pub(crate) fn extract_android_assets(
     result?;
     let _ = write_guest_network_config(paths);
     configure_guest_fastfetch();
+    if guest_setup_cancelled() {
+        return Err("guest setup cancelled".to_string());
+    }
     set_guest_setup_progress(0.98);
     fs::write(&paths.ready_marker, "ready\n")
         .map_err(|err| format!("could not write ready marker: {err}"))?;
@@ -882,6 +954,9 @@ pub(crate) fn spawn_guest_package_repair() {
     let spawn = thread::Builder::new()
         .name("darky-guest-repair".into())
         .spawn(|| {
+            if guest_setup_cancelled() {
+                return;
+            }
             let dpkg = darky_core::pty::guest_to_host("/usr/bin/dpkg");
             if !dpkg.is_file() {
                 return;
@@ -898,6 +973,9 @@ pub(crate) fn spawn_guest_package_repair() {
                     return;
                 }
             }
+            if guest_setup_cancelled() {
+                return;
+            }
             let need_apt = match run_guest_package_command(&["/usr/bin/dpkg", "--configure", "-a"]) {
                 Ok(output) if output.status.success() => false,
                 Ok(output) => {
@@ -909,7 +987,7 @@ pub(crate) fn spawn_guest_package_repair() {
                     true
                 }
             };
-            if need_apt {
+            if need_apt && !guest_setup_cancelled() {
                 match run_guest_package_command(&[
                     "/usr/bin/apt-get",
                     "--fix-broken",
@@ -930,6 +1008,19 @@ pub(crate) fn spawn_guest_package_repair() {
     }
 }
 
+pub(crate) fn guest_setup_cancelled() -> bool {
+    GUEST_SETUP_CANCEL.load(Ordering::SeqCst)
+}
+
+pub(crate) fn cancel_guest_setup() {
+    GUEST_SETUP_CANCEL.store(true, Ordering::SeqCst);
+    if let Ok(mut slot) = GUEST_SETUP_THREAD.lock() {
+        // Detach instead of joining: the thread may be inside a blocking
+        // proot/apt command. It observes the cancellation flag and exits.
+        *slot = None;
+    }
+}
+
 pub(crate) fn start_android_guest_setup(app: &AndroidApp, paths: AndroidGuestPaths) -> bool {
     if GUEST_SETUP_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -937,28 +1028,42 @@ pub(crate) fn start_android_guest_setup(app: &AndroidApp, paths: AndroidGuestPat
     {
         return false;
     }
+    GUEST_SETUP_CANCEL.store(false, Ordering::SeqCst);
     update_guest_setup(GuestSetupPhase::Working, 0.01, None);
     let manager = app.asset_manager();
     let fail_paths = paths.clone();
     let spawn = thread::Builder::new()
         .name("darky-android-guest".into())
         .spawn(move || {
-            match extract_android_assets(&manager, &paths) {
-                Ok(()) => {
-                    GUEST_SETUP_RUNNING.store(false, Ordering::SeqCst);
-                    update_guest_setup(GuestSetupPhase::Ready, 1.0, None);
+            let result = extract_android_assets(&manager, &paths);
+            if guest_setup_cancelled() {
+                GUEST_SETUP_RUNNING.store(false, Ordering::SeqCst);
+                update_guest_setup(GuestSetupPhase::Idle, 0.0, None);
+            } else {
+                match result {
+                    Ok(()) => {
+                        GUEST_SETUP_RUNNING.store(false, Ordering::SeqCst);
+                        update_guest_setup(GuestSetupPhase::Ready, 1.0, None);
+                    }
+                    Err(err) => mark_fail(&paths, &err),
                 }
-                Err(err) => mark_fail(&paths, &err),
             }
         });
-    if let Err(err) = spawn {
-        mark_fail(
-            &fail_paths,
-            &format!("could not start Android guest setup thread: {err}"),
-        );
-        return false;
+    match spawn {
+        Ok(handle) => {
+            if let Ok(mut slot) = GUEST_SETUP_THREAD.lock() {
+                *slot = Some(handle);
+            }
+            true
+        }
+        Err(err) => {
+            mark_fail(
+                &fail_paths,
+                &format!("could not start Android guest setup thread: {err}"),
+            );
+            false
+        }
     }
-    true
 }
 
 /// Retry a failed first-launch guest extraction from the Settings/error UI.
@@ -978,6 +1083,7 @@ pub fn retry_guest_setup() -> bool {
         return false;
     };
     let _ = fs::remove_file(&paths.fail_marker);
+    GUEST_SETUP_CANCEL.store(false, Ordering::SeqCst);
     start_android_guest_setup(&app, paths)
 }
 

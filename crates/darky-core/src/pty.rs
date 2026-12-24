@@ -156,8 +156,26 @@ pub fn guest_to_host(path: &str) -> PathBuf {
             return host;
         }
     }
-    if trimmed == "/sdcard" || trimmed.starts_with("/sdcard/") {
-        return PathBuf::from(trimmed);
+    for root in [
+        "/sdcard",
+        "/storage",
+        "/mnt",
+        "/system",
+        "/apex",
+        "/vendor",
+        "/product",
+        "/system_ext",
+        "/odm",
+    ] {
+        if trimmed == root
+            || trimmed
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            // These guest directories are host binds, so their host path is
+            // identical to the guest path.
+            return PathBuf::from(trimmed);
+        }
     }
     if let Some(data) = env_path("DARKY_ANDROID_DATA") {
         for alias in ["/data/data/dev.darky.darky", "/data/user/0/dev.darky.darky"] {
@@ -1394,6 +1412,23 @@ mod tests {
         assert_eq!(default_guest_cwd(false, true), GUEST_HOME);
         assert_eq!(default_guest_cwd(true, false), GUEST_HOME);
         assert_eq!(default_guest_cwd(false, false), GUEST_HOME);
+    }
+
+    #[test]
+    fn guest_to_host_passes_through_android_bound_roots() {
+        for path in [
+            "/sdcard/DCIM/photo.jpg",
+            "/storage/emulated/0/Download/report.pdf",
+            "/mnt/media_rw/usb/file.txt",
+            "/system/etc/hosts",
+            "/apex/com.android.runtime/bin/linker",
+            "/vendor/etc/fstab",
+            "/product/app/foo.apk",
+            "/system_ext/lib64/libfoo.so",
+            "/odm/etc/build.prop",
+        ] {
+            assert_eq!(guest_to_host(path), PathBuf::from(path), "path: {path}");
+        }
     }
 
 }

@@ -97,6 +97,7 @@ use darky_term::{
 use i18n::{detect_lang, fmt_arg, fmt_num, messages, Lang};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Cursor;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
@@ -205,7 +206,12 @@ pub struct TabInfo<'a> {
     pub silence_alert: bool,
 }
 
-type PtyQueue = Arc<Mutex<VecDeque<(usize, PtyEvent)>>>;
+struct PtyQueue {
+    events: Mutex<VecDeque<PtyEvent>>,
+    closed: AtomicBool,
+}
+
+type PtyQueueRef = Arc<PtyQueue>;
 type StarshipInstallSlot = Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>;
 
 /// Hold duration before a stationary finger turns into text selection.
@@ -313,7 +319,7 @@ struct App {
     measure: MeasureCache,
     scene: Scene,
     pty: Arc<PtyManager>,
-    pty_events: PtyQueue,
+    pty_queues: BTreeMap<usize, PtyQueueRef>,
     starship_install_slot: StarshipInstallSlot,
     starship_installing: bool,
     tabs: Vec<Tab>,
@@ -342,6 +348,8 @@ struct App {
     modifiers: ModifiersState,
     save_deadline: Option<Instant>,
     save_dirty: bool,
+    session_save_deadline: Option<Instant>,
+    session_dirty: bool,
     sync_started: Option<Instant>,
     #[cfg(not(target_os = "android"))]
     next_cwd_poll: Instant,
@@ -366,6 +374,9 @@ struct App {
     /// Current immersive (fullscreen) state on Android.
     #[cfg(target_os = "android")]
     immersive: bool,
+    /// Whether the Android Activity is stopped in the background.
+    #[cfg(target_os = "android")]
+    suspended_background: bool,
     /// Fractional rows left over from touchpad / smooth wheel scrolling.
     scroll_remainder: f32,
     config_stamp: Option<(SystemTime, u64)>,
@@ -600,7 +611,7 @@ impl App {
             measure: MeasureCache::default(),
             scene: Scene::new(),
             pty: Arc::new(PtyManager::new()),
-            pty_events: Arc::new(Mutex::new(VecDeque::new())),
+            pty_queues: BTreeMap::new(),
             starship_install_slot: Arc::new(Mutex::new(None)),
             starship_installing: false,
             tabs: Vec::new(),
@@ -628,6 +639,8 @@ impl App {
                 None
             },
             save_dirty,
+            session_save_deadline: None,
+            session_dirty: false,
             sync_started: None,
             #[cfg(not(target_os = "android"))]
             next_cwd_poll: now + Duration::from_millis(450),
@@ -648,6 +661,8 @@ impl App {
             ime_base_bottom: None,
             #[cfg(target_os = "android")]
             immersive: false,
+            #[cfg(target_os = "android")]
+            suspended_background: false,
             scroll_remainder: 0.0,
             config_stamp,
             #[cfg(not(target_os = "android"))]
@@ -1240,16 +1255,20 @@ pub(crate) fn wake_event_loop() {
 
 
 fn open_url(url: &str) {
-    let allowed = ["http://", "https://", "mailto:", "file://"];
-    if !allowed.iter().any(|scheme| url.starts_with(scheme)) {
-        return;
-    }
     #[cfg(target_os = "android")]
     {
+        if !crate::android::url_allowed(url) {
+            eprintln!("darky: unsupported URL scheme: {url}");
+            return;
+        }
         crate::android::open_url(url);
     }
     #[cfg(not(target_os = "android"))]
     {
+        let allowed = ["http://", "https://", "mailto:", "file://"];
+        if !allowed.iter().any(|scheme| url.starts_with(scheme)) {
+            return;
+        }
         let url = url.to_string();
         let _ = std::thread::Builder::new()
             .name("darky-open-url".into())
@@ -1559,6 +1578,31 @@ mod tests {
         assert_eq!(term.scrolled_lines, pushed_before + 1);
         restore_scroll_after_feed(&mut term, 1, pushed_before);
         assert_eq!(term.scroll_offset, 2);
+    }
+
+    #[test]
+    fn ed3_rebases_or_clears_selection_rows() {
+        let visible = Selection {
+            anchor: (10, 1),
+            head: (12, 4),
+            mode: SelectionMode::Linear,
+        };
+        let rebased = rebase_selection_after_scrolled_reset(Some(visible.clone()), 10, 0)
+            .expect("visible selection survives");
+        assert_eq!(rebased.anchor, (0, 1));
+        assert_eq!(rebased.head, (2, 4));
+        assert_eq!(rebased.mode, SelectionMode::Linear);
+        let erased_history = Selection {
+            anchor: (9, 0),
+            head: (11, 2),
+            mode: SelectionMode::Linear,
+        };
+        assert!(rebase_selection_after_scrolled_reset(Some(erased_history), 10, 0).is_none());
+        assert_eq!(
+            rebase_selection_after_scrolled_reset(Some(visible.clone()), 10, 10),
+            Some(visible)
+        );
+        assert!(rebase_selection_after_scrolled_reset(None, 10, 0).is_none());
     }
 
     #[test]

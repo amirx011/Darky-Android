@@ -333,9 +333,7 @@ impl App {
             }
             HitAction::CloseTab(index) => {
                 self.close_group_at(index);
-                if self.tabs.is_empty() {
-                    event_loop.exit();
-                }
+                self.after_tab_closed(event_loop);
             }
             HitAction::SelectTab(index) => self.select_group(index),
             HitAction::SettingsToggle => self.toggle_settings(),
@@ -361,6 +359,9 @@ impl App {
             HitAction::WinClose => {
                 self.flush_save();
                 self.save_session();
+                #[cfg(target_os = "android")]
+                crate::android::move_task_to_back();
+                #[cfg(not(target_os = "android"))]
                 event_loop.exit();
             }
             HitAction::ThemeMenuToggle => {
@@ -414,6 +415,7 @@ impl App {
             HitAction::Reset => {
                 let defaults = Config::defaults(&self.presets);
                 self.config = defaults;
+                darky_core::pty::set_android_guest_shell(None);
                 if let Err(err) = app_config::remove_session() {
                     eprintln!("darky: could not clear session: {err}");
                 }

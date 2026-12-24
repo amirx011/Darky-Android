@@ -252,6 +252,23 @@ fn has_active_line(text: &str, needle: &str) -> bool {
         .any(|line| line.contains(needle))
 }
 
+/// Whether any active rc line adds `~/.local/bin` to `PATH`.
+fn has_local_bin_path(text: &str) -> bool {
+    text.lines()
+        .map(str::trim_start)
+        .filter(|line| !line.starts_with('#'))
+        .any(|line| {
+            let lower = line.to_ascii_lowercase();
+            let sets_path = lower.starts_with("export path=")
+                || lower.starts_with("path=")
+                || lower.starts_with("typeset -x path=");
+            sets_path
+                && (line.contains("$HOME/.local/bin")
+                    || line.contains("${HOME}/.local/bin")
+                    || line.contains("~/.local/bin"))
+        })
+}
+
 pub fn starship_init_line(shell_id: &str) -> Option<&'static str> {
     match shell_id {
         "bash" => Some("eval \"$(starship init bash)\"  # Darky"),
@@ -275,7 +292,7 @@ pub fn ensure_starship_init(rc: &Path, shell_id: &str) -> Result<bool, String> {
         starship_init_line(shell_id).ok_or_else(|| format!("unsupported shell: {shell_id}"))?;
     let existing = fs::read_to_string(rc).unwrap_or_default();
     let mut next = existing.clone();
-    if !has_active_line(&next, ".local/bin") {
+    if !has_local_bin_path(&next) {
         append_rc_line(&mut next, "export PATH=\"$HOME/.local/bin:$PATH\"  # Darky");
     }
     if !has_active_line(&next, "starship init") {
@@ -992,6 +1009,24 @@ mod tests {
         );
         assert!(fixed.contains("palette = \"darky-rose\""));
         assert!(!fixed.contains("palette=\"darky-blue\""));
+    }
+
+    #[test]
+    fn starship_path_check_requires_an_active_path_export() {
+        let dir = temp_dir("starship-path-check");
+        let rc = dir.join(".bashrc");
+        fs::write(&rc, "echo \"$HOME/.local/bin\"\n").unwrap();
+        assert!(ensure_starship_init(&rc, "bash").unwrap());
+        let text = fs::read_to_string(&rc).unwrap();
+        assert!(text.contains("export PATH=\"$HOME/.local/bin:$PATH\"  # Darky"));
+
+        let zshrc = dir.join(".zshrc");
+        fs::write(&zshrc, "export PATH=\"$PATH:$HOME/.local/bin\"\n").unwrap();
+        assert!(ensure_starship_init(&zshrc, "zsh").unwrap());
+        let text = fs::read_to_string(&zshrc).unwrap();
+        assert!(!text.contains("export PATH=\"$HOME/.local/bin:$PATH\"  # Darky"));
+        assert!(text.contains("starship init zsh"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

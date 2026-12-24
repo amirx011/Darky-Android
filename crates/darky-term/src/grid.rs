@@ -83,6 +83,9 @@ pub struct Screen {
     pub wrap_next: bool,
     pub scroll_top: usize,
     pub scroll_bottom: usize,
+    /// DECSLRM horizontal margins: left inclusive, right exclusive.
+    pub left_margin: usize,
+    pub right_margin: usize,
     pub saved_cursor: Option<SavedCursor>,
     pub origin_mode: bool,
     pub charsets: [Charset; 4],
@@ -100,6 +103,8 @@ impl Screen {
             wrap_next: false,
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1),
+            left_margin: 0,
+            right_margin: cols,
             saved_cursor: None,
             origin_mode: false,
             charsets: [Charset::Ascii; 4],
@@ -135,6 +140,8 @@ impl Screen {
         }
         self.scroll_top = 0;
         self.scroll_bottom = rows.saturating_sub(1);
+        self.left_margin = 0;
+        self.right_margin = cols;
         self.wrap_next = false;
     }
 }

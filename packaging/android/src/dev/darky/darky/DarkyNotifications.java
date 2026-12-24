@@ -18,6 +18,7 @@ final class DarkyNotifications {
     static final int NOTIFICATION_SESSION = 1001;
     private static final int NOTIFICATION_MESSAGE_BASE = 2000;
     private static final int NOTIFICATION_MESSAGE_SPAN = 64;
+    private static final int NOTIFICATION_CUSTOM_BASE = 10000;
     private static int nextMessageId = NOTIFICATION_MESSAGE_BASE;
 
     private DarkyNotifications() {}
@@ -163,20 +164,42 @@ final class DarkyNotifications {
                 .setStyle(new Notification.BigTextStyle().bigText(safeBody))
                 .setAutoCancel(true);
         int requestCode = 3;
+        int id;
         if (notificationId != null && !notificationId.isEmpty()) {
             requestCode = 3000 + (notificationId.hashCode() & 0x0fff);
             builder.setContentIntent(openActivity(context, requestCode, notificationId));
+            id = customNotificationId(notificationId);
         } else {
             builder.setContentIntent(openActivity(context, requestCode));
-        }
-        int id = nextMessageId++;
-        if (nextMessageId >= NOTIFICATION_MESSAGE_BASE + NOTIFICATION_MESSAGE_SPAN) {
-            nextMessageId = NOTIFICATION_MESSAGE_BASE;
+            id = nextMessageId++;
+            if (nextMessageId >= NOTIFICATION_MESSAGE_BASE + NOTIFICATION_MESSAGE_SPAN) {
+                nextMessageId = NOTIFICATION_MESSAGE_BASE;
+            }
         }
         try {
             manager.notify(id, builder.build());
         } catch (SecurityException ignored) {
             // POST_NOTIFICATIONS has not been granted (Android 13+).
+        }
+    }
+
+    private static int customNotificationId(String notificationId) {
+        return NOTIFICATION_CUSTOM_BASE + (notificationId.hashCode() & 0x3fff);
+    }
+
+    /** Cancel a notification previously posted with an explicit id. */
+    static void cancelMessage(Context context, String notificationId) {
+        if (notificationId == null || notificationId.isEmpty()) {
+            return;
+        }
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) {
+            return;
+        }
+        try {
+            manager.cancel(customNotificationId(notificationId));
+        } catch (RuntimeException ignored) {
+            // Notification service unavailable.
         }
     }
 }

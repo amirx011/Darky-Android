@@ -1,6 +1,30 @@
 use crate::*;
 
 impl App {
+    /// Drop all window/GPU resources before Android destroys the native
+    /// surface. The event loop and PTY sessions stay alive and the surfaces
+    /// are recreated from `can_create_surfaces` when the Activity returns.
+    #[cfg(target_os = "android")]
+    pub(crate) fn teardown_surfaces(&mut self) {
+        if let Some(window) = &self.window {
+            let _ = window.request_ime_update(winit::window::ImeRequest::Disable);
+        }
+        self.cancel_touch_gesture();
+        self.gpu = None;
+        self.renderer = None;
+        self.window = None;
+        self.window_id = None;
+        self.background = None;
+        self.background_path.clear();
+        self.measure = MeasureCache::default();
+        self.ui.hover = None;
+        self.mouse_button_down = None;
+        self.selection_drag = false;
+        self.selection_drag_keep = false;
+        self.selection_handle_drag = None;
+        self.last_mouse_cell = None;
+    }
+
     pub(crate) fn ui_scale(&self) -> f32 {
         self.window
             .as_ref()
@@ -17,7 +41,7 @@ impl App {
             self.ime_base_bottom = Some(bottom);
             return;
         };
-        let visible = bottom > base + 64.0;
+        let visible = bottom > base + 64.0 * self.ui_scale();
         if self.ui.mobile_keyboard != visible {
             self.ui.mobile_keyboard = visible;
             self.request_redraw();
@@ -101,7 +125,7 @@ impl App {
                 insets,
             )
         };
-        layout.corner_radius = if window.is_maximized() {
+        layout.corner_radius = if cfg!(target_os = "android") || window.is_maximized() {
             0.0
         } else {
             12.0 * scale

@@ -162,10 +162,31 @@ fi
 if [ -d "$hook_dir" ] && [ ! -e "$hook" ]; then
   cat >"$hook" <<'ZSH'
 # Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_osc7_encode() {
+  local LC_ALL=C
+  local __darky_in="$1"
+  local __darky_out=
+  local __darky_ch
+  while [ -n "$__darky_in" ]; do
+    __darky_ch=${__darky_in%"${__darky_in#?}"}
+    __darky_in=${__darky_in#?}
+    case "$__darky_ch" in
+      [A-Za-z0-9._~/-]) __darky_out=$__darky_out$__darky_ch ;;
+      *) __darky_out=$__darky_out$(printf '%%%02X' "'$__darky_ch") ;;
+    esac
+  done
+  printf '%s' "$__darky_out"
+}
+__darky_osc7_emit() {
+  local __darky_host=${HOSTNAME:-}
+  [ -n "$__darky_host" ] || __darky_host=$(uname -n 2>/dev/null)
+  [ -n "$__darky_host" ] || __darky_host=darky
+  printf '\033]7;file://%s%s\033\\' "$__darky_host" "$(__darky_osc7_encode "$PWD")"
+}
 __darky_precmd() {
   local __darky_status=$?
   printf '\033]133;D;%s\033\\' "$__darky_status"
-  printf '\033]7;file://%s\033\\' "$PWD"
+  __darky_osc7_emit
   printf '\033]133;A\033\\\033]133;B\033\\'
   __darky_need_c=1
 }
@@ -188,10 +209,31 @@ exit 0
 """
 
 OSC7_SH = r"""# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_osc7_encode() {
+  local LC_ALL=C
+  local __darky_in="$1"
+  local __darky_out=
+  local __darky_ch
+  while [ -n "$__darky_in" ]; do
+    __darky_ch=${__darky_in%"${__darky_in#?}"}
+    __darky_in=${__darky_in#?}
+    case "$__darky_ch" in
+      [A-Za-z0-9._~/-]) __darky_out=$__darky_out$__darky_ch ;;
+      *) __darky_out=$__darky_out$(printf '%%%02X' "'$__darky_ch") ;;
+    esac
+  done
+  printf '%s' "$__darky_out"
+}
+__darky_osc7_emit() {
+  local __darky_host=${HOSTNAME:-}
+  [ -n "$__darky_host" ] || __darky_host=$(uname -n 2>/dev/null)
+  [ -n "$__darky_host" ] || __darky_host=darky
+  printf '\033]7;file://%s%s\033\\' "$__darky_host" "$(__darky_osc7_encode "$PWD")"
+}
 __darky_precmd() {
   local __darky_status=$?
   printf '\033]133;D;%s\033\\' "$__darky_status"
-  printf '\033]7;file://%s\033\\' "$PWD"
+  __darky_osc7_emit
   printf '\033]133;A\033\\\033]133;B\033\\'
   __darky_need_c=1
 }
@@ -222,10 +264,31 @@ fi
 """
 
 OSC7_ZSH = r"""# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_osc7_encode() {
+  local LC_ALL=C
+  local __darky_in="$1"
+  local __darky_out=
+  local __darky_ch
+  while [ -n "$__darky_in" ]; do
+    __darky_ch=${__darky_in%"${__darky_in#?}"}
+    __darky_in=${__darky_in#?}
+    case "$__darky_ch" in
+      [A-Za-z0-9._~/-]) __darky_out=$__darky_out$__darky_ch ;;
+      *) __darky_out=$__darky_out$(printf '%%%02X' "'$__darky_ch") ;;
+    esac
+  done
+  printf '%s' "$__darky_out"
+}
+__darky_osc7_emit() {
+  local __darky_host=${HOSTNAME:-}
+  [ -n "$__darky_host" ] || __darky_host=$(uname -n 2>/dev/null)
+  [ -n "$__darky_host" ] || __darky_host=darky
+  printf '\033]7;file://%s%s\033\\' "$__darky_host" "$(__darky_osc7_encode "$PWD")"
+}
 __darky_precmd() {
   local __darky_status=$?
   printf '\033]133;D;%s\033\\' "$__darky_status"
-  printf '\033]7;file://%s\033\\' "$PWD"
+  __darky_osc7_emit
   printf '\033]133;A\033\\\033]133;B\033\\'
   __darky_need_c=1
 }
@@ -245,8 +308,34 @@ fi
 """
 
 OSC7_FISH = r"""# Darky: report the guest working directory via OSC 7.
+__darky_osc7_encode() {
+  local LC_ALL=C
+  local __darky_in="$1"
+  local __darky_out=
+  local __darky_ch
+  while [ -n "$__darky_in" ]; do
+    __darky_ch=${__darky_in%"${__darky_in#?}"}
+    __darky_in=${__darky_in#?}
+    case "$__darky_ch" in
+      [A-Za-z0-9._~/-]) __darky_out=$__darky_out$__darky_ch ;;
+      *) __darky_out=$__darky_out$(printf '%%%02X' "'$__darky_ch") ;;
+    esac
+  done
+  printf '%s' "$__darky_out"
+}
+__darky_osc7_emit() {
+  local __darky_host=${HOSTNAME:-}
+  [ -n "$__darky_host" ] || __darky_host=$(uname -n 2>/dev/null)
+  [ -n "$__darky_host" ] || __darky_host=darky
+  printf '\033]7;file://%s%s\033\\' "$__darky_host" "$(__darky_osc7_encode "$PWD")"
+}
 function __darky_osc7 --on-event fish_prompt
-    printf '\e]7;file://%s\e\\' $PWD
+    set -l __darky_host $hostname
+    if test -z "$__darky_host"
+        set __darky_host darky
+    end
+    set -l __darky_path (string escape --style=url -- "$PWD" | string replace -a '%2F' '/' | string replace -a '%2f' '/')
+    printf '\e]7;file://%s%s\e\\' $__darky_host $__darky_path
 end
 """
 
@@ -704,9 +793,10 @@ def prepare_base_packages(
     write_file(tree / "etc/apt/apt.conf.d/99-darky", APT_CONF)
     write_file(tree / "usr/sbin/policy-rc.d", POLICY_RC_D, 0o755)
     write_file(tree / "usr/local/sbin/darky-dpkg-hook", DPKG_HOOK_SH, 0o755)
-    for rel in ("dev", "proc", "sys", "tmp", "root"):
+    for rel in ("dev", "proc", "sys", "tmp", "var/tmp", "root"):
         (tree / rel).mkdir(parents=True, exist_ok=True)
     os.chmod(tree / "tmp", 0o1777)
+    os.chmod(tree / "var/tmp", 0o1777)
     update_attempts = 6
     for attempt in range(1, update_attempts + 1):
         try:
@@ -1036,12 +1126,14 @@ def apply_rootfs_config(rootfs: pathlib.Path, abi: str, debian_arch: str) -> Non
         "run/darky",
         "var/cache/darky",
         "tmp",
+        "var/tmp",
         "usr/local/bin",
         "etc/darky",
     )
     for rel in bind_dirs:
         (rootfs / rel).mkdir(parents=True, exist_ok=True)
     os.chmod(rootfs / "tmp", 0o1777)
+    os.chmod(rootfs / "var/tmp", 0o1777)
     for name in HELPER_SYMLINKS:
         write_symlink(rootfs / "usr/local/bin" / name, "darky")
     # Debian ships fd as `fdfind` and bat as `batcat`; expose the familiar

@@ -11,9 +11,23 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const MAX_IMAGE_DIM: u32 = 16_384;
-const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_TOTAL_BYTES: usize = 320 * 1024 * 1024;
-const MAX_PAYLOAD_B64: usize = 180 * 1024 * 1024;
+// Phones have a much tighter per-app budget than desktops and Android's LMK
+// kills the whole terminal if the graphics image store balloons.
+const MAX_IMAGE_BYTES: usize = if cfg!(target_os = "android") {
+    24 * 1024 * 1024
+} else {
+    128 * 1024 * 1024
+};
+const MAX_TOTAL_BYTES: usize = if cfg!(target_os = "android") {
+    80 * 1024 * 1024
+} else {
+    320 * 1024 * 1024
+};
+const MAX_PAYLOAD_B64: usize = if cfg!(target_os = "android") {
+    40 * 1024 * 1024
+} else {
+    180 * 1024 * 1024
+};
 const MAX_PLACEMENTS: usize = 1024;
 const MAX_ANIMATION_FRAMES: usize = 1024;
 
@@ -1587,6 +1601,16 @@ fn composite_rect(
     }
 }
 
+fn decode_base64_ws(input: &str) -> Result<Vec<u8>, &'static str> {
+    let filtered: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    STANDARD
+        .decode(&filtered)
+        .map_err(|_| "EBADB64:invalid base64 payload")
+}
+
 fn decode_payload(
     control: &[(String, String)],
     payload: &str,
@@ -1604,9 +1628,7 @@ fn decode_payload(
     let transmit = get("t").unwrap_or("d");
     let compressed = get("o").is_some_and(|v| v == "z");
     let bytes = if transmit == "d" {
-        STANDARD
-            .decode(payload.as_bytes())
-            .map_err(|_| "EBADB64:invalid base64 payload")?
+        decode_base64_ws(payload)?
     } else {
         let size_limit = get("S")
             .and_then(|v| v.parse::<usize>().ok())
@@ -1642,9 +1664,7 @@ fn load_external_payload(
     offset: u64,
     resolver: Option<&(dyn Fn(&str) -> Option<PathBuf> + Send)>,
 ) -> Result<Vec<u8>, &'static str> {
-    let raw_bytes = STANDARD
-        .decode(b64_path.as_bytes())
-        .map_err(|_| "EBADB64:invalid path")?;
+    let raw_bytes = decode_base64_ws(b64_path).map_err(|_| "EBADB64:invalid path")?;
     let raw_str = std::str::from_utf8(&raw_bytes).map_err(|_| "EINVAL:non-utf8 path")?;
     if raw_str.contains('\0') {
         return Err("EINVAL:nul in path");

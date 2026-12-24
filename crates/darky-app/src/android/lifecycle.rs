@@ -79,6 +79,23 @@ pub fn handle_network_change() {
     }
 }
 
+/// Ask the event loop to reload `config.json` from disk on its next wake-up.
+pub fn request_settings_reload() -> bool {
+    RELOAD_SETTINGS.store(true, Ordering::SeqCst);
+    let wired = NOTIFICATION_PROXY
+        .read()
+        .ok()
+        .map(|slot| slot.is_some())
+        .unwrap_or(false);
+    wake_event_loop();
+    wired
+}
+
+/// Whether a helper requested a settings reload since the last check.
+pub fn take_settings_reload() -> bool {
+    RELOAD_SETTINGS.swap(false, Ordering::SeqCst)
+}
+
 /// Whether Java asked the event loop to shut down cleanly.
 pub fn take_exit_requested() -> bool {
     EXIT_REQUESTED.swap(false, Ordering::SeqCst)
@@ -265,7 +282,7 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnRcIntent<'loca
 }
 
 /// Vibrate for `ms` milliseconds (remote-control `vibrate` command).
-pub fn vibrate(ms: u64) {
+pub fn vibrate(ms: u64) -> bool {
     let result = with_activity_checked(|env, activity| {
         env.call_method(
             activity,
@@ -275,8 +292,13 @@ pub fn vibrate(ms: u64) {
         )?;
         Ok(())
     });
-    if let Some(Err(err)) = result {
-        log::warn!("could not trigger Android vibration: {err:?}");
+    match result {
+        Some(Ok(())) => true,
+        Some(Err(err)) => {
+            log::warn!("could not trigger Android vibration: {err:?}");
+            false
+        }
+        None => false,
     }
 }
 
@@ -308,7 +330,7 @@ pub fn post_notification(title: &str, body: &str) {
 }
 
 /// Post a Kitty OSC 99 notification with id and urgency metadata.
-pub fn post_notification_rich(title: &str, body: &str, id: Option<&str>, urgency: u8) {
+pub fn post_notification_rich(title: &str, body: &str, id: Option<&str>, urgency: u8) -> bool {
     let result = with_activity_checked(|env, activity| {
         let title = env.new_string(title)?;
         let body = env.new_string(body)?;
@@ -335,8 +357,13 @@ pub fn post_notification_rich(title: &str, body: &str, id: Option<&str>, urgency
         )?;
         Ok(())
     });
-    if let Some(Err(err)) = result {
-        log::warn!("could not post Android notification: {err:?}");
+    match result {
+        Some(Ok(())) => true,
+        Some(Err(err)) => {
+            log::warn!("could not post Android notification: {err:?}");
+            false
+        }
+        None => false,
     }
 }
 
@@ -365,22 +392,14 @@ pub fn android_main(app: AndroidApp) {
             .with_max_level(log::LevelFilter::Info)
             .with_tag("darky"),
     );
-    // winit only allows one EventLoop per process. During an Activity
-    // recreation the old event loop may still be unwinding; wait briefly for
-    // it to retire instead of killing every live guest session.
+    // winit only allows one EventLoop per process. The native loop clears
+    // EVENT_LOOP_ACTIVE before returning, so a second Activity entry while it
+    // is still set must not create another loop (and must not spin waiting).
     if EVENT_LOOP_ACTIVE.load(Ordering::SeqCst) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while EVENT_LOOP_ACTIVE.load(Ordering::SeqCst)
-            && std::time::Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(20));
-        }
-        if EVENT_LOOP_ACTIVE.load(Ordering::SeqCst) {
-            log::warn!(
-                "Android Activity recreated while the previous event loop is active; keeping the existing session"
-            );
-            return;
-        }
+        log::warn!(
+            "Android Activity recreated while the previous event loop is active; keeping the existing session"
+        );
+        return;
     }
     if let Ok(mut slot) = APP.write() {
         *slot = Some(app.clone());
@@ -408,6 +427,9 @@ pub fn android_main(app: AndroidApp) {
         log::error!("Android event loop error: {err}");
     }
     EVENT_LOOP_ACTIVE.store(false, Ordering::SeqCst);
+    stop_android_helper_server();
+    cancel_guest_setup();
+    set_wake_lock(false);
     stop_session_service();
     if let Ok(mut slot) = APP.write() {
         *slot = None;
