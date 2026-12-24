@@ -1,0 +1,718 @@
+use crate::*;
+
+impl App {
+    pub(crate) fn send_active(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let table: Vec<(usize, usize, bool, bool)> = self
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, tab.group, tab.pty.is_some(), tab.read_only))
+            .collect();
+        let targets =
+            broadcast_target_indices(&table, self.active, &self.broadcast);
+        let active_read_only = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.read_only);
+        if data.contains(&0x13) || data.contains(&0x11) {
+            let ixon = self
+                .tabs
+                .get(self.active)
+                .and_then(|tab| tab.pty)
+                .map(|id| self.pty.flow_control_enabled(id))
+                .unwrap_or(false);
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                if !tab.read_only {
+                    if let Some(paused) = flow_control_transition(data, ixon) {
+                        tab.flow_paused = paused;
+                        self.request_redraw();
+                    }
+                }
+            }
+        }
+        let pty = Arc::clone(&self.pty);
+        let mut ids: Vec<u32> = Vec::new();
+        for index in targets {
+            if let Some(id) = self.tabs.get(index).and_then(|tab| tab.pty) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        for id in ids {
+            if let Err(err) = pty.write_bytes(id, data) {
+                eprintln!("darky: write failed: {err}");
+            }
+        }
+        if active_read_only {
+            let msg = messages(self.lang);
+            self.show_toast(msg.read_only_toast, true);
+        }
+    }
+
+    pub(crate) fn process_tab_effects(&mut self, index: usize) {
+        let (
+            responses,
+            clipboard_requests,
+            mime_requests,
+            notifications,
+            window_ops,
+            bell,
+            profile_changes,
+            tab_id,
+            pty_id,
+            finish_notice,
+        ) = {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
+            };
+            let responses = tab.terminal.take_responses();
+            let clipboard_requests = tab.terminal.take_clipboard_requests();
+            let mime_requests = tab.terminal.take_mime_clipboard_requests();
+            let notifications = tab.terminal.take_notification_events();
+            let window_ops = tab.terminal.take_window_ops();
+            let bell = tab.terminal.take_bell();
+            let profile_changes = tab.terminal.take_profile_changes();
+            let tab_id = tab.id;
+            let pty_id = tab.pty;
+            if !responses.is_empty() {
+                if let Some(pid) = pty_id {
+                    let _ = self.pty.write_bytes(pid, &responses);
+                }
+            }
+            if let Some(cwd) = tab.terminal.cwd.take() {
+                if !cwd.is_empty() && cwd != tab.cwd {
+                    tab.cwd = cwd;
+                    tab.title = directory_title(&tab.cwd);
+                }
+            }
+            let marks_len = tab.terminal.shell_marks().len();
+            let finish_notice = if tab.monitor_finish {
+                new_finish_mark(tab.terminal.shell_marks(), tab.seen_shell_marks)
+                    .map(|code| (tab_display_title(tab), code))
+            } else {
+                None
+            };
+            tab.seen_shell_marks = marks_len;
+            (
+                responses,
+                clipboard_requests,
+                mime_requests,
+                notifications,
+                window_ops,
+                bell,
+                profile_changes,
+                tab_id,
+                pty_id,
+                finish_notice,
+            )
+        };
+        let _ = responses;
+        self.handle_clipboard_requests(tab_id, pty_id, clipboard_requests);
+        self.handle_mime_clipboard_requests(tab_id, pty_id, mime_requests);
+        self.handle_notification_events(tab_id, notifications);
+        for op in window_ops {
+            self.apply_window_op(op);
+        }
+        for change in profile_changes {
+            self.apply_profile_change(tab_id, &change);
+        }
+        if bell {
+            self.on_tab_bell(index);
+        }
+        if let Some((title, code)) = finish_notice {
+            let (title, body) = finish_notice_messages(&title, code);
+            self.show_toast(body.clone(), false);
+            self.post_tab_alert(&title, &body);
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn post_tab_alert(&self, title: &str, body: &str) {
+        #[cfg(target_os = "android")]
+        crate::android::post_notification(title, body);
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (title, body);
+        }
+    }
+
+    pub(crate) fn on_tab_bell(&mut self, index: usize) {
+        let now = Instant::now();
+        let (active, mode, title) = {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
+            };
+            let active = index == self.active;
+            let (badge, flash) = bell_visual_state(active, tab.bell_mode);
+            tab.has_bell_badge = badge;
+            if flash {
+                tab.bell_flash_until = Some(now + Duration::from_millis(120));
+            }
+            (active, tab.bell_mode, tab_display_title(tab))
+        };
+        if matches!(mode, BellMode::Haptic | BellMode::Audible) {
+            #[cfg(target_os = "android")]
+            crate::android::trigger_bell(mode);
+            #[cfg(not(target_os = "android"))]
+            let _ = mode;
+        }
+        if bell_notifies(self.focused) {
+            let (title, body) = bell_notification_messages(&title);
+            self.post_tab_alert(&title, &body);
+        } else if active {
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn handle_notification_events(&mut self, tab_id: usize, events: Vec<NotificationEvent>) {
+        for event in events {
+            if !notification_allowed(event.occasion, self.focused) {
+                continue;
+            }
+            if let Some(id) = &event.id {
+                self.notification_tabs.insert(id.clone(), tab_id);
+            }
+            #[cfg(target_os = "android")]
+            {
+                let title = if event.title.is_empty() {
+                    "Darky"
+                } else {
+                    event.title.as_str()
+                };
+                crate::android::post_notification_rich(
+                    title,
+                    &event.body,
+                    event.id.as_deref(),
+                    event.urgency,
+                );
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = (&event.title, &event.body, event.urgency);
+            }
+        }
+    }
+
+    /// Handle a clicked Android notification (also used by unit tests).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn notification_clicked(&mut self, id: &str) {
+        let Some(tab_id) = self.notification_tabs.remove(id) else {
+            return;
+        };
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        self.select_tab(index);
+        let pty_id = self.tabs.get(index).and_then(|tab| tab.pty);
+        if let Some(pid) = pty_id {
+            let reply = format!("\x1b]99;i={id};\x1b\\");
+            let _ = self.pty.write_bytes(pid, reply.as_bytes());
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn handle_clipboard_requests(
+        &mut self,
+        tab_id: usize,
+        pty_id: Option<u32>,
+        requests: Vec<ClipboardRequest>,
+    ) {
+        for request in requests {
+            match request {
+                ClipboardRequest::Write { targets, data } => {
+                    if self.config.allow_osc52 {
+                        self.apply_clipboard_write(&targets, &data);
+                    }
+                }
+                ClipboardRequest::Read { targets } => match self.config.osc52_read_policy.as_str() {
+                    "on" => {
+                        let text = self.read_clipboard_target(&targets);
+                        self.send_osc52_read_reply(pty_id, &targets, &text);
+                    }
+                    "ask" => {
+                        if self.pending_clipboard_read.is_none() {
+                            self.pending_clipboard_read = Some(PendingClipboardRead {
+                                tab_id,
+                                kind: ClipboardReadKind::Osc52 { targets },
+                            });
+                            self.request_redraw();
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    pub(crate) fn apply_clipboard_write(&mut self, targets: &str, data: &[u8]) {
+        let Ok(text) = String::from_utf8(data.to_vec()) else {
+            return;
+        };
+        let (system, primary, cuts) = clipboard_write_destinations(targets);
+        if system {
+            let _ = self.clipboard_store(text.clone());
+        }
+        if primary {
+            self.virtual_primary = text.clone();
+        }
+        for index in cuts {
+            self.cut_buffers[index] = text.clone();
+        }
+    }
+
+    pub(crate) fn read_clipboard_target(&mut self, targets: &str) -> String {
+        match clipboard_read_source(targets) {
+            ClipboardReadSource::System => self.clipboard_fetch().unwrap_or_default(),
+            ClipboardReadSource::Primary => self.virtual_primary.clone(),
+            ClipboardReadSource::Cut(index) => self.cut_buffers[index].clone(),
+        }
+    }
+
+    pub(crate) fn send_osc52_read_reply(&mut self, pty_id: Option<u32>, targets: &str, text: &str) {
+        if let Some(pid) = pty_id {
+            let reply = encode_osc52_reply(targets, text);
+            let _ = self.pty.write_bytes(pid, &reply);
+        }
+    }
+
+    pub(crate) fn handle_mime_clipboard_requests(
+        &mut self,
+        tab_id: usize,
+        pty_id: Option<u32>,
+        requests: Vec<MimeClipboardRequest>,
+    ) {
+        for request in requests {
+            match request {
+                MimeClipboardRequest::Write { mime, data } => {
+                    if self.config.allow_osc52 {
+                        self.apply_mime_clipboard_write(&mime, &data);
+                    }
+                }
+                MimeClipboardRequest::Read { mime, id } => {
+                    match self.config.osc52_read_policy.as_str() {
+                        "on" => self.send_mime_read_reply(pty_id, &mime, id.as_deref()),
+                        "ask" => {
+                            if self.pending_clipboard_read.is_none() {
+                                self.pending_clipboard_read = Some(PendingClipboardRead {
+                                    tab_id,
+                                    kind: ClipboardReadKind::Mime { mime, id },
+                                });
+                                self.request_redraw();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_mime_clipboard_write(&mut self, mime: &str, data: &[u8]) {
+        self.mime_clipboard.insert(mime.to_string(), data.to_vec());
+        if mime == "text/plain" || mime.starts_with("text/") {
+            if let Ok(text) = String::from_utf8(data.to_vec()) {
+                let _ = self.clipboard_store(text);
+            }
+        } else if mime == "image/png" {
+            #[cfg(target_os = "android")]
+            {
+                let _ = crate::android::clipboard_store_image(data);
+            }
+        }
+    }
+
+    pub(crate) fn mime_clipboard_bytes(&mut self, mime: &str) -> Vec<u8> {
+        if mime == "text/plain" || mime.starts_with("text/") {
+            if let Some(text) = self.clipboard_fetch() {
+                return text.into_bytes();
+            }
+        }
+        self.mime_clipboard.get(mime).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn send_mime_read_reply(&mut self, pty_id: Option<u32>, mime: &str, id: Option<&str>) {
+        let data = self.mime_clipboard_bytes(mime);
+        if let Some(pid) = pty_id {
+            let reply = encode_mime_rdata_reply(mime, id, &data);
+            let _ = self.pty.write_bytes(pid, &reply);
+        }
+    }
+
+    pub(crate) fn confirm_clipboard_read(&mut self) {
+        let Some(pending) = self.pending_clipboard_read.take() else {
+            return;
+        };
+        let pty_id = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == pending.tab_id)
+            .and_then(|tab| tab.pty);
+        match pending.kind {
+            ClipboardReadKind::Osc52 { targets } => {
+                let text = self.read_clipboard_target(&targets);
+                self.send_osc52_read_reply(pty_id, &targets, &text);
+            }
+            ClipboardReadKind::Mime { mime, id } => {
+                self.send_mime_read_reply(pty_id, &mime, id.as_deref());
+            }
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn cancel_clipboard_read(&mut self) {
+        self.pending_clipboard_read = None;
+        self.request_redraw();
+    }
+
+    pub(crate) fn apply_window_op(&mut self, op: WindowOp) {
+        #[cfg(target_os = "android")]
+        {
+            let next = match op {
+                WindowOp::Fullscreen(state) => state,
+                WindowOp::Toggle => !self.immersive,
+            };
+            self.immersive = next;
+            crate::android::set_immersive(next);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            use winit::monitor::Fullscreen;
+            let Some(window) = self.window.as_ref() else {
+                return;
+            };
+            let want = match op {
+                WindowOp::Fullscreen(state) => state,
+                WindowOp::Toggle => window.fullscreen().is_none(),
+            };
+            if want {
+                let _ = window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else {
+                let _ = window.set_fullscreen(None);
+            }
+        }
+    }
+
+    pub(crate) fn finish_zmodem_bridge(&mut self) {
+        if let Some(bridge) = self.zmodem.take() {
+            let detail = bridge.detail.clone();
+            let kind = bridge.kind;
+            bridge.finish();
+            let label = match kind {
+                zmodem::ZmodemKind::Download => "download",
+                zmodem::ZmodemKind::Upload => "upload",
+            };
+            self.show_toast(format!("ZModem {label} finished: {detail}"), false);
+        }
+    }
+
+    pub(crate) fn finish_zmodem_if_done(&mut self) {
+        if self.zmodem.as_ref().is_some_and(|bridge| bridge.is_done()) {
+            self.finish_zmodem_bridge();
+        }
+    }
+
+    pub(crate) fn poll_zmodem_pick(&mut self) {
+        enum PickPoll {
+            Empty,
+            Result(Option<String>),
+            Disconnected,
+        }
+        let poll = match self.zmodem_pick.as_ref() {
+            None => return,
+            Some(pending) => match pending.rx.try_recv() {
+                Ok(result) => PickPoll::Result(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => PickPoll::Empty,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => PickPoll::Disconnected,
+            },
+        };
+        match poll {
+            PickPoll::Empty => {}
+            PickPoll::Disconnected => {
+                self.zmodem_pick = None;
+                self.show_toast("ZModem: file picker failed", true);
+            }
+            PickPoll::Result(result) => {
+                let Some(pending) = self.zmodem_pick.take() else {
+                    return;
+                };
+                let Some(guest_path) = result else {
+                    self.show_toast("ZModem: no file picked", true);
+                    return;
+                };
+                let host_path = darky_core::pty::guest_to_host(&guest_path);
+                let pty = Arc::clone(&self.pty);
+                match zmodem::ZmodemBridge::spawn_upload(
+                    pending.tab_id,
+                    pending.pty_id,
+                    pty,
+                    &host_path,
+                    Some(&guest_path),
+                ) {
+                    Ok(mut bridge) => {
+                        if bridge.send(&pending.protocol) {
+                            self.zmodem = Some(bridge);
+                            self.show_toast("ZModem upload started", false);
+                        } else {
+                            bridge.finish();
+                            self.show_toast("ZModem upload failed to start", true);
+                        }
+                    }
+                    Err(err) => self.show_toast(format!("ZModem: {err}"), true),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn filter_zmodem_data(&mut self, index: usize, data: Vec<u8>) -> Vec<u8> {
+        let Some(tab) = self.tabs.get(index) else {
+            return data;
+        };
+        let tab_id = tab.id;
+        if self.zmodem.as_ref().is_some_and(|bridge| bridge.tab_id == tab_id) {
+            if self.zmodem.as_ref().is_some_and(|bridge| bridge.is_done()) {
+                self.finish_zmodem_bridge();
+            } else {
+                if let Some(bridge) = self.zmodem.as_mut() {
+                    bridge.send(&data);
+                }
+                return Vec::new();
+            }
+        }
+        if self.zmodem.is_some() || self.zmodem_pick.is_some() {
+            return data;
+        }
+        let mut combined = std::mem::take(&mut self.tabs[index].zmodem_tail);
+        combined.extend_from_slice(&data);
+        if let Some(found) = zmodem::detect(&combined) {
+            let prefix = combined[..found.start].to_vec();
+            let protocol = combined[found.start..].to_vec();
+            let pty_id = self.tabs[index].pty;
+            match found.kind {
+                zmodem::ZmodemKind::Download => {
+                    if let Some(pty_id) = pty_id {
+                        let pty = Arc::clone(&self.pty);
+                        let (host_dir, guest_cwd) =
+                            if cfg!(target_os = "android") && darky_core::pty::android_guest_active()
+                            {
+                                let guest_dir = "/sdcard/Download";
+                                let host = darky_core::pty::guest_to_host(guest_dir);
+                                let _ = std::fs::create_dir_all(&host);
+                                (host, Some(guest_dir))
+                            } else {
+                                let dir = std::env::var_os("HOME")
+                                    .map(std::path::PathBuf::from)
+                                    .map(|home| home.join("Downloads"))
+                                    .filter(|path| path.is_dir())
+                                    .unwrap_or_else(std::env::temp_dir);
+                                (dir, None)
+                            };
+                        match zmodem::ZmodemBridge::spawn_download(
+                            tab_id,
+                            pty_id,
+                            pty,
+                            &host_dir,
+                            guest_cwd,
+                        ) {
+                            Ok(mut bridge) => {
+                                if bridge.send(&protocol) {
+                                    let detail = bridge.detail.clone();
+                                    self.zmodem = Some(bridge);
+                                    self.show_toast(
+                                        format!("ZModem download started: {detail}"),
+                                        false,
+                                    );
+                                    return prefix;
+                                }
+                                bridge.finish();
+                                self.show_toast("ZModem download failed to start", true);
+                            }
+                            Err(err) => {
+                                self.show_toast(format!("ZModem: {err}"), true);
+                            }
+                        }
+                    }
+                }
+                zmodem::ZmodemKind::Upload => {
+                    if let Some(pty_id) = pty_id {
+                        #[cfg(target_os = "android")]
+                        if darky_core::pty::android_guest_active() {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let proxy = self.proxy.clone();
+                            let spawned = std::thread::Builder::new()
+                                .name("darky-zmodem-pick".into())
+                                .spawn(move || {
+                                    let picked = crate::android::pick_file();
+                                    let _ = tx.send(picked);
+                                    proxy.wake_up();
+                                });
+                            if spawned.is_ok() {
+                                self.zmodem_pick = Some(ZmodemPick {
+                                    tab_id,
+                                    pty_id,
+                                    protocol,
+                                    rx,
+                                });
+                                self.show_toast("ZModem: choose a file to send", false);
+                                return prefix;
+                            }
+                            self.show_toast("ZModem: could not open file picker", true);
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let _ = pty_id;
+                            self.show_toast("ZModem upload needs a selected file", true);
+                        }
+                    }
+                }
+            }
+            let mut out = prefix;
+            out.extend_from_slice(&protocol);
+            return out;
+        }
+        let hold = zmodem::marker_hold_back(&combined);
+        let split = combined.len().saturating_sub(hold);
+        self.tabs[index].zmodem_tail = combined[split..].to_vec();
+        combined.truncate(split);
+        combined
+    }
+
+    pub(crate) fn drain_pty_events(&mut self) {
+        let events: Vec<(usize, PtyEvent)> = match self.pty_events.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        if events.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let lang = self.lang;
+        for (tab_id, event) in events {
+            let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+                continue;
+            };
+            match event {
+                PtyEvent::Data { data } => {
+                    let data = self.filter_zmodem_data(index, data);
+                    {
+                        let tab = &mut self.tabs[index];
+                        tab.last_output_at = now;
+                        tab.silence_notified = false;
+                    }
+                    let term = &mut self.tabs[index].terminal;
+                    let (offset_before, pushed_before) = (term.scroll_offset, term.scrolled_lines);
+                    term.feed(&data);
+                    restore_scroll_after_feed(term, offset_before, pushed_before);
+                    self.process_tab_effects(index);
+                    let activity = {
+                        let tab = &mut self.tabs[index];
+                        if activity_alert_due(
+                            index,
+                            self.active,
+                            tab.monitor_activity,
+                            tab.has_unread_activity,
+                        ) {
+                            tab.has_unread_activity = true;
+                            Some(tab_display_title(tab))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(title) = activity {
+                        let (title, body) = activity_notification_messages(&title);
+                        self.post_tab_alert(&title, &body);
+                    }
+                }
+                PtyEvent::Exit { code } => {
+                    let code =
+                        code.or_else(|| self.tabs[index].pty.and_then(|id| self.pty.exit_code(id)));
+                    let suffix = match code {
+                        Some(code) => format!(" ({})", fmt_num(lang, &code.to_string())),
+                        None => String::new(),
+                    };
+                    let message = format!(
+                        "\r\n\x1b[2m[{}{}]\x1b[0m\r\n",
+                        messages(lang).process_exited,
+                        suffix
+                    );
+                    let pty_id = {
+                        let tab = &mut self.tabs[index];
+                        tab.exited = true;
+                        tab.terminal.feed(message.as_bytes());
+                        tab.pty.take()
+                    };
+                    if let Some(id) = pty_id {
+                        let _ = self.pty.close(id);
+                    }
+                    self.process_tab_effects(index);
+                }
+                PtyEvent::Error { message } => {
+                    let text = format!("\r\n\x1b[31m{}\x1b[0m\r\n", message);
+                    self.tabs[index].terminal.feed(text.as_bytes());
+                    self.process_tab_effects(index);
+                }
+            }
+        }
+        if self.config.close_on_exit {
+            let mut closed = false;
+            for index in (0..self.tabs.len()).rev() {
+                if self.tabs[index].exited {
+                    self.close_tab(index);
+                    closed = true;
+                }
+            }
+            if closed {
+                self.request_redraw();
+                return;
+            }
+        }
+        self.last_input = now;
+        let holding = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.terminal.synchronized_output);
+        if holding {
+            let started = *self.sync_started.get_or_insert(now);
+            if now.saturating_duration_since(started) > SYNC_OUTPUT_TIMEOUT {
+                self.request_redraw();
+            }
+        } else {
+            self.sync_started = None;
+            self.request_redraw();
+        }
+        if self.poll_cwds() {
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn poll_cwds(&mut self) -> bool {
+        let mut changed = false;
+        // proot virtualizes guest `cd` without updating the traced shell's
+        // kernel cwd, so /proc polling is useless under the Android guest.
+        // The injected shell integration reports OSC 7 instead.
+        let use_proc_cwd = !darky_core::pty::android_guest_active();
+        for tab in &mut self.tabs {
+            if use_proc_cwd {
+                if let Some(pty_id) = tab.pty {
+                    if let Ok(cwd) = self.pty.cwd(pty_id) {
+                        if !cwd.is_empty() && cwd != tab.cwd {
+                            tab.cwd = cwd;
+                            tab.title = directory_title(&tab.cwd);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if let Some(cwd) = tab.terminal.cwd.take() {
+                if !cwd.is_empty() && cwd != tab.cwd {
+                    tab.cwd = cwd;
+                    tab.title = directory_title(&tab.cwd);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}

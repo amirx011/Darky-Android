@@ -1,0 +1,396 @@
+use super::*;
+
+pub(crate) fn url_allowed(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("sms:")
+        || lower.starts_with("geo:")
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("content://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return authority == "dev.darky.darky" || authority.starts_with("dev.darky.darky.");
+    }
+    false
+}
+
+pub(crate) fn dispatch_android_helper(args: &[String]) -> (i32, String, String) {
+    let Some(command) = args.first().map(String::as_str) else {
+        return (0, String::new(), String::new());
+    };
+    match command {
+        "open-url" => {
+            let url = args[1..].join(" ");
+            if url.is_empty() {
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: open-url needs a URL\n".to_string(),
+                );
+            }
+            if !url_allowed(&url) {
+                return (
+                    1,
+                    String::new(),
+                    format!("Darky helper: unsupported URL: {url}\n"),
+                );
+            }
+            open_url(&url);
+            (0, String::new(), String::new())
+        }
+        "clipboard-get" => match clipboard_load() {
+            Some(text) => (0, text, String::new()),
+            None => (0, String::new(), String::new()),
+        },
+        "clipboard-set" => {
+            let text = args[1..].join(" ");
+            if clipboard_store(&text) {
+                (0, String::new(), String::new())
+            } else {
+                (
+                    1,
+                    String::new(),
+                    "Darky helper: could not write the Android clipboard\n".to_string(),
+                )
+            }
+        }
+        "setup-storage" => {
+            if let Err(err) = setup_android_storage_links_current() {
+                return (1, String::new(), format!("Darky helper: {err}\n"));
+            }
+            request_storage_permission();
+            (0, String::new(), String::new())
+        }
+        "wake-lock" => {
+            set_wake_lock(true);
+            (0, String::new(), String::new())
+        }
+        "wake-unlock" => {
+            set_wake_lock(false);
+            (0, String::new(), String::new())
+        }
+        "rc" => match crate::rc::command_from_args(&args[1..]) {
+            Ok(command) => {
+                let reply = crate::rc::submit_command(command, Duration::from_secs(10));
+                let body = serde_json::to_string(&reply)
+                    .map(|json| format!("{json}\n"))
+                    .unwrap_or_else(|_| "{}\n".to_string());
+                if reply.ok {
+                    (0, body, String::new())
+                } else {
+                    let message = reply.error.unwrap_or_else(|| "remote command failed".to_string());
+                    (1, body, format!("Darky helper: {message}\n"))
+                }
+            }
+            Err(err) => (
+                1,
+                String::new(),
+                format!("Darky helper: invalid rc command: {err}\n"),
+            ),
+        },
+        "share" => {
+            let raw = args[1..].join(" ");
+            let guest = raw.trim();
+            if guest.is_empty() {
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: share needs a file path\n".to_string(),
+                );
+            }
+            let expanded = expand_guest_path(guest);
+            let host = darky_core::pty::guest_to_host(&expanded);
+            if !host.is_file() {
+                return (
+                    1,
+                    String::new(),
+                    format!("Darky helper: file not found: {guest}\n"),
+                );
+            }
+            if share_file(&host) {
+                (0, String::new(), String::new())
+            } else {
+                (
+                    1,
+                    String::new(),
+                    format!("Darky helper: could not share {guest}\n"),
+                )
+            }
+        }
+        "pick-file" => match pick_file() {
+            Some(path) => (0, format!("{path}\n"), String::new()),
+            None => (
+                1,
+                String::new(),
+                "Darky helper: no file picked\n".to_string(),
+            ),
+        },
+        "rc-intent-enable" => {
+            if args.len() > 1 {
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: rc-intent-enable generates its token internally; run it without arguments and copy the printed token\n".to_string(),
+                );
+            }
+            match enable_rc_intent(true) {
+                Some(token) => (0, format!("{token}\n"), String::new()),
+                None => (
+                    1,
+                    String::new(),
+                    "Darky helper: could not enable rc intent bridge\n".to_string(),
+                ),
+            }
+        }
+        "rc-intent-disable" => {
+            if disable_rc_intent() {
+                (0, String::new(), String::new())
+            } else {
+                (
+                    1,
+                    String::new(),
+                    "Darky helper: could not disable rc intent bridge\n".to_string(),
+                )
+            }
+        }
+        "version" => (0, format!("{}\n", env!("CARGO_PKG_VERSION")), String::new()),
+        "help" | "--help" | "-h" => (
+            0,
+            "Darky helper commands: open-url <url>, clipboard-get, clipboard-set <text>, setup-storage, wake-lock, wake-unlock, rc <subcommand>, share <file>, pick-file, rc-intent-enable, rc-intent-disable, version, help\n"
+                .to_string(),
+            String::new(),
+        ),
+        other => (
+            1,
+            String::new(),
+            format!("Darky helper: unsupported command: {other}\n"),
+        ),
+    }
+}
+
+pub(crate) fn read_helper_command(stream: &mut UnixStream) -> Result<(String, bool), (bool, String)> {
+    let mut prefix = [0u8; 4];
+    let mut filled = 0;
+    while filled < prefix.len() {
+        match stream.read(&mut prefix[filled..]) {
+            Ok(0) if filled == 0 => return Ok((String::new(), false)),
+            Ok(0) => {
+                let end = prefix[..filled]
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(filled);
+                return Ok((
+                    String::from_utf8_lossy(&prefix[..end]).into_owned(),
+                    false,
+                ));
+            }
+            Ok(n) => {
+                filled += n;
+                // A legacy short command ending in NUL (e.g. "ls\0") fits
+                // inside the prefix; don't block waiting for more bytes.
+                if let Some(end) = prefix[..filled].iter().position(|byte| *byte == 0) {
+                    return Ok((
+                        String::from_utf8_lossy(&prefix[..end]).into_owned(),
+                        false,
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err((false, format!("read error: {err}"))),
+        }
+    }
+    if &prefix == helper_proto::HELPER_MAGIC {
+        let mut len_bytes = [0u8; 4];
+        if let Err(err) = stream.read_exact(&mut len_bytes) {
+            return Err((true, format!("read error: {err}")));
+        }
+        let len = u32::from_be_bytes(len_bytes) as usize;
+        if len > helper_proto::HELPER_MAX_FRAME {
+            return Err((true, "helper command too large".to_string()));
+        }
+        let mut frame = Vec::with_capacity(8 + len);
+        frame.extend_from_slice(&prefix);
+        frame.extend_from_slice(&len_bytes);
+        let mut payload = vec![0u8; len];
+        if let Err(err) = stream.read_exact(&mut payload) {
+            return Err((true, format!("read error: {err}")));
+        }
+        frame.extend_from_slice(&payload);
+        return match helper_proto::decode_request(&frame) {
+            Ok(Some((command, _))) => Ok((command, true)),
+            Ok(None) => Err((true, "incomplete helper command".to_string())),
+            Err(err) => Err((true, err)),
+        };
+    }
+    // Legacy NUL-terminated command from an older guest helper.
+    let mut buffer = Vec::new();
+    if let Some(pos) = prefix.iter().position(|byte| *byte == 0) {
+        buffer.extend_from_slice(&prefix[..pos]);
+        return Ok((String::from_utf8_lossy(&buffer).into_owned(), false));
+    }
+    buffer.extend_from_slice(&prefix);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(pos) = chunk[..n].iter().position(|byte| *byte == 0) {
+                    buffer.extend_from_slice(&chunk[..pos]);
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..n]);
+                if buffer.len() > helper_proto::HELPER_MAX_FRAME {
+                    return Err((false, "helper command too large".to_string()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err((false, format!("read error: {err}"))),
+        }
+    }
+    Ok((String::from_utf8_lossy(&buffer).into_owned(), false))
+}
+
+pub(crate) fn write_helper_response(
+    stream: &mut UnixStream,
+    framed: bool,
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+) {
+    if framed {
+        let payload = helper_proto::encode_response(code, stdout, stderr);
+        let _ = stream.write_all(&payload);
+    } else {
+        let payload = format!("{code}\0{stdout}\0{stderr}");
+        let _ = stream.write_all(payload.as_bytes());
+    }
+    let _ = stream.flush();
+}
+
+pub(crate) fn handle_helper_client(mut stream: UnixStream) {
+    let _ = stream.set_read_timeout(Some(HELPER_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HELPER_IO_TIMEOUT));
+    match read_helper_command(&mut stream) {
+        Ok((command, framed)) => {
+            let (code, stdout, stderr) = match parse_shell_words(&command) {
+                Ok(args) => dispatch_android_helper(&args),
+                Err(err) => (
+                    1,
+                    String::new(),
+                    format!("Darky helper parse error: {err}\n"),
+                ),
+            };
+            write_helper_response(&mut stream, framed, code, &stdout, &stderr);
+        }
+        Err((framed, err)) => {
+            write_helper_response(&mut stream, framed, 1, "", &format!("{err}\n"));
+        }
+    }
+}
+
+pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
+    if let Some(parent) = paths.helper_socket.parent() {
+        let _ = fs::create_dir_all(parent);
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let _ = fs::remove_file(&paths.helper_socket);
+    let listener = match UnixListener::bind(&paths.helper_socket) {
+        Ok(listener) => listener,
+        Err(err) => {
+            log::warn!(
+                "could not bind Darky helper socket {}: {err}",
+                paths.helper_socket.display()
+            );
+            return;
+        }
+    };
+    let _ = fs::set_permissions(&paths.helper_socket, fs::Permissions::from_mode(0o600));
+    // The guest sees base/apps at /run/darky, so expose the socket there as
+    // /run/darky/am.sock through a relative alias while the canonical server
+    // path stays base/apps/run/am.sock on the host.
+    if let Some(apps) = paths
+        .helper_socket
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+    {
+        let alias = apps.join(HELPER_SOCKET_FILE);
+        let _ = fs::remove_file(&alias);
+        if let Err(err) = symlink(format!("{HELPER_SOCKET_DIR}/{HELPER_SOCKET_FILE}"), &alias) {
+            log::warn!(
+                "could not create helper socket alias {}: {err}",
+                alias.display()
+            );
+        }
+    }
+    let (tx, rx) = mpsc::sync_channel::<UnixStream>(HELPER_QUEUE);
+    let rx = Arc::new(Mutex::new(rx));
+    for worker in 0..HELPER_WORKERS {
+        let rx = Arc::clone(&rx);
+        let _ = thread::Builder::new()
+            .name(format!("darky-helper-{worker}"))
+            .spawn(move || loop {
+                let stream = {
+                    let Ok(queue) = rx.lock() else { break };
+                    match queue.recv() {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    }
+                };
+                handle_helper_client(stream);
+            });
+    }
+    let _ = thread::Builder::new()
+        .name("darky-helper-server".into())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(stream) => match tx.try_send(stream) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(stream)) => {
+                            log::warn!("Darky helper queue is full; dropping connection");
+                            drop(stream);
+                        }
+                        Err(TrySendError::Disconnected(_)) => break,
+                    },
+                    Err(err) => log::warn!("Darky helper socket accept failed: {err}"),
+                }
+            }
+        });
+}
+
+pub(crate) fn android_native_library_dir() -> Option<PathBuf> {
+    let result = with_activity(|env, activity| -> jni::errors::Result<Option<PathBuf>> {
+        let info = env
+            .call_method(
+                activity,
+                jni_str!("getApplicationInfo"),
+                jni_sig!("()Landroid/content/pm/ApplicationInfo;"),
+                &[],
+            )?
+            .l()?;
+        if info.is_null() {
+            return Ok(None);
+        }
+        let dir = env
+            .get_field(
+                &info,
+                jni_str!("nativeLibraryDir"),
+                jni_sig!("Ljava/lang/String;"),
+            )?
+            .l()?;
+        if dir.is_null() {
+            return Ok(None);
+        }
+        let text = java_string(env, &dir)?;
+        Ok(Some(PathBuf::from(text)))
+    });
+    result.flatten()
+}

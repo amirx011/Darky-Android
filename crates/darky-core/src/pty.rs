@@ -54,11 +54,18 @@ pub fn android_guest_host_rootfs() -> Option<PathBuf> {
     env_path("DARKY_ANDROID_GUEST_ROOTFS")
 }
 
-/// Start new tabs in Android's shared storage when it exists, so the shell
-/// opens on real Android directories instead of the guest home.
-/// Falls back to `/root` on devices without `/sdcard`.
+/// Start new tabs in Android's shared storage only when the app has shared
+/// storage access and `/sdcard` exists; otherwise stay in the guest home so
+/// fresh Android 11+ installs never open a permission-denied directory.
 pub fn android_guest_default_cwd() -> &'static str {
-    if Path::new(GUEST_STORAGE).symlink_metadata().is_ok() {
+    let storage_access = std::env::var("DARKY_ANDROID_STORAGE_ACCESS")
+        .map(|value| value == "1")
+        .unwrap_or(false);
+    default_guest_cwd(storage_access, Path::new(GUEST_STORAGE).symlink_metadata().is_ok())
+}
+
+pub(crate) fn default_guest_cwd(storage_access: bool, sdcard_present: bool) -> &'static str {
+    if storage_access && sdcard_present {
         GUEST_STORAGE
     } else {
         GUEST_HOME
@@ -533,13 +540,6 @@ pub fn android_guest_launch_parts_env(
             loader.to_string_lossy().into_owned(),
         ),
         (
-            "PROOT_LOADER32".to_string(),
-            runtime
-                .join("libexec/proot/loader32")
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        (
             "PROOT_TMP_DIR".to_string(),
             tmp.to_string_lossy().into_owned(),
         ),
@@ -1000,7 +1000,7 @@ impl PtyManager {
             }
             live_children.push(session.child);
         }
-        let deadline = Instant::now() + Duration::from_millis(300);
+        let deadline = Instant::now() + Duration::from_millis(500);
         while !live_children.is_empty() && Instant::now() < deadline {
             live_children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
             if !live_children.is_empty() {
@@ -1388,4 +1388,12 @@ mod tests {
         assert_eq!(normalize_timezone_id(""), None);
         assert_eq!(normalize_timezone_id("GMT+bad"), None);
     }
+    #[test]
+    fn default_cwd_requires_storage_access() {
+        assert_eq!(default_guest_cwd(true, true), GUEST_STORAGE);
+        assert_eq!(default_guest_cwd(false, true), GUEST_HOME);
+        assert_eq!(default_guest_cwd(true, false), GUEST_HOME);
+        assert_eq!(default_guest_cwd(false, false), GUEST_HOME);
+    }
+
 }

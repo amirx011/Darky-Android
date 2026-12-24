@@ -1,118 +1,359 @@
 # Darky Android — design notes
 
-## Android port
+## Architecture overview
 
-The Android build reuses the same emulator, renderer and app state machine
-without Java/Kotlin UI code. `crates/darky-app` is an `rlib` + `cdylib`
-(`libdarky_app.so`) loaded by `android.app.NativeActivity`; `android.rs`
-provides `android_main`, sandbox environment setup, JNI clipboard access and
-`content_rect()` insets.
+Darky for Android reuses the desktop Rust terminal engine, renderer and
+application state machine with a deliberately thin Java bootstrap layer. There
+is no Gradle project and no Kotlin:
 
-- **Windowing and rendering.** `winit`'s `android-native-activity` backend
-  drives the event loop. `wgpu` is restricted to the GL backend on Android and
-  the device requests `Limits::downlevel_defaults()`, which matches GLES
-  drivers. `vendor/glyphon` carries a one-line WGSL fix removing `@invariant`
-  from `gl_FragCoord` (naga 30 rejects it on GLES); the workspace patches
+- `crates/darky-app` is built as an `rlib` + `cdylib` (`libdarky_app.so`) and
+  loaded by `android.app.NativeActivity` through `android-activity`.
+- `packaging/android/src/dev/darky/darky/` contains four Java classes compiled
+  directly with `javac -source 8 -target 8` and dexed with `d8`:
+  `DarkyActivity` (the `NativeActivity` host plus JNI callbacks and clipboard
+  marshalling), `DarkyService` (foreground session service and wake lock),
+  `DarkyNotifications` (notification channel and builder helpers) and
+  `DarkyClipboardProvider` (minimal provider that shares clipboard images and
+  picked files through a content URI).
+- `crates/darky-app/src/android/` is split into `bootstrap`, `helper_server`,
+  `jni_bridge`, `lifecycle`, `storage` and `mod`; the shared app logic lives in
+  `crates/darky-app/src/app/` and `crates/darky-app/src/ui/`. Desktop-only
+  appearance, window-icon and `resvg` code is compiled only for non-Android
+  targets.
+- The manifest uses `extractNativeLibs="true"`, `hasCode="true"` and
+  `requestLegacyExternalStorage="true"`, declares the accessible launcher and
+  `RUN_COMMAND` Activity, the non-exported foreground `specialUse` service and
+  the non-exported `dev.darky.darky.fileprovider`, and targets API 30 with
+  minimum API 26.
+
+At startup `android_main` registers the `AndroidApp`, prepares the app-private
+guest directories and launch wrapper, builds the single winit `EventLoop`,
+starts the foreground session service plus the guest helper socket server, and
+launches the background Debian guest setup thread. The event loop stays alive
+across backgrounding so tabs and shells survive relaunch.
+
+## Windowing, rendering and fonts
+
+- **Windowing and GLES path.** winit's `android-native-activity` backend drives
+  the event loop. On Android `wgpu` is restricted to the `GL` backend because a
+  Vulkan Android-surface connection conflicts with EGL presentation. The device
+  requests `downlevel_webgl2_defaults()` widened via `using_resolution`,
+  `using_alignment` and `or_worse_values_from(adapter.limits())`, matching what
+  phones' GLES drivers expose. `vendor/glyphon` carries a one-line WGSL fix
+  removing `@invariant` from the position output (naga 30 otherwise emits
+  `invariant gl_FragCoord`, which GLES rejects); the workspace patches
   `glyphon` to that local path.
-- **Fonts.** `fontdb` does not scan Android's `/system/fonts`, so JetBrains
-  Mono (regular/medium/bold/italic) and Vazirmatn are embedded from
-  `assets/fonts/` with their OFL licences and selected when `cfg!(target_os =
-  "android")`.
-- **System bars and IME.** The surface is full-screen; `content_rect()` is
-  polled each frame and converted to `ui::Insets`. The toolbar, terminal,
-  settings card and bottom keybar are laid out inside those insets, while the
-  background still covers the whole surface. Android hides the IME on system
-  Back without delivering a key event, so the app reconciles
-  `ui.mobile_keyboard` from the bottom inset and falls back to
-  `show_soft_input`/`hide_soft_input` when winit's IME state is stale.
-- **Mobile layout and input.** The title bar and window controls are hidden;
-  the toolbar keeps tabs, new tab, search, command palette and settings, and
-  a bottom keybar adds Esc, Ctrl, Alt, Tab, arrows, Copy, Paste and Kbd.
-  Ctrl/Alt latch for the next key or IME commit. Touch gestures distinguish
-  tap (open keyboard / clear selection), vertical drag (scrollback or
-  settings panel), horizontal drag (selection), long press (word selection),
-  double tap (word) and triple tap (line). Long-press selection and any
-  flexible selection show draggable start/end handles and a floating Copy /
-  Select all toolbar; touch selection still works while a program requests
-  mouse reporting (long press selects, drags forward mouse events). Selection
-  uses the theme's `selectionBackground`/`selectionForeground`. Copy/paste
-  report success or failure through a localized toast. Back dismisses open
-  overlays, dialogs and the settings panel before hiding the IME, then moves
-  the task to the background so the single winit `EventLoop` and live shell
-  session survive relaunch.
-- **Clipboard.** Android clipboard read/write goes through JNI
-  `ClipboardManager`/`ClipData`; write and read failures are surfaced instead
-  of silently ignored. Paste keeps the same bracketed/unsafe-paste guards as
-  desktop builds.
-- **Debian guest.** The APK bundles an official Debian 13 (trixie) minimal
-  root filesystem and a pinned proot/libtalloc/libandroid-shmem runtime as
-  `assets/android/<abi>/{rootfs.zip,runtime.zip,version}`. `android.rs`
-  extracts them on a background thread with path-traversal/symlink checks
-  (`rootfs-staging`/`runtime-staging`, atomic swap, version marker and a
-  wait/fail wrapper for PTYs), applies runtime overrides (apt sources and
-  config, `policy-rc.d`, `darky-dpkg-hook`, DNS, OSC 7 hooks, version),
-  binds the guest root/home/apps/cache/tmp and Android system/storage paths,
-  and launches the selected shell through proot with `--root-id`,
-  `--link2symlink` and `--kill-on-exit`. Host `PROOT_LOADER`,
-  `PROOT_LOADER32` and `PROOT_TMP_DIR` point at the extracted runtime. Guest
-  paths follow the Debian FHS (`/`, `/root`, `/usr`, `/run/darky`,
-  `/var/cache/darky`, `/tmp`, `/sdcard`). `darky-core/src/pty.rs` owns guest
-  environment variables, proot binds, guest/host path translation and the
-  `~/.config/darky/shell` selection symlink. Android tabs use the injected
-  OSC 7 report for cwd/title/session state instead of proot's static host
-  `/proc/<pid>/cwd`.
-- **Guest helper protocol.** A static C helper `/usr/local/bin/darky` with
-  `darky-open-url`, `darky-clipboard-get`, `darky-clipboard-set`,
-  `darky-setup-storage`, `darky-wake-lock` and `darky-wake-unlock` symlinks
-  talks over the NUL-framed `exit\0stdout\0stderr` Unix-socket protocol at
-  `$FILES/apps/run/am.sock` (`/run/darky/am.sock` in the guest). `android.rs`
-  serves `open-url`, `clipboard-get`, `clipboard-set`, `setup-storage`,
-  `wake-lock`, `wake-unlock`, `version` and `help` via JNI. Automatic
-  first-launch storage access requests the legacy READ/WRITE runtime
-  permissions (the app targets API 28); the explicit storage command uses
-  legacy permissions on API <= 29 and `MANAGE_APP_ALL_FILES_ACCESS_PERMISSION`
-  on API 30+.
-- **Shells and Starship.** Shell installs inside the guest run
-  `apt-get update` once per app process and
-  `apt-get install -y --no-install-recommends` with
-  `DEBIAN_FRONTEND=noninteractive`; shell lookup checks `/usr/bin` and `/bin`
-  in the guest and persists the choice in `~/.config/darky/shell`. Starship
-  is downloaded from the pinned official release with SHA-256 verification,
-  installed atomically to `/root/.local/bin/starship` and checked by executing
-  `--version` inside the guest. Config lives at `/root/.config/starship.toml`.
-- **Android filesystem access.** Tabs start at `/sdcard` (falling back to the
-  guest home only when it is absent). Startup creates `~/storage/*` links to
-  the real external-storage root from `Environment.getExternalStorageDirectory`
-  (plus the app's external files/media directories) and requests the legacy
-  READ/WRITE runtime permissions once per process, so Android's own shared
-  directories are usable immediately like on a desktop shell; `darky
-  setup-storage` still opens All files access on API 30+.
-- **Guest packaging and licensing.** `scripts/android-rootfs.py` exports the
-  pinned official Debian 13 slim image, installs the minimal base package set
-  from official Debian mirrors via host proot (with qemu for arm64), builds
-  the deterministic rootfs/runtime/version assets and rejects unsupported
-  32-bit ABIs. Bundled Debian, proot (GPL), talloc (LGPL) and libandroid-shmem
-  (BSD) stay separate works (not copied into MIT source); notices and source
-  offers live in `packaging/android-runtime/NOTICE.txt` and the runtime's
-  `share/doc/darky-android/`.
+- **Render caches and passes.** Shaped text runs are cached by a hash of the
+  family, size, line height, wrap width, spans and styles, validated against the
+  full key and periodically swept (stale entries over 512 total, aggressive
+  LRU-style bound over 2048). Background images are uploaded once per
+  `generation` and skipped on unchanged frames. The dual-Kawase blur chain is
+  rebuilt only when the background generation or effective level count changes;
+  blur strength maps to at most six downsample/upsample pairs and is bounded by
+  the surface size. Opaque frames whose surface format matches the offscreen
+  render format render directly to the swapchain; transparent or other-format
+  frames render to the offscreen texture and are composited afterwards.
+- **Fonts.** `fontdb` does not scan Android's font directories, so Android
+  builds embed JetBrains Mono (regular, medium, bold, italic) and Vazirmatn
+  from `assets/fonts/` with their OFL licences and select them by default
+  (`JetBrains Mono` for mono, `Vazirmatn` for UI). The first frame renders
+  immediately with those bundled faces. In parallel, a background loader scans
+  `/system/fonts`, `/system_ext/fonts`, `/product/fonts`, `/vendor/fonts` and
+  `/odm/fonts` for regular `.ttf/.otf/.ttc/.otc` files, prioritising emoji,
+  CJK/fallback, symbol/nerd then Arabic faces, with per-file (48 MiB), total
+  (64 MiB), file-count (16) and per-priority (2) ceilings. When the bounded set
+  arrives the `FontSystem` is rebuilt with ordered fallback and shaped text is
+  invalidated. The font-family selector is hidden on Android because bundled
+  faces are always used.
 
-## Terminal behaviour
+## System bars, IME, touch and selection
 
-Darky's terminal engine, theme handling and selection model are shared with
-the desktop code base:
+The surface is full-screen and the background fills all of it; the toolbar,
+terminal, settings card and bottom keybar are laid out inside `ui::Insets`
+derived from `content_rect()`/`content_insets()` each frame, covering display
+cutouts, status/navigation bars and the soft keyboard. On Android only a
+vertical `delta > 64px` from the observed base bottom inset marks the IME
+visible (so a navigation-bar change while hidden does not); `sync_keyboard_state`
+reconciles `ui.mobile_keyboard` with that inset because system Back can hide
+the keyboard without delivering a key event. The app falls back to
+`show_soft_input`/`hide_soft_input` when winit's IME state is stale.
 
-- **Selection and copy/paste.** Mouse/touch selection operates on absolute
-  terminal lines. Copying checks the selection, copies through the Android
-  system clipboard, clears the selection on success and reports a localized
-  toast for success, empty selection or clipboard failure. Paste keeps the
-  bracketed/unsafe-paste confirmation guard.
-- **Ctrl/Alt latches.** Tapping `Ctrl` or `Alt` in the keybar latches that
-  modifier for the next key event or IME commit, then clears it.
-- **Settings.** Appearance modes (Light, Dark, Follow system), twelve colour
-  tables from six colour families, surface presets, typography, shell
-  selection and Starship palettes are available in the settings card; the
-  font-family selector is hidden on Android because bundled faces are always
-  used. Settings changes apply live and save atomically.
-- **Command palette.** Filterable list of 22 actions (the desktop
-  `font_next` action is filtered out on Android). Search, palette, menus and
-  settings are dismissed by Back before the IME or task is affected.
+The desktop title bar and window controls are hidden. The top toolbar keeps
+tab chips, new tab, search, command palette and settings; the bottom keybar adds
+`Esc`, `Ctrl`, `Alt`, `Tab`, arrows, localized `Copy`/`Paste` and `Kbd`.
+`Ctrl`/`Alt` latch for the next key or IME commit. Touch gestures distinguish
+tap (open keyboard / clear selection), vertical drag (scrollback or settings
+panel), horizontal drag (selection), long press (word selection), double tap
+(word) and triple tap (line). Long-press and flexible selections expose
+draggable start/end handles and a floating **Copy** / **Paste** / **Select
+all** toolbar; touch selection still works while a program requests mouse
+reporting (long press selects, dragging forwards mouse events). Selection uses
+the active theme's selection colours. The floating Paste action routes through
+`HitAction::PasteClipboard` -> `paste_into_terminal()`, keeping the same
+bracketed-paste and unsafe-paste confirmation guards as desktop. Hardware
+keyboards can use configurable `Ctrl+Shift+C`/`Ctrl+Shift+V` or the classic
+`Ctrl+Insert`/`Shift+Insert` aliases. Back dismisses open overlays, dialogs,
+search/palette and settings before hiding the IME, and otherwise saves state
+and moves the task to the background so the live session survives.
+
+## Clipboard
+
+All Android clipboard work goes through JNI calls into `DarkyActivity`.
+Clipboard framework services live behind the main looper, so text store/load
+and image store run through `runOnMainThreadSync`, which executes directly on
+the UI thread or posts a task and waits up to two seconds, returning a safe
+fallback on timeout or `RuntimeException`. Writes use `ClipData.newPlainText`;
+reads walk every primary-clip item, use `getText()`, fall back to
+`ClipData.Item.coerceToText(activity)` for rich items, and catch failure (for
+example focus-related denials on Android 10+) rather than crashing. PNG writes
+(Kitty OSC 5522) store the image in the cache directory exposed by
+`DarkyClipboardProvider`. Rust logs write/read failures and the UI reports
+success, empty clipboard and failure with localized toasts; paste still applies
+bracketed wrapping and the unsafe-paste guard.
+
+## Debian guest, updates and proot launch
+
+The APK bundles an official Debian 13 (trixie) minimal root filesystem with a
+useful base set (apt/dpkg, bash, zsh, coreutils, editors, network/archive
+tools, tmux, git, starship and dependencies) plus a pinned host runtime:
+
+- `packaging/android-runtime/patches/proot-android-seccomp.patch` adds Android
+  application-seccomp compatibility: legacy syscalls trapped by Android's
+  seccomp policy are rewritten to their `*at` equivalents and other blocked
+  syscalls return `ENOSYS`. The proot build also replaces `-Ttext` with
+  `--image-base` for the NDK linker so the high loader address does not create
+  a sparse multi-gigabyte binary.
+- `proot` 5.4.0 (GPL-2.0-or-later), its loader and `libtalloc` 2.4.3
+  (LGPL-3.0-or-later) are built against the NDK with 16 KB page alignment and
+  ship as native libraries `libdarky_proot.so`,
+  `libdarky_proot_loader.so` and `libtalloc.so.2` under `lib/<abi>/`.
+  `extractNativeLibs="true"` makes Android unpack them into
+  `nativeLibraryDir`, where targetSdk 30 permits execution (app-data execution
+  is blocked on Android 10+).
+- `assets/android/<abi>/rootfs.zip` carries the root filesystem,
+  `runtime.zip` carries only the static guest helper `bin/darky-helper` and
+  `share/doc/darky-android/{THIRD_PARTY_NOTICES.txt,artifacts.txt}`, and
+  `version` records the rootfs-format/runtime revisions plus archive digests.
+  `scripts/android-rootfs.py` stages these with pinned Debian image/source
+  digests and produces a separate `native/` directory for the build script;
+  `scripts/build-android-runtime.sh` builds proot/talloc from verified sources
+  and `scripts/build-android-helper.sh` builds the static C helper. Current
+  revisions are `ROOTFS_FORMAT_REVISION=4`, `RUNTIME_REVISION=11` and
+  `HELPER_REVISION=2` in the staging/build scripts.
+
+Guest setup runs on a background thread and reports progress to a first-launch
+modal with an error and **Retry** action; PTYs wait on the launch wrapper for
+the ready or fail marker. Extraction writes into `rootfs-staging` and
+`runtime-staging`, rejects path traversal, unsafe symlink targets and special
+files, then swaps trees atomically and cleans up the old copies.
+
+An app update never destroys a valid existing Debian rootfs:
+
+- If a Debian rootfs and runtime exist and the marker matches the packaged
+  version, setup seeds `~/.profile`/`~/.bashrc` when missing and refreshes the
+  guest DNS configuration.
+- If a valid rootfs exists but the version or runtime differs, only
+  `runtime.zip` is extracted and swapped, then the helper binary, Darky-managed
+  config/hooks, DNS/fastfetch configuration and rootfs version marker are
+  refreshed in place. Packages, apt state and user dotfiles stay untouched.
+- `rootfs.zip` is extracted only for a fresh install (no Debian rootfs) or
+  after the explicit two-step **Reset Linux rootfs** action in Settings. Reset
+  writes `.darky-reset-requested`; the next `prepare_environment` removes the
+  guest trees and markers before fresh extraction.
+
+Runtime overrides write official Debian apt sources, apt config, a
+non-interactive `policy-rc.d`, a dpkg hook, `/etc/hostname`, `/etc/hosts` and
+`/etc/resolv.conf` (refreshed from Android's `ConnectivityManager` DNS servers
+when valid, with `1.1.1.1`/`8.8.8.8` fallback). Shell integration hooks are
+rewritten on every runtime update rather than deleted: `profile.d`/fish hooks
+and `/etc/zsh/zshrc.d/00-darky-osc7.zsh`, with `/etc/zsh/zshrc` patched to
+source the drop-in using `(N)` nullglob-safe iteration while preserving
+dpkg-installed hooks. The helper binary is installed to `/usr/local/bin/darky`
+and linked to the nine command names below.
+
+The launch wrapper (`/system/bin/sh`) waits for the ready marker, reports the
+fail marker on error, and probes proot seccomp handling once per runtime:
+`PROOT_NO_SECCOMP=1` is set only when the probe fails. `darky-core` builds the
+proot invocation (`--kill-on-exit`, `--link2symlink`, `--root-id`,
+`--rootfs=<host rootfs>`, `--cwd=<guest cwd>`) and bind mounts. Host/guest
+paths follow Debian FHS conventions: guest `/` is the extracted rootfs,
+`$HOME` is `/root` (host app-private home), apps live at `/run/darky` (host
+`apps`), cache at `/var/cache/darky`, `/tmp` is the app temp directory,
+`/dev/shm` is a private temp subdirectory, and Android system directories plus
+`/data/data/dev.darky.darky` and `/data/user/0/dev.darky.darky` are bound in.
+The host environment sets `LD_LIBRARY_PATH`, `PROOT_LOADER` and
+`PROOT_TMP_DIR`; guest environment sets `HOME=/root`, `USER=root`,
+`LANG=C.UTF-8`, `TERM`, `COLORTERM=truecolor`, `TERM_PROGRAM=darky`,
+`EXTERNAL_STORAGE=/sdcard`, `DARKY_ANDROID_SOCKET=/run/darky/am.sock` and the
+guest PATH with `/usr/local/{sbin,bin}` first. Because proot keeps the traced
+kernel cwd at the launch directory, shell hooks report the working directory
+via OSC 7 and command markers via OSC 133; Android reads those from terminal
+state and never needs a periodic `/proc/<pid>/cwd` poll.
+
+## Guest helper protocol and remote control
+
+The static C helper installed as `/usr/local/bin/darky` has nine symlinks:
+`darky-open-url`, `darky-clipboard-get`, `darky-clipboard-set`,
+`darky-setup-storage`, `darky-wake-lock`, `darky-wake-unlock`, `darky-rc`,
+`darky-share` and `darky-pick-file`. It encodes the invocation as POSIX-like
+shell words and sends a request to the canonical host socket
+`<files-dir>/apps/run/am.sock`; the guest reaches it at `/run/darky/am.sock`
+through a relative symlink alias. New requests are `DKY1` + big-endian payload
+length + payload (maximum frame 1 MiB) and responses are `DKY1` + big-endian
+exit code + stdout length + stderr length + raw stdout/stderr. The server also
+accepts the older NUL-framed request format and replies with the matching
+NUL-framed response when the request was legacy, so older helper binaries keep
+working. Requests read/write timeout after 5 seconds; the server uses a bounded
+queue (32) and eight worker threads, dropping a connection when full, with the
+socket directory `0700` and socket `0600`.
+
+The helper commands are `open-url`, `clipboard-get`, `clipboard-set`,
+`setup-storage`, `wake-lock`, `wake-unlock`, `rc`, `share`, `pick-file`,
+`rc-intent-enable`, `rc-intent-disable`, `version` and `help`. `open-url`
+accepts only `http://`, `https://`, `mailto:`, `tel:`, `sms:`, `geo:` or
+`content://dev.darky.darky*` URLs without control characters; `share` maps a
+guest file through the bind mounts and shares a safe cache copy through
+`DarkyClipboardProvider`; `pick-file` drives Android's document picker and
+returns `/tmp/picked/<file>`; `rc` forwards a parsed RC command and returns the
+JSON reply; `wake-lock`/`wake-unlock` toggle the foreground wake lock;
+`setup-storage` refreshes the storage links and requests approval.
+
+The exported `dev.darky.darky.action.RUN_COMMAND` Intent bridge is opt-in. Java
+stores `rc_intent_enabled` and `rc_intent_token` in private
+`SharedPreferences`, and ignores intents while disabled, when the expected
+token is empty, or when the supplied token does not match (checked with
+`MessageDigest.isEqual`). It accepts the command from
+`dev.darky.darky.extra.COMMAND` or `"command"` and the token from
+`dev.darky.darky.extra.TOKEN` or `"token"`, removes both extras, and forwards
+the command to Rust; Rust parses either JSON or shell words and submits it
+asynchronously to the RC dispatcher. `rc-intent-enable` takes no argument:
+it generates a random 128-bit hex token internally (using `/dev/urandom` with
+a fallback PRNG), persists the enabled state and token, and prints the token.
+The Settings **Remote control** card enables the bridge, copies the token to
+the clipboard, regenerates it, or disables it and clears the stored token.
+Notification clicks, file-picker results and RC intents are marshalled through
+the same event-loop wakeup path.
+
+## Shared-storage policy
+
+`has_all_files_access()` uses `Environment.isExternalStorageManager()` on API
+30+ and the legacy READ/WRITE runtime permission below that. Its result is
+published as `DARKY_ANDROID_STORAGE_ACCESS`; new tabs start in `/sdcard` only
+when access is granted and the guest `/sdcard` bind exists, otherwise they stay
+in `/root`. On API <= 29 the app requests legacy READ/WRITE permissions once
+per process; on API 30+ it does not prompt automatically and the guest stays at
+`/root` until the user grants All files access via Settings or `darky
+setup-storage`. `request_storage_access_settings()` opens
+`MANAGE_APP_ALL_FILES_ACCESS_PERMISSION` for `package:dev.darky.darky` on API
+30+ and requests legacy permissions otherwise.
+
+Guest setup maintains standard links under the guest home's `storage`
+directory: `shared`, `documents`, `downloads`, `dcim`, `pictures`, `music`,
+`movies`, `podcasts`, `audiobooks`, `external-0` and `media-0`, pointing at the
+Android external-storage root, the standard public directories, the app's
+external files directory and its external media directory. Existing user
+files and non-symlink paths are preserved; a user-provided symlink for
+`~/storage` is followed if it points to a directory, and only Darky's standard
+symlinks are refreshed. Settings exposes **Grant storage access** alongside a
+background-survival guide (app battery settings, developer options for Android
+12+ phantom-process restrictions, notification permission) and the two-step
+rootfs reset action.
+
+## Lifecycle, appearance and event-driven updates
+
+Android uses platform callbacks instead of periodic polling:
+
+- A `ConnectivityManager.NetworkCallback` calls
+  `nativeOnNetworkChanged`; Rust refreshes guest DNS when the rootfs is ready
+  and wakes the event loop.
+- `DarkyActivity.onConfigurationChanged` extracts the night bits and calls
+  `nativeOnUiModeChanged`; Rust sends `Some(light)`/`Some(dark)`/`None`
+  through the `SystemAppearance` channel. `onResume`, surface resize/scale
+  changes and focus refresh the system preference as needed.
+- `onResume` and `onRequestPermissionsResult` call
+  `nativeOnStorageStateChanged`, which recomputes
+  `DARKY_ANDROID_STORAGE_ACCESS`, refreshes links as appropriate and wakes the
+  loop.
+- On Android `next_config_poll`/`next_cwd_poll` timers are compiled out;
+  PTY output drain and `about_to_wait` call `poll_cwds()`, config saves are
+  debounced by the existing `save_deadline`, and background tasks such as
+  Starship installation or font loading call `wake_event_loop()` on completion.
+  Desktop builds keep their existing portal/appearance watcher and polling
+  timers.
+
+The `SystemAppearance` implementation itself is event-driven on Android: its
+watcher thread is compiled only for desktop and Android receives values from
+the Java callback channel. Icons, window icon rendering and `resvg` are
+desktop-only; Android uses bundled launcher/notification assets.
+
+Graceful shutdown is coordinated between Java and Rust. System Back with
+nothing else to dismiss moves the task to the background rather than finishing
+the Activity, preserving the single event loop and live shells for relaunch.
+When the Activity is finishing/destroyed, Java's `exitSession()` calls
+`nativeOnExitRequested`, stops the session service and finishes/removes the
+task, with a 1200 ms `Process.killProcess` fallback in case the loop is stuck.
+Rust handles the request by flushing config, saving the session, closing all
+PTYs (`close_all()` sends SIGHUP and waits up to 500 ms before SIGKILL to the
+process group/child), stopping the service and exiting the process cleanly. If
+`libdarky_app.so` is not loaded, Java kills immediately. `android_main` waits up
+to two seconds for a previous event loop to retire during Activity recreation,
+avoiding process exit on EventLoop build failure, and clears the global
+`AndroidApp` + stops the service when the loop ends.
+
+## Settings, shells and Starship
+
+The settings card is an edge panel over the terminal with tabs/sections that
+apply live and persist atomically: appearance modes (Light, Dark, Follow
+system), twelve colour tables from six families, surface presets, typography,
+shell selection, Starship palettes, cursor and paste/OSC 52 options, Android
+storage/survival/reset controls, and the remote-control card. On Android the
+font-family selector is hidden (bundled faces are used) and the command palette
+contains 49 actions on desktop; Android filters out only the desktop
+`font_next` (next font family) action.
+
+Supported shell IDs are `bash` and `zsh`; shell lookup checks `/usr/bin` and
+`/bin` inside the guest and stores the chosen path in
+`~/.config/darky/shell` (the guest integration symlink/config). Shell package
+installs run inside the guest with `apt-get update` once per app process and
+`DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends`
+(no host `pkexec`/`sudo`). Starship init lines support both bash
+(`.bashrc`) and zsh (`.zshrc`), with PATH setup and idempotent insertion. Zsh
+integration uses `autoload -Uz add-zsh-hook` for `precmd`/`preexec` OSC 7/133
+markers and the generated `/etc/zsh/zshrc` loop is `(N)` nullglob-safe, so
+apt/dpkg-installed hooks and user zshrc content are preserved.
+
+Starship installs from the pinned official 1.28.0 release for `aarch64` or
+`x86_64` (musl tarballs) with a compiled-in SHA-256 check. On Android the
+download, checksum via the guest's `sha256sum`, and extraction use the guest's
+`curl`, `tar` and filesystem; the binary is atomically installed to
+`/root/.local/bin/starship` and verified with `--version` inside the guest.
+`~/.config/starship.toml` palette edits write atomically with a backup and
+preserve user customisations when the Darky palette tables are present.
+Fastfetch config is generated for the phone terminal size.
+
+## Packaging, build and licensing
+
+`scripts/build-android.sh` rejects 32-bit ABIs (only `arm64-v8a` and `x86_64`
+have the Debian runtime), builds each target with Cargo, checks every ELF's
+`PT_LOAD` alignment is at least `0x4000` (16 KB, including
+`libdarky_app.so`, `libdarky_proot.so`, `libdarky_proot_loader.so` and
+`libtalloc.so.2`), stages guest assets with `scripts/android-rootfs.py`
+(`--offline` uses only verified cached artifacts), compiles the four Java
+classes with `javac -source 8 -target 8` and `d8`, links resources with
+`aapt2` for `minSdk 26`/`targetSdk 30`, and writes the APK with native
+libraries and guest assets stored uncompressed before `zipalign -P 16 4` and
+`apksigner`. Release builds require an explicit keystore unless
+`--allow-debug-sign` is passed; tagged releases fail if the keystore secret is
+absent. `scripts/build-android-release.sh` wraps a stripped optimized release
+build; `scripts/build-android-runtime.sh` and `scripts/build-android-helper.sh`
+rebuild the pinned runtime/helper; CI runs workspace tests, clippy, script,
+helper and Java compilation checks plus Android target checks.
+
+The bundled Debian root filesystem, proot (GPL-2.0-or-later with the Android
+seccomp patch) and talloc (LGPL-3.0-or-later) are separate third-party works,
+not linked into Darky's MIT Rust source. `packaging/android-runtime/NOTICE.txt`
+records upstream URLs, SHA-256 digests, source offers and the runtime archive
+manifest (`bin/darky-helper` plus notices/artifacts); the same notices are
+shipped inside the guest runtime at `share/doc/darky-android/`. No
+shared-memory shim is vendored: proot, its loader and libtalloc are the only
+native runtime binaries, staged into `lib/<abi>/` and listed in the notices.

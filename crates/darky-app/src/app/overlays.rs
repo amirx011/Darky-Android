@@ -1,0 +1,846 @@
+use crate::*;
+
+impl App {
+    pub(crate) fn recompute_search(&mut self) {
+        self.search_matches.clear();
+        if self.search_query.is_empty() {
+            self.search_current = 0;
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        self.search_matches = search_terminal_with(
+            &tab.terminal,
+            &self.search_query,
+            self.search_case,
+            self.search_regex,
+            self.search_whole_word,
+        );
+        // Start at the most recent match (closest to the prompt).
+        self.search_current = self.search_matches.len().saturating_sub(1);
+        if !self.search_matches.is_empty() {
+            self.jump_to_search_match();
+        }
+    }
+
+    pub(crate) fn jump_to_search_match(&mut self) {
+        let Some(m) = self
+            .search_matches
+            .get(self.search_current)
+            .copied()
+            .or_else(|| self.search_matches.first().copied())
+        else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let term = &mut tab.terminal;
+            if term.alt_active() {
+                term.scroll_offset = 0;
+            } else {
+                let rows = term.rows.max(1) as u64;
+                let want_top = m.abs_row.saturating_sub(rows / 2);
+                let offset = term.scrolled_lines.saturating_sub(want_top);
+                let offset = (offset as usize).min(term.max_scroll_offset());
+                term.scroll_offset = offset;
+            }
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn step_search(&mut self, forward: bool) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let n = self.search_matches.len();
+        self.search_current = if forward {
+            (self.search_current + 1) % n
+        } else {
+            (self.search_current + n - 1) % n
+        };
+        self.jump_to_search_match();
+    }
+
+    pub(crate) fn toggle_search(&mut self) {
+        self.search_open = !self.search_open;
+        self.palette_open = false;
+        self.pending_paste = None;
+        if !self.search_open {
+            self.search_query.clear();
+            self.search_matches.clear();
+            self.search_current = 0;
+        }
+        #[cfg(target_os = "android")]
+        self.set_soft_keyboard(self.search_open);
+        self.request_redraw();
+    }
+
+    pub(crate) fn handle_search_key(&mut self, event: &KeyEvent) {
+        let pk = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let mods = self.modifiers;
+        let binding = shortcut_name(event, mods);
+        if self.action_pressed("search", &binding) {
+            self.toggle_search();
+            return;
+        }
+        if self.action_pressed("palette", &binding) {
+            self.search_open = false;
+            self.open_palette();
+            return;
+        }
+        if mods.control_key() && pk == Some(KeyCode::KeyV) {
+            if let Some(text) = self.clipboard_fetch() {
+                let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !filtered.is_empty() {
+                    self.search_query.push_str(&filtered);
+                    self.recompute_search();
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.toggle_search();
+                return;
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.step_search(!mods.shift_key());
+                return;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if self.search_query.pop().is_some() {
+                    self.recompute_search();
+                }
+                self.request_redraw();
+                return;
+            }
+            _ => {}
+        }
+        if mods.control_key() && pk == Some(KeyCode::KeyF) {
+            self.search_case = !self.search_case;
+            self.recompute_search();
+            self.request_redraw();
+            return;
+        }
+        if mods.alt_key() && pk == Some(KeyCode::KeyR) {
+            self.search_regex = !self.search_regex;
+            self.recompute_search();
+            self.request_redraw();
+            return;
+        }
+        if mods.alt_key() && pk == Some(KeyCode::KeyW) {
+            self.search_whole_word = !self.search_whole_word;
+            self.recompute_search();
+            self.request_redraw();
+            return;
+        }
+        let Some(text) = &event.text else {
+            return;
+        };
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !filtered.is_empty() {
+            self.search_query.push_str(&filtered);
+            self.recompute_search();
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn refresh_palette(&mut self) {
+        if self.palette_rename {
+            self.palette_filtered.clear();
+            self.palette_selected = 0;
+            return;
+        }
+        let needle = self.palette_query.to_lowercase();
+        let lang = self.lang;
+        self.palette_filtered = Self::PALETTE_COMMANDS
+            .iter()
+            .copied()
+            .filter(|cmd| !(cfg!(target_os = "android") && cmd.id == "font_next"))
+            .map(|mut cmd| {
+                if let Some(label) = i18n::palette_label(lang, cmd.id) {
+                    cmd.label = label;
+                }
+                cmd
+            })
+            .filter(|cmd| {
+                needle.is_empty()
+                    || cmd.label.to_lowercase().contains(&needle)
+                    || cmd.id.contains(&needle)
+            })
+            .collect();
+        if self.palette_filtered.is_empty() {
+            self.palette_selected = 0;
+        } else {
+            self.palette_selected = self.palette_selected.min(self.palette_filtered.len() - 1);
+        }
+    }
+
+    pub(crate) fn open_palette(&mut self) {
+        self.palette_open = true;
+        self.palette_rename = false;
+        self.search_open = false;
+        self.pending_paste = None;
+        self.hints_open = false;
+        self.hint_matches.clear();
+        self.hint_filter.clear();
+        self.hint_picked = None;
+        self.list_mode = None;
+        self.list_query.clear();
+        self.list_entries.clear();
+        self.list_selected = 0;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.refresh_palette();
+        #[cfg(target_os = "android")]
+        self.set_soft_keyboard(true);
+        self.request_redraw();
+    }
+
+    pub(crate) fn close_palette(&mut self) {
+        self.palette_open = false;
+        self.palette_rename = false;
+        self.palette_query.clear();
+        #[cfg(target_os = "android")]
+        self.set_soft_keyboard(false);
+        self.request_redraw();
+    }
+
+    pub(crate) fn handle_palette_key(&mut self, event: &KeyEvent) {
+        let pk = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let binding = shortcut_name(event, self.modifiers);
+        if self.action_pressed("palette", &binding) {
+            self.close_palette();
+            return;
+        }
+        if self.action_pressed("search", &binding) {
+            self.close_palette();
+            self.toggle_search();
+            return;
+        }
+        if self.modifiers.control_key() && pk == Some(KeyCode::KeyV) {
+            if let Some(text) = self.clipboard_fetch() {
+                let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !filtered.is_empty() {
+                    self.palette_query.push_str(&filtered);
+                    self.palette_selected = 0;
+                    self.refresh_palette();
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_palette();
+                return;
+            }
+            Key::Named(NamedKey::Enter) => {
+                if self.palette_rename {
+                    let name = std::mem::take(&mut self.palette_query);
+                    self.close_palette();
+                    self.rename_active_tab(Some(&name));
+                    return;
+                }
+                if let Some(cmd) = self.palette_filtered.get(self.palette_selected).copied() {
+                    self.close_palette();
+                    self.execute_palette(cmd.id);
+                }
+                return;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if self.palette_query.pop().is_some() {
+                    self.palette_selected = 0;
+                    self.refresh_palette();
+                }
+                self.request_redraw();
+                return;
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                let n = self.palette_filtered.len();
+                if n > 0 {
+                    self.palette_selected = (self.palette_selected + n - 1) % n;
+                }
+                self.request_redraw();
+                return;
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                let n = self.palette_filtered.len();
+                if n > 0 {
+                    self.palette_selected = (self.palette_selected + 1) % n;
+                }
+                self.request_redraw();
+                return;
+            }
+            _ => {}
+        }
+        if pk == Some(KeyCode::KeyN) && self.modifiers.control_key() {
+            let n = self.palette_filtered.len();
+            if n > 0 {
+                self.palette_selected = (self.palette_selected + 1) % n;
+                self.request_redraw();
+            }
+            return;
+        }
+        if pk == Some(KeyCode::KeyP) && self.modifiers.control_key() {
+            let n = self.palette_filtered.len();
+            if n > 0 {
+                self.palette_selected = (self.palette_selected + n - 1) % n;
+                self.request_redraw();
+            }
+            return;
+        }
+        let Some(text) = &event.text else {
+            return;
+        };
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !filtered.is_empty() {
+            self.palette_query.push_str(&filtered);
+            self.palette_selected = 0;
+            if !self.palette_rename {
+                self.refresh_palette();
+            }
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn open_hints(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let matches = hints::scan_viewport(&tab.terminal);
+        self.palette_open = false;
+        self.palette_rename = false;
+        self.palette_query.clear();
+        self.search_open = false;
+        self.list_mode = None;
+        self.list_entries.clear();
+        self.hint_filter.clear();
+        self.hint_picked = None;
+        self.hint_matches = matches;
+        self.hints_open = !self.hint_matches.is_empty();
+        if self.hints_open {
+            #[cfg(target_os = "android")]
+            self.set_soft_keyboard(false);
+        } else {
+            self.show_toast("No hints on screen", true);
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn close_hints(&mut self) {
+        if !self.hints_open && self.hint_matches.is_empty() && self.hint_filter.is_empty() {
+            return;
+        }
+        self.hints_open = false;
+        self.hint_matches.clear();
+        self.hint_filter.clear();
+        self.hint_picked = None;
+        self.request_redraw();
+    }
+
+    pub(crate) fn refresh_hint_pick(&mut self) {
+        self.hint_picked = hint_pick_for(&self.hint_matches, &self.hint_filter, self.hint_picked);
+    }
+
+    pub(crate) fn hint_target_index(&self) -> Option<usize> {
+        hint_target_for(&self.hint_matches, &self.hint_filter, self.hint_picked)
+    }
+
+    pub(crate) fn select_hint_range(&mut self, index: usize) {
+        let Some(hint) = self.hint_matches.get(index).cloned() else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selection = Some(hint.selection());
+        }
+    }
+
+    pub(crate) fn open_hint(&mut self, index: usize) {
+        let Some(hint) = self.hint_matches.get(index).cloned() else {
+            return;
+        };
+        self.select_hint_range(index);
+        match hint.kind {
+            hints::HintKind::Url | hints::HintKind::Hyperlink => open_url(&hint.value),
+            hints::HintKind::Path
+            | hints::HintKind::Hash
+            | hints::HintKind::Ipv4
+            | hints::HintKind::Ipv6
+            | hints::HintKind::Line => self.paste_text(&hint.value),
+        }
+        self.close_hints();
+    }
+
+    pub(crate) fn copy_hint(&mut self, index: usize) {
+        let Some(hint) = self.hint_matches.get(index).cloned() else {
+            return;
+        };
+        let msg = messages(self.lang);
+        self.select_hint_range(index);
+        if self.clipboard_store(hint.value.clone()) {
+            self.show_toast(msg.copied, false);
+        } else {
+            self.show_toast(msg.copy_failed, true);
+        }
+        self.close_hints();
+    }
+
+    pub(crate) fn paste_hint(&mut self, index: usize) {
+        let Some(hint) = self.hint_matches.get(index).cloned() else {
+            return;
+        };
+        self.select_hint_range(index);
+        self.paste_text(&hint.value);
+        self.close_hints();
+    }
+
+    pub(crate) fn handle_hints_key(&mut self, event: &KeyEvent) {
+        let pk = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let binding = shortcut_name(event, self.modifiers);
+        if self.action_pressed("hints", &binding) {
+            self.close_hints();
+            return;
+        }
+        if self.modifiers.control_key() && pk == Some(KeyCode::KeyV) {
+            if let Some(text) = self.clipboard_fetch() {
+                let filtered: String = text
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .flat_map(char::to_lowercase)
+                    .collect();
+                if !filtered.is_empty() {
+                    self.hint_filter.push_str(&filtered);
+                    self.refresh_hint_pick();
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_hints();
+                return;
+            }
+            Key::Named(NamedKey::Enter) => {
+                if let Some(index) = self.hint_target_index() {
+                    if self.modifiers.shift_key() {
+                        self.copy_hint(index);
+                    } else {
+                        self.open_hint(index);
+                    }
+                }
+                return;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if self.hint_filter.pop().is_some() {
+                    self.refresh_hint_pick();
+                }
+                self.request_redraw();
+                return;
+            }
+            _ => {}
+        }
+        let Some(text) = &event.text else {
+            return;
+        };
+        let filtered: String = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if !filtered.is_empty() {
+            self.hint_filter.push_str(&filtered);
+            self.refresh_hint_pick();
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn open_list(&mut self, mode: ListMode) {
+        self.palette_open = false;
+        self.palette_rename = false;
+        self.palette_query.clear();
+        self.search_open = false;
+        self.hints_open = false;
+        self.hint_matches.clear();
+        self.hint_filter.clear();
+        self.hint_picked = None;
+        self.list_mode = Some(mode);
+        self.list_query.clear();
+        self.list_selected = 0;
+        self.refresh_list_entries();
+        #[cfg(target_os = "android")]
+        self.set_soft_keyboard(true);
+        self.request_redraw();
+    }
+
+    pub(crate) fn close_list(&mut self) {
+        if self.list_mode.is_none() {
+            return;
+        }
+        self.list_mode = None;
+        self.list_query.clear();
+        self.list_entries.clear();
+        self.list_selected = 0;
+        #[cfg(target_os = "android")]
+        self.set_soft_keyboard(false);
+        self.request_redraw();
+    }
+
+    pub(crate) fn refresh_list_entries(&mut self) {
+        let Some(mode) = self.list_mode else {
+            self.list_entries.clear();
+            return;
+        };
+        let (data, ssh_config_hosts) = match mode {
+            ListMode::Snippets => (snippets::load_snippets(), Vec::new()),
+            ListMode::SshHosts => (snippets::load_snippets(), snippets::load_ssh_hosts()),
+            ListMode::Unicode => (snippets::SnippetsFile::default(), Vec::new()),
+        };
+        self.list_entries = list_entries_for(mode, &self.list_query, &data, &ssh_config_hosts);
+        if self.list_entries.is_empty() {
+            self.list_selected = 0;
+        } else {
+            self.list_selected = self.list_selected.min(self.list_entries.len() - 1);
+        }
+    }
+
+    pub(crate) fn handle_list_key(&mut self, event: &KeyEvent) {
+        let pk = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        if self.modifiers.control_key() && pk == Some(KeyCode::KeyV) {
+            if let Some(text) = self.clipboard_fetch() {
+                let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !filtered.is_empty() {
+                    self.list_query.push_str(&filtered);
+                    self.list_selected = 0;
+                    self.refresh_list_entries();
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_list();
+                return;
+            }
+            Key::Named(NamedKey::Enter) => {
+                let index = self.list_selected;
+                let copy = self.modifiers.shift_key()
+                    && self.list_mode == Some(ListMode::Unicode);
+                self.activate_list_item_with(index, copy);
+                return;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if self.list_query.pop().is_some() {
+                    self.list_selected = 0;
+                    self.refresh_list_entries();
+                }
+                self.request_redraw();
+                return;
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                let n = self.list_entries.len();
+                self.list_selected = list_selection_step(self.list_selected, n, -1);
+                self.request_redraw();
+                return;
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                let n = self.list_entries.len();
+                self.list_selected = list_selection_step(self.list_selected, n, 1);
+                self.request_redraw();
+                return;
+            }
+            Key::Named(NamedKey::PageUp) => {
+                let n = self.list_entries.len();
+                if n > 0 {
+                    self.list_selected = self.list_selected.saturating_sub(8);
+                }
+                self.request_redraw();
+                return;
+            }
+            Key::Named(NamedKey::PageDown) => {
+                let n = self.list_entries.len();
+                if n > 0 {
+                    self.list_selected = (self.list_selected + 8).min(n - 1);
+                }
+                self.request_redraw();
+                return;
+            }
+            Key::Named(NamedKey::Home) => {
+                self.list_selected = 0;
+                self.request_redraw();
+                return;
+            }
+            Key::Named(NamedKey::End) => {
+                self.list_selected = self.list_entries.len().saturating_sub(1);
+                self.request_redraw();
+                return;
+            }
+            _ => {}
+        }
+        if pk == Some(KeyCode::KeyU) && self.modifiers.control_key() {
+            self.list_query.clear();
+            self.list_selected = 0;
+            self.refresh_list_entries();
+            self.request_redraw();
+            return;
+        }
+        let Some(text) = &event.text else {
+            return;
+        };
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !filtered.is_empty() {
+            self.list_query.push_str(&filtered);
+            self.list_selected = 0;
+            self.refresh_list_entries();
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn send_command_input(&mut self, text: &str, enter: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let mut bytes = text.as_bytes().to_vec();
+        if enter {
+            bytes.push(b'\r');
+        }
+        self.last_input = Instant::now();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selection = None;
+        }
+        self.send_active(&bytes);
+        self.request_redraw();
+    }
+
+    pub(crate) fn open_ssh_host(&mut self, label: &str, argv: Vec<String>) {
+        let (cols, rows) = new_tab_size(
+            self.tabs
+                .get(self.active)
+                .map(|tab| (tab.terminal.cols, tab.terminal.rows)),
+            self.last_cols,
+            self.last_rows,
+        );
+        let group = self.next_group_id;
+        self.next_group_id += 1;
+        let mut profile = Profile::new(label);
+        profile.command = Some(argv);
+        let Some(index) =
+            self.add_tab_at_profile(None, cols, rows, group, true, Some(&profile))
+        else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.custom_title = Some(label.to_string());
+        }
+        self.save_session();
+        self.request_redraw();
+    }
+
+    pub(crate) fn activate_list_item(&mut self, index: usize) {
+        self.activate_list_item_with(index, false);
+    }
+
+    pub(crate) fn activate_list_item_with(&mut self, index: usize, copy: bool) {
+        let Some(mode) = self.list_mode else {
+            return;
+        };
+        let entry = self
+            .list_entries
+            .get(index)
+            .cloned()
+            .or_else(|| {
+                if mode == ListMode::Unicode && self.list_entries.is_empty() {
+                    unicode_picker::resolve_glyph(&self.list_query).map(|glyph| ListEntry {
+                        label: glyph.clone(),
+                        sub: String::new(),
+                        value: glyph,
+                        auto_enter: false,
+                        argv: None,
+                    })
+                } else {
+                    None
+                }
+            });
+        let Some(entry) = entry else {
+            return;
+        };
+        self.close_list();
+        match list_action(mode, &entry, copy) {
+            ListAction::Send { text, enter } => self.send_command_input(&text, enter),
+            ListAction::Ssh { label, argv } => self.open_ssh_host(&label, argv),
+            ListAction::InsertGlyph(glyph) => self.send_glyph_input(&glyph),
+            ListAction::CopyGlyph(glyph) => self.copy_glyph_input(&glyph),
+        }
+    }
+
+    pub(crate) fn send_glyph_input(&mut self, glyph: &str) {
+        let bytes = unicode_picker::glyph_bytes(glyph);
+        if bytes.is_empty() {
+            return;
+        }
+        self.last_input = Instant::now();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selection = None;
+        }
+        self.send_active(&bytes);
+        self.request_redraw();
+    }
+
+    pub(crate) fn copy_glyph_input(&mut self, glyph: &str) {
+        if glyph.is_empty() {
+            return;
+        }
+        let msg = messages(self.lang);
+        if self.clipboard_store(glyph.to_string()) {
+            self.show_toast(msg.copied, false);
+        } else {
+            self.show_toast(msg.copy_failed, true);
+        }
+    }
+
+    pub(crate) fn export_active_scrollback(&mut self, format: ExportFormat) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let text = export_scrollback(&tab.terminal, format);
+        let ext = match format {
+            ExportFormat::Txt => "txt",
+            ExportFormat::Html => "html",
+        };
+        let stamp = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        let name = format!("darky-export-{stamp}.{ext}");
+        let path = if cfg!(target_os = "android") {
+            darky_core::pty::guest_to_host(&format!("/sdcard/Download/{name}"))
+        } else {
+            let dir = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .map(|home| home.join("Downloads"))
+                .filter(|path| path.is_dir())
+                .unwrap_or_else(std::env::temp_dir);
+            dir.join(name)
+        };
+        if let Some(parent) = path.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                self.show_toast(format!("Export failed: {err}"), true);
+                return;
+            }
+        }
+        match std::fs::write(&path, text.as_bytes()) {
+            Ok(()) => self.show_toast(format!("Exported to {}", path.display()), false),
+            Err(err) => self.show_toast(format!("Export failed: {err}"), true),
+        }
+    }
+
+    pub(crate) fn selection_extras_for(&self) -> Vec<(String, HitAction)> {
+        let mut extras = Vec::new();
+        let Some(tab) = self.tabs.get(self.active) else {
+            return extras;
+        };
+        let Some(selection) = tab.selection else {
+            return extras;
+        };
+        let ((start_row, start_col), (end_row, _)) = selection.normalized();
+        let selected_text = selection_text_for(&tab.terminal, Some(selection));
+        let url = selected_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| looks_like_url(text))
+            .map(str::to_string)
+            .or_else(|| {
+                let view_row = tab.terminal.viewport_row(start_row)?;
+                url_at_view_cell(&tab.terminal, view_row, start_col)
+            })
+            .or_else(|| {
+                let line = tab.terminal.absolute_line(start_row)?;
+                let id = line.cells.get(start_col)?.hyperlink?;
+                tab.terminal.hyperlinks.get(&id).cloned()
+            });
+        if let Some(url) = url {
+            extras.push(("Open URL".to_string(), HitAction::SelectionOpenUrl(url)));
+        }
+        let marks = tab.terminal.shell_marks();
+        if command_output_range(marks, start_row as i64).is_some()
+            || command_output_range(marks, end_row as i64).is_some()
+        {
+            extras.push((
+                "Select Output".to_string(),
+                HitAction::SelectionOutputBlock,
+            ));
+        }
+        #[cfg(target_os = "android")]
+        if selected_text.as_deref().is_some_and(|text| !text.is_empty()) {
+            extras.push(("Share".to_string(), HitAction::SelectionShare));
+        }
+        extras
+    }
+
+    pub(crate) fn select_output_block_for_selection(&mut self) {
+        let range = {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            let Some(selection) = tab.selection else {
+                return;
+            };
+            let ((start_row, _), (end_row, _)) = selection.normalized();
+            let marks = tab.terminal.shell_marks();
+            command_output_range(marks, start_row as i64)
+                .or_else(|| command_output_range(marks, end_row as i64))
+                .or_else(|| last_command_output_range(marks))
+        };
+        let Some((start, end)) = range else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let max_col = tab.terminal.cols.saturating_sub(1);
+        tab.selection = Some(Selection {
+            anchor: (start as usize, 0),
+            head: (end.saturating_sub(1) as usize, max_col),
+            mode: SelectionMode::Linear,
+        });
+        self.request_redraw();
+    }
+
+    pub(crate) fn share_selection(&mut self) {
+        let msg = messages(self.lang);
+        let Some(text) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| self.selection_text(tab))
+        else {
+            self.show_toast(msg.nothing_to_copy, true);
+            return;
+        };
+        #[cfg(target_os = "android")]
+        if crate::android::share_text(&text) {
+            self.show_toast("Shared selection", false);
+            return;
+        }
+        if self.clipboard_store(text) {
+            self.show_toast(msg.copied, false);
+            self.request_redraw();
+        } else {
+            self.show_toast(msg.copy_failed, true);
+        }
+    }
+}

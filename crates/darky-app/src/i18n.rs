@@ -70,6 +70,46 @@ pub struct Msg {
     pub android_guide_dev_options: &'static str,
     pub android_guide_allow_notifications: &'static str,
     pub android_guide_close: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_grant_storage: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_reset_rootfs: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_reset_rootfs_confirm: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_reset_requested: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_setup_title: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_setup_progress: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_setup_hint: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_setup_failed: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_setup_retry: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rc_section: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rc_hint: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rc_token_hint: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rc_disabled: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rc_enable: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rc_copy: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rc_regenerate: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rc_disable: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rc_copied: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rc_enabled: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_rc_failed: &'static str,
     pub typography: &'static str,
     pub font_size: &'static str,
     pub line_height: &'static str,
@@ -165,6 +205,26 @@ static EN: Msg = Msg {
     android_guide_dev_options: "Open developer options",
     android_guide_allow_notifications: "Allow notifications",
     android_guide_close: "Close",
+    android_grant_storage: "Grant storage access",
+    android_reset_rootfs: "Reset Linux rootfs",
+    android_reset_rootfs_confirm: "Tap again to erase Linux rootfs",
+    android_reset_requested: "Linux rootfs will be reinstalled on next launch",
+    android_setup_title: "Setting up Linux",
+    android_setup_progress: "Extracting the Debian root filesystem…",
+    android_setup_hint: "This runs only once. Darky opens your terminal as soon as setup finishes.",
+    android_setup_failed: "Linux setup failed",
+    android_setup_retry: "Retry",
+    android_rc_section: "Remote control",
+    android_rc_hint: "Allow ADB and automation apps to run commands in Darky with a secret token.",
+    android_rc_token_hint: "Send RUN_COMMAND intents with this token; regenerate it if it leaks.",
+    android_rc_disabled: "Remote control is off",
+    android_rc_enable: "Enable remote control",
+    android_rc_copy: "Copy token",
+    android_rc_regenerate: "Regenerate token",
+    android_rc_disable: "Disable",
+    android_rc_copied: "Token copied to clipboard",
+    android_rc_enabled: "Remote control enabled. Copy the token below.",
+    android_rc_failed: "Could not update remote control",
     typography: "Typography",
     font_size: "Font size",
     line_height: "Line height",
@@ -260,6 +320,26 @@ static FA: Msg = Msg {
     android_guide_dev_options: "باز کردن گزینه‌های توسعه‌دهنده",
     android_guide_allow_notifications: "مجاز کردن اعلان‌ها",
     android_guide_close: "بستن",
+    android_grant_storage: "اعطای دسترسی حافظه",
+    android_reset_rootfs: "بازنشانی روت‌اف‌اس لینوکس",
+    android_reset_rootfs_confirm: "دوباره بزنید تا روت‌اف‌اس لینوکس پاک شود",
+    android_reset_requested: "روت‌اف‌اس لینوکس در اجرای بعدی دوباره نصب می‌شود",
+    android_setup_title: "راه‌اندازی لینوکس",
+    android_setup_progress: "در حال استخراج فایل‌سیستم پایهٔ دبیان…",
+    android_setup_hint: "این کار فقط یک‌بار انجام می‌شود. ترمینال پس از پایان راه‌اندازی باز می‌شود.",
+    android_setup_failed: "راه‌اندازی لینوکس ناموفق بود",
+    android_setup_retry: "تلاش دوباره",
+    android_rc_section: "کنترل از راه دور",
+    android_rc_hint: "اجازه دادن به ADB و برنامه‌های خودکار برای اجرای دستور در Darky با یک توکن مخفی.",
+    android_rc_token_hint: "Intentهای RUN_COMMAND را با این توکن بفرستید؛ اگر لو رفت دوباره تولید کنید.",
+    android_rc_disabled: "کنترل از راه دور خاموش است",
+    android_rc_enable: "فعال‌سازی کنترل از راه دور",
+    android_rc_copy: "کپی توکن",
+    android_rc_regenerate: "تولید دوبارهٔ توکن",
+    android_rc_disable: "غیرفعال‌سازی",
+    android_rc_copied: "توکن در کلیپ‌بورد کپی شد",
+    android_rc_enabled: "کنترل از راه دور فعال شد. توکن زیر را کپی کنید.",
+    android_rc_failed: "به‌روزرسانی کنترل از راه دور ممکن نشد",
     typography: "فونت",
     font_size: "اندازهٔ فونت",
     line_height: "ارتفاع خط",

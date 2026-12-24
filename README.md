@@ -7,25 +7,43 @@
 <p align="center">
   Independent Android port of the Darky terminal emulator — a native Rust
   wgpu/glyphon renderer, a Kitty-parity VT emulator and a bundled Debian 13
-  (trixie) userland running through proot. No Gradle, no Java/Kotlin app code.
+  (trixie) userland running through proot, with a thin manually compiled Java
+  bootstrap layer. No Gradle and no Kotlin.
 </p>
 
 ## What is this?
 
 Darky for Android reuses Darky's Rust emulator, renderer and application code.
-The APK contains no Java/Kotlin application code and needs no Gradle:
-`android-activity` loads `libdarky_app.so` through
-`android.app.NativeActivity`. Unlike a bare `/system/bin/sh` shell, the app
-boots a bundled **Debian 13 (trixie)** minimal userland through proot: on first
-launch it extracts the official Debian root filesystem and guest runtime assets
-from APK assets into the app sandbox, while the pinned proot binary, its loader
-and `libtalloc` are packaged as native libraries in Android's
-`nativeLibraryDir`. It then runs a login shell inside proot with `--root-id`
-(fake root, no root/chroot/su required). Guest paths follow the Debian FHS:
-`$HOME` is `/root`, binaries come from
+The APK has no Gradle project and no Kotlin. A small Java layer (four classes
+under `packaging/android/src/dev/darky/darky/`, compiled directly with
+`javac -source 8 -target 8` and `d8`) provides the `NativeActivity` host
+(`DarkyActivity`), the foreground session service and wake lock
+(`DarkyService`), notification channels/builders (`DarkyNotifications`), and a
+minimal read-only share provider (`DarkyClipboardProvider`). The native
+`libdarky_app.so` loaded by the Activity contains the terminal emulator,
+renderer, UI and Android platform glue.
+
+Unlike a bare `/system/bin/sh` shell, the app boots a bundled **Debian 13
+(trixie)** minimal userland through proot: on first launch it extracts the
+official Debian root filesystem from `assets/android/<abi>/rootfs.zip` and the
+guest helper/notices from `runtime.zip` into the app sandbox. The pinned proot
+binary, its loader and `libtalloc` ship as Android native libraries under
+`lib/<abi>/` (`libdarky_proot.so`, `libdarky_proot_loader.so`,
+`libtalloc.so.2`) and are unpacked into `nativeLibraryDir` because the APK uses
+`extractNativeLibs="true"`. A login shell then runs inside proot with
+`--root-id` (fake root; no root/chroot/su required), `--link2symlink` and
+`--kill-on-exit`. Guest paths follow the Debian FHS: `$HOME` is `/root`,
+binaries come from
 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, apps live in
-`/run/darky`, cache in `/var/cache/darky`, and Android shared storage is
-mounted at `/sdcard`.
+`/run/darky`, cache in `/var/cache/darky`, and Android shared storage is bound
+at `/sdcard`.
+
+A valid existing Debian rootfs is preserved across app updates: only the host
+runtime, helper and Darky-managed guest config/hooks are refreshed. Extracting
+`rootfs.zip` again requires a fresh install or the explicit two-step **Reset
+Linux rootfs** action in Settings. Tabs start in `/root` unless Android shared
+storage access is granted, in which case they start in `/sdcard`; the Settings
+guide and `darky setup-storage` open the permission flow.
 
 This project is maintained separately from the Linux desktop edition at
 [`amirx011/Darky`](https://github.com/amirx011/Darky).
@@ -34,17 +52,20 @@ This project is maintained separately from the Linux desktop edition at
 
 - Rust Android targets, for example `rustup target add aarch64-linux-android`
   (add `x86_64-linux-android` for the emulator)
-- Android SDK with `platform-tools`, `build-tools` (`aapt2`, `zipalign`,
-  `apksigner`) and a platform `android.jar`
-- Android NDK (the NDK `clang` wrappers are used directly as linker and C
-  compiler). Set `ANDROID_HOME`/`ANDROID_SDK_ROOT` if the SDK is not at
+- Android SDK with `platform-tools`, `build-tools` (`aapt2`, `d8`,
+  `zipalign`, `apksigner`) and a platform `android.jar`
+- Android NDK (the NDK `clang` wrappers are used directly as linkers and C
+  compilers). Set `ANDROID_HOME`/`ANDROID_SDK_ROOT` if the SDK is not at
   `~/Android/Sdk`.
+- JDK 17 (or a JDK with `javac` and `jar`) to compile the Java layer to Java 8
+  bytecode before `d8` dexes it
 - `python3` (standard library only) for asset staging
-- Host `proot` and (for `arm64`) `qemu-user-static` to install base Debian
-  packages when the cache is cold, or a prepared `$DARKY_ANDROID_CACHE`
-  (default `~/.cache/darky/android`); `make`, `curl` and `tar` are used when
-  the pinned proot/talloc runtime sources must be built. `podman` is required
-  only when the cached Debian base image is missing.
+- Host `make`, C compiler, `curl` and `tar` (plus `patch`/`file`) to build the
+  pinned host proot/talloc runtime sources when the cache is cold, or a
+  prepared `$DARKY_ANDROID_CACHE` (default `~/.cache/darky/android`).
+  `qemu-aarch64-static` (or `DARKY_QEMU_AARCH64`) is required when adding
+  packages to a cold arm64 Debian base, and `podman` is required only when the
+  cached Debian base image is missing.
 
 ## Build and install
 
@@ -68,41 +89,52 @@ Installing an APK from the phone's file manager/browser may still show Google
 Play Protect's unknown-developer / sideload trust prompt for locally signed
 builds; that is a sideloading trust prompt, not a packaging defect. The
 Android 16 "built for an older version of Android" warning is avoided because
-the APK targets API 30. Use `scripts/install-android.sh` (or `adb install -r`)
-for local/hobby builds, and remove an older debug-signed install first if adb
-reports a signature mismatch (`adb uninstall dev.darky.darky`). Public sideload
-distribution on Android devices with Play Protect may additionally require
-Google's developer/package verification or Play Store distribution.
+the APK targets API 30 (`minSdk 26`, `targetSdk 30`). Use
+`scripts/install-android.sh` (or `adb install -r`) for local/hobby builds, and
+remove an older debug-signed install first if adb reports a signature mismatch
+(`adb uninstall dev.darky.darky`). Public sideload distribution on Android
+devices with Play Protect may additionally require Google's developer/package
+verification or Play Store distribution.
 
 Supported Android ABIs are `aarch64` (`arm64-v8a`) and `x86_64` (`x86_64`);
 32-bit ABIs are rejected because the bundled Debian runtime covers only those
-two. The script compiles each selected ABI, stages the Debian rootfs, proot
-runtime and helper with `scripts/android-rootfs.py`, packages resources with
-`aapt2`, stores native libraries and guest archives uncompressed
-(`ZIP_STORED`) and page-aligned, aligns with `zipalign` and signs with the
-debug keystore by default. The APK uses `extractNativeLibs="true"` so proot,
-its loader and `libtalloc` are unpacked into `nativeLibraryDir` and can be
-executed with targetSdk 30+ (Android 10+ blocks executing app-data files).
-`scripts/android-rootfs.py --offline` uses only
-verified cached artifacts and never touches the network. The pinned upstream
-runtime can also be rebuilt directly with `scripts/build-android-runtime.sh`
-(proot, talloc, libandroid-shmem) and `scripts/build-android-helper.sh`
-(static guest helper). For a release keystore set `DARKY_ANDROID_KEYSTORE`,
+two. The build script compiles each selected ABI, stages the Debian rootfs,
+guest runtime and helper with `scripts/android-rootfs.py` (with verified or
+offline cached artifacts), compiles the Java sources and dexes them with
+`d8`, packages resources with `aapt2`, stores native libraries and guest
+archives uncompressed (`ZIP_STORED`) and page-aligned, aligns with
+`zipalign -P 16 4` and signs the result. Every native ELF placed in `lib/<abi>/`
+is checked for 16 KB-compatible `PT_LOAD` alignment (at least `0x4000`),
+including `libdarky_app.so`, `libdarky_proot.so`, `libdarky_proot_loader.so`
+and `libtalloc.so.2`. The APK uses `extractNativeLibs="true"` so proot, its
+loader and `libtalloc` are unpacked into `nativeLibraryDir` and can be executed
+with targetSdk 30+ (Android 10+ blocks executing app-data files).
+`scripts/android-rootfs.py --offline` uses only verified cached artifacts and
+never touches the network.
+
+The runtime archive (`runtime.zip`) contains only the static guest helper
+(`bin/darky-helper`), `THIRD_PARTY_NOTICES.txt` and `artifacts.txt`; the native
+host binaries are packaged separately in `lib/<abi>/`. At runtime the helper is
+installed as `/usr/local/bin/darky` with nine command symlinks
+(`darky-open-url`, `darky-clipboard-get`, `darky-clipboard-set`,
+`darky-setup-storage`, `darky-wake-lock`, `darky-wake-unlock`, `darky-rc`,
+`darky-share`, `darky-pick-file`). The pinned upstream runtime can be rebuilt
+directly with `scripts/build-android-runtime.sh` (proot 5.4.0 with the Android
+seccomp compatibility patch, and talloc 2.4.3) and
+`scripts/build-android-helper.sh` (static guest helper).
+
+For a release keystore set `DARKY_ANDROID_KEYSTORE`,
 `DARKY_ANDROID_KEY_ALIAS`, `DARKY_ANDROID_KEYSTORE_PASS` and optionally
 `DARKY_ANDROID_KEY_PASS`. `--release` fails when the keystore is missing unless
 `--allow-debug-sign` is passed explicitly for a local test build. Tagged
 releases publish signed APKs for `arm64-v8a` and `x86_64`
 (`darky-android-<version>-<abi>.apk`); the workflow decodes the
 `DARKY_ANDROID_KEYSTORE_BASE64` repository secret and refuses tagged releases
-without it. Manual `workflow_dispatch` runs can set `allow_debug_sign` for debug-signed test
-builds, and `publish_release` to create a GitHub Release for `v<VERSION>` from
-the built APKs (debug-signed when the keystore secret is absent). The `CI`
-workflow runs workspace tests, clippy, script/helper syntax checks, Android
-target checks and Java compilation on pushes and pull requests.
-
-The APK targets API 30, the minimum target that avoids Android 16's
-deprecated-target-SDK install warning, while `requestLegacyExternalStorage`
-keeps older Android storage behaviour compatible.
+without it. Manual `workflow_dispatch` runs can set `allow_debug_sign` for
+debug-signed test builds, and `publish_release` to create a GitHub Release for
+`v<VERSION>` from the built APKs (debug-signed when the keystore secret is
+absent). The `CI` workflow runs workspace tests, clippy, script/helper syntax
+checks, Android target checks and Java compilation on pushes and pull requests.
 
 ## Controls
 
@@ -120,59 +152,77 @@ screen inside the system bars and IME insets:
   terminal session stays alive.
 - Drag vertically to scroll scrollback, drag horizontally to select text,
   double/triple tap to select a word or line, or **long-press** a word and drag
-  the selection handles. A floating **Copy** / **Select all** toolbar appears
-  with the selection. `Copy` and `Paste` use the Android system clipboard and
-  show a toast for success, empty selection and clipboard errors.
+  the selection handles. A floating **Copy** / **Paste** / **Select all**
+  toolbar appears with the selection. `Copy` and `Paste` use the Android
+  system clipboard marshalled onto the UI thread and show a toast for success,
+  empty selection and clipboard errors. Hardware keyboards can also use
+  `Ctrl+Shift+C`/`Ctrl+Shift+V` (configurable) or `Ctrl+Insert`/`Shift+Insert`.
 - The settings panel is an edge card over the terminal and scrolls with a
   vertical drag; all controls respect display cutouts, status/navigation bars
-  and the soft keyboard.
-- The command palette contains 22 actions (the desktop `font_next` action is
-  hidden on Android). The font-family selector is hidden because Android uses
-  its bundled JetBrains Mono and Vazirmatn faces.
+  and the soft keyboard. On Android it includes a storage/background survival
+  guide with **Grant storage access**, a two-step **Reset Linux rootfs**
+  confirmation, and a **Remote control** card to enable, copy, regenerate or
+  disable the ADB `RUN_COMMAND` Intent token.
+- First-launch guest setup shows a progress modal; if extraction fails it
+  shows the error and a **Retry** button.
+- The command palette contains 49 actions on desktop; Android filters out only
+  the desktop `font_next` (next font family) action. The font-family selector
+  is hidden because Android uses its bundled JetBrains Mono and Vazirmatn
+  faces.
 - Shell installs inside the guest run `apt-get` (no host `pkexec`/`sudo`);
   Starship downloads use the guest's `curl`, `tar` and `sha256sum`.
 
 ## Architecture
 
-See [`DESIGN.md`](DESIGN.md) for the Android port architecture: NativeActivity
-loading, GL backend selection, bundled fonts, system bar/IME insets, touch and
-selection model, JNI clipboard, Debian guest extraction and bind mounts,
-guest helper protocol, storage access and packaging.
+See [`DESIGN.md`](DESIGN.md) for the Android port architecture: the thin Java
+layer and NativeActivity loading, GL backend selection, bundled fonts and
+bounded lazy system fallback loading, renderer caches/direct rendering, system
+bar/IME insets, touch and selection model, main-thread-safe JNI clipboard,
+event-driven lifecycle callbacks, Debian guest extraction/update policy and
+bind mounts, the `DKY1` guest helper protocol and remote-control Intents,
+storage access policy, and packaging/alignment.
 
 ## Project layout
 
 ```
 crates/
-├── darky-app/       # NativeActivity entry (`src/android.rs`), Rust app state, UI
+├── darky-app/       # NativeActivity app: lib.rs + app/, ui/, android/ modules
+│   └── src/
+│       ├── app/     # event loop, tabs, PTY, input, selection, settings, ...
+│       ├── android/ # bootstrap, helper server, JNI bridge, lifecycle, storage
+│       ├── ui/      # toolbar, terminal view, overlays, settings card
+│       └── ...      # helper_proto, rc, i18n, integrations, appearance, ...
 ├── darky-core/      # PTY, guest environment/proot launch and host paths
-├── darky-term/      # VT/Kitty terminal emulator core
+├── darky-term/      # VT/Kitty emulator core (terminal/ parser submodules)
 └── darky-render/    # wgpu/glyphon renderer, bundled fonts and GLES support
 assets/
 ├── fonts/           # embedded Android fonts (JetBrains Mono, Vazirmatn) + OFL licences
 ├── icons/           # launcher and notification icon PNGs
 └── presets.json     # themes and defaults
 packaging/
-├── android/         # NativeActivity manifest, theme, icons, resources
-├── android-helper/  # static C guest helper protocol client
-└── android-runtime/ # libandroid-shmem shim, NOTICE and upstream patches
+├── android/         # manifest, resources and 4 Java classes (compiled with javac)
+├── android-helper/  # static C guest helper and DKY1 protocol client
+└── android-runtime/ # NOTICE.txt and proot Android seccomp patch
 scripts/
 ├── build-android.sh          # cross-build + package + sign Android APK
 ├── build-android-release.sh  # stripped release build wrapper (no debug info)
 ├── install-android.sh        # verify and install the newest APK over adb
-├── build-android-runtime.sh  # cross-build pinned proot/talloc/shmem runtime
+├── build-android-runtime.sh  # cross-build pinned proot/talloc runtime
 ├── build-android-helper.sh   # cross-build static guest `darky` helper
 └── android-rootfs.py         # Debian 13 rootfs + runtime/helper asset builder
 legacy/
-└── starship.toml              # bundled Starship config template
+├── starship.toml              # bundled Starship config template
+└── fastfetch.jsonc            # bundled fastfetch config template
 vendor/glyphon/                # patched glyphon 0.12 (GLES-safe WGSL)
 ```
 
 ## Third-party notices and licensing
 
-The bundled Debian root filesystem, proot (GPL-2.0-or-later), talloc
-(LGPL-3.0-or-later) and libandroid-shmem (BSD-3-Clause) remain separate
-third-party works; Darky's Rust source stays MIT. Full attribution, exact
-upstream source URLs/checksums and source offers are in
+The bundled Debian root filesystem, proot 5.4.0 (GPL-2.0-or-later, with the
+Android seccomp compatibility patch in
+`packaging/android-runtime/patches/`) and talloc 2.4.3 (LGPL-3.0-or-later)
+remain separate third-party works; Darky's Rust source and Java glue stay MIT.
+Full attribution, exact upstream source URLs/checksums and source offers are in
 [`packaging/android-runtime/NOTICE.txt`](packaging/android-runtime/NOTICE.txt)
 and inside the runtime archive under `share/doc/darky-android/`
 (`THIRD_PARTY_NOTICES.txt` and `artifacts.txt`).

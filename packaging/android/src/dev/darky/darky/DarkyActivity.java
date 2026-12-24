@@ -2,19 +2,27 @@ package dev.darky.darky;
 
 import android.app.NativeActivity;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.database.Cursor;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.view.PointerIcon;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -22,6 +30,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Thin native-activity shell that hosts the Rust app and bridges to the service. */
 public class DarkyActivity extends NativeActivity {
@@ -46,11 +59,19 @@ public class DarkyActivity extends NativeActivity {
     private static final String PREF_RC_ENABLED = "rc_intent_enabled";
     private static final String PREF_RC_TOKEN = "rc_intent_token";
     private boolean notificationPermissionRequested;
-    private String pickDestinationDir;
+    private volatile String pickDestinationDir;
+    private final AtomicBoolean pickerActive = new AtomicBoolean(false);
+    private final ExecutorService pickExecutor = Executors.newSingleThreadExecutor();
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     private native void nativeOnNotificationClicked(String id);
     private native void nativeOnFilePicked(String name);
     private native void nativeOnRcIntent(String command);
+    private native void nativeOnStorageStateChanged();
+    private native void nativeOnNetworkChanged();
+    private native void nativeOnUiModeChanged(int uiMode);
+    private native void nativeOnExitRequested();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -61,8 +82,104 @@ public class DarkyActivity extends NativeActivity {
         }
         super.onCreate(savedInstanceState);
         requestNotificationPermissionIfNeeded();
+        registerNetworkCallback();
         handleNotificationIntent(intent);
         handleRcIntent(intent);
+    }
+
+    private void registerNetworkCallback() {
+        if (networkCallback != null) {
+            return;
+        }
+        try {
+            connectivityManager =
+                    (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) {
+                return;
+            }
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    notifyNetworkChanged();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    notifyNetworkChanged();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(
+                        Network network, NetworkCapabilities capabilities) {
+                    notifyNetworkChanged();
+                }
+
+                @Override
+                public void onLinkPropertiesChanged(
+                        Network network, android.net.LinkProperties linkProperties) {
+                    notifyNetworkChanged();
+                }
+            };
+            NetworkRequest request = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build();
+            connectivityManager.registerNetworkCallback(request, networkCallback);
+        } catch (RuntimeException ignored) {
+            networkCallback = null;
+        }
+    }
+
+    private void notifyNetworkChanged() {
+        try {
+            nativeOnNetworkChanged();
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library is not loaded yet.
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        try {
+            nativeOnStorageStateChanged();
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library is not loaded yet.
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        int uiMode = newConfig != null ? newConfig.uiMode : 0;
+        try {
+            nativeOnUiModeChanged(uiMode);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library is not loaded yet.
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(
+            int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        try {
+            nativeOnStorageStateChanged();
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library is not loaded yet.
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (networkCallback != null && connectivityManager != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (RuntimeException ignored) {
+                // Callback was already unregistered by the framework.
+            }
+            networkCallback = null;
+        }
+        super.onDestroy();
     }
 
     @Override
@@ -421,6 +538,10 @@ public class DarkyActivity extends NativeActivity {
 
     /** Called from Rust through JNI to pick a file via ACTION_OPEN_DOCUMENT. */
     public void pickFile(final String destinationDir) {
+        if (!pickerActive.compareAndSet(false, true)) {
+            notifyPickResult(null);
+            return;
+        }
         pickDestinationDir = destinationDir;
         runOnUiThread(new Runnable() {
             @Override
@@ -432,7 +553,7 @@ public class DarkyActivity extends NativeActivity {
                     startActivityForResult(intent, REQUEST_PICK_FILE);
                 } catch (RuntimeException err) {
                     pickDestinationDir = null;
-                    notifyPickResult(null);
+                    completePick(null);
                 }
             }
         });
@@ -446,25 +567,48 @@ public class DarkyActivity extends NativeActivity {
         }
     }
 
+    private void completePick(String name) {
+        pickerActive.set(false);
+        notifyPickResult(name);
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQUEST_PICK_FILE) {
             return;
         }
-        String destination = pickDestinationDir;
+        final String destination = pickDestinationDir;
         pickDestinationDir = null;
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
-            notifyPickResult(null);
+            completePick(null);
             return;
         }
-        Uri uri = data.getData();
+        final Uri uri = data.getData();
+        try {
+            Toast.makeText(getApplicationContext(), "Importing file…", Toast.LENGTH_SHORT).show();
+        } catch (RuntimeException ignored) {
+            // Toast can fail if the activity is already finishing.
+        }
+        try {
+            pickExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    String imported = copyPickedFile(uri, destination);
+                    completePick(imported);
+                }
+            });
+        } catch (RuntimeException err) {
+            completePick(null);
+        }
+    }
+
+    private String copyPickedFile(Uri uri, String destination) {
         File dir = destination != null && !destination.isEmpty()
                 ? new File(destination)
                 : new File(getFilesDir(), "tmp/picked");
         if (!dir.isDirectory() && !dir.mkdirs()) {
-            notifyPickResult(null);
-            return;
+            return null;
         }
         String baseName = displayNameFor(uri);
         File target = new File(dir, baseName);
@@ -474,7 +618,7 @@ public class DarkyActivity extends NativeActivity {
             counter++;
         }
         File temp = new File(dir, "." + target.getName() + ".part");
-        try (InputStream in = getContentResolver().openInputStream(uri);
+        try (InputStream in = getApplicationContext().getContentResolver().openInputStream(uri);
                 FileOutputStream out = new FileOutputStream(temp)) {
             if (in == null) {
                 throw new IOException("input stream unavailable");
@@ -489,15 +633,26 @@ public class DarkyActivity extends NativeActivity {
             out.getFD().sync();
         } catch (IOException | RuntimeException err) {
             temp.delete();
-            notifyPickResult(null);
-            return;
+            return null;
         }
         if (!temp.renameTo(target)) {
             temp.delete();
-            notifyPickResult(null);
-            return;
+            return null;
         }
-        notifyPickResult(target.getName());
+        return target.getName();
+    }
+
+    /** Called from Rust through JNI to display the Intent bridge state. */
+    public boolean isRcIntentEnabled() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        return prefs.getBoolean(PREF_RC_ENABLED, false);
+    }
+
+    /** Called from Rust through JNI to display the current Intent bridge token. */
+    public String getRcIntentToken() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String token = prefs.getString(PREF_RC_TOKEN, "");
+        return token != null ? token : "";
     }
 
     /** Called from Rust through JNI to opt the RUN_COMMAND bridge in or out. */
@@ -513,31 +668,149 @@ public class DarkyActivity extends NativeActivity {
         editor.apply();
     }
 
+    private interface MainThreadTask<T> {
+        T run();
+    }
+
+    /**
+     * Run a short clipboard operation on the Android UI thread. Framework
+     * services such as ClipboardManager live behind the main looper; calling
+     * them from a native helper thread can throw on some ROMs.
+     */
+    private <T> T runOnMainThreadSync(final MainThreadTask<T> task, final T fallback) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                return task.run();
+            } catch (RuntimeException err) {
+                return fallback;
+            }
+        }
+        final Object[] result = new Object[1];
+        final CountDownLatch latch = new CountDownLatch(1);
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    result[0] = task.run();
+                } catch (RuntimeException ignored) {
+                    // Keep the fallback result.
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            if (!latch.await(2, TimeUnit.SECONDS)) {
+                return fallback;
+            }
+        } catch (InterruptedException err) {
+            Thread.currentThread().interrupt();
+            return fallback;
+        }
+        @SuppressWarnings("unchecked")
+        T value = (T) result[0];
+        return value != null ? value : fallback;
+    }
+
+    private ClipboardManager clipboardManager() {
+        return (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+    }
+
+    /** Called from Rust through JNI. Safely writes plain text from any thread. */
+    public boolean clipboardStoreText(final String text) {
+        if (text == null) {
+            return false;
+        }
+        Boolean stored = runOnMainThreadSync(new MainThreadTask<Boolean>() {
+            @Override
+            public Boolean run() {
+                try {
+                    ClipboardManager manager = clipboardManager();
+                    if (manager == null) {
+                        return Boolean.FALSE;
+                    }
+                    manager.setPrimaryClip(ClipData.newPlainText("Darky", text));
+                    return Boolean.TRUE;
+                } catch (RuntimeException err) {
+                    return Boolean.FALSE;
+                }
+            }
+        }, Boolean.FALSE);
+        return Boolean.TRUE.equals(stored);
+    }
+
+    /** Called from Rust through JNI. Safely reads clipboard text from any thread. */
+    public String clipboardLoadText() {
+        return runOnMainThreadSync(new MainThreadTask<String>() {
+            @Override
+            public String run() {
+                try {
+                    ClipboardManager manager = clipboardManager();
+                    if (manager == null) {
+                        return null;
+                    }
+                    ClipData clip = manager.getPrimaryClip();
+                    if (clip == null) {
+                        return null;
+                    }
+                    int count = clip.getItemCount();
+                    for (int i = 0; i < count; i++) {
+                        ClipData.Item item = clip.getItemAt(i);
+                        if (item == null) {
+                            continue;
+                        }
+                        CharSequence text = item.getText();
+                        if (text == null) {
+                            try {
+                                text = item.coerceToText(DarkyActivity.this);
+                            } catch (RuntimeException ignored) {
+                                // Fall through to the next item.
+                            }
+                        }
+                        if (text != null) {
+                            return text.toString();
+                        }
+                    }
+                } catch (RuntimeException ignored) {
+                    // Android 10+ can deny reads while the app is unfocused.
+                }
+                return null;
+            }
+        }, null);
+    }
+
     /** Called from Rust through JNI for Kitty OSC 5522 image/png writes. */
-    public void clipboardStoreImage(byte[] png) {
+    public void clipboardStoreImage(final byte[] png) {
         if (png == null || png.length == 0) {
             return;
         }
-        try {
-            java.io.File file = new java.io.File(getCacheDir(), DarkyClipboardProvider.FILE_NAME);
-            try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
-                out.write(png);
+        runOnMainThreadSync(new MainThreadTask<Boolean>() {
+            @Override
+            public Boolean run() {
+                try {
+                    java.io.File file = new java.io.File(
+                            getCacheDir(), DarkyClipboardProvider.FILE_NAME);
+                    try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+                        out.write(png);
+                    }
+                    android.net.Uri uri = new android.net.Uri.Builder()
+                            .scheme("content")
+                            .authority(DarkyClipboardProvider.AUTHORITY)
+                            .appendPath(DarkyClipboardProvider.FILE_NAME)
+                            .build();
+                    ClipData clip = ClipData.newUri(
+                            getContentResolver(), "Darky image", uri);
+                    ClipboardManager manager = clipboardManager();
+                    if (manager != null) {
+                        manager.setPrimaryClip(clip);
+                        return Boolean.TRUE;
+                    }
+                } catch (java.io.IOException | RuntimeException ignored) {
+                    // Cache is unavailable or unwritable; keep the previous clipboard.
+                }
+                return Boolean.FALSE;
             }
-            android.net.Uri uri = new android.net.Uri.Builder()
-                    .scheme("content")
-                    .authority(DarkyClipboardProvider.AUTHORITY)
-                    .appendPath(DarkyClipboardProvider.FILE_NAME)
-                    .build();
-            android.content.ClipData clip = android.content.ClipData.newUri(
-                    getContentResolver(), "Darky image", uri);
-            android.content.ClipboardManager manager =
-                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-            if (manager != null) {
-                manager.setPrimaryClip(clip);
-            }
-        } catch (java.io.IOException ignored) {
-            // Cache is unavailable or unwritable; keep the previous clipboard.
-        }
+        }, Boolean.FALSE);
     }
 
     /** Called from Rust through JNI (on the Java main thread). */
@@ -577,8 +850,27 @@ public class DarkyActivity extends NativeActivity {
     }
 
     private void exitSession() {
+        boolean notified = false;
+        try {
+            nativeOnExitRequested();
+            notified = true;
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library not loaded; stop the service and kill directly.
+        }
         stopService(new Intent(this, DarkyService.class));
         finishAndRemoveTask();
-        android.os.Process.killProcess(android.os.Process.myPid());
+        if (!notified) {
+            android.os.Process.killProcess(android.os.Process.myPid());
+            return;
+        }
+        // Rust saves the session and closes PTYs with a short timeout (~500ms)
+        // before exiting; this fallback guarantees process termination if the
+        // event loop is no longer running.
+        new android.os.Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                android.os.Process.killProcess(android.os.Process.myPid());
+            }
+        }, 1200);
     }
 }

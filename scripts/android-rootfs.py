@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Build the bundled Debian 13 guest rootfs and proot runtime assets.
+"""Build the bundled Debian 13 guest rootfs and Android runtime assets.
 
-Darky embeds an official Debian 13 (trixie) minimal root filesystem and a
-host-side runtime (proot, talloc and a vendored shared-memory shim). Both
-base image and source archives are pinned by digest/checksum so builds are
-reproducible and license obligations stay auditable.
+Darky embeds an official Debian 13 (trixie) minimal root filesystem plus a
+host-side runtime built from pinned sources: proot 5.4.0 with the Android
+seccomp compatibility patch and talloc 2.4.3. The base image digest and source
+archives are pinned by checksum so builds are reproducible and license
+obligations stay auditable.
 
 The script stages per-ABI APK assets:
 
-    <out>/<abi>/rootfs.zip
-    <out>/<abi>/runtime.zip
-    <out>/<abi>/version
+    <out>/<abi>/rootfs.zip   # Debian rootfs plus Darky config/hooks
+    <out>/<abi>/runtime.zip  # static guest helper plus notices/artifacts
+    <out>/<abi>/version      # rootfs/runtime revisions and archive digests
+    <out>/<abi>/native/      # proot, loader and libtalloc for lib/<abi>/
 
-Only aarch64 and x86_64 are supported. Downloads and all base/runtime build
-outputs are cached under DARKY_ANDROID_CACHE (default
+Only aarch64 and x86_64 are supported. Downloads and all base, runtime and
+helper build outputs are cached under DARKY_ANDROID_CACHE (default
 ~/.cache/darky/android). With --offline the script never touches the network
-or invokes package/source downloads; it only uses verified cached artifacts.
+or invokes package/source downloads; it only uses verified cached artifacts
+and failures are reported instead of being fetched.
 """
 
 from __future__ import annotations
@@ -46,8 +49,8 @@ BASE_IMAGE = (
     "docker.io/library/debian@"
     "sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747"
 )
-ROOTFS_FORMAT_REVISION = 2
-RUNTIME_REVISION = 8
+ROOTFS_FORMAT_REVISION = 4
+RUNTIME_REVISION = 11
 HELPER_REVISION = 2
 # The host-side proot used to prepare a freshly exported Debian base is built
 # from the same pinned sources as the Android runtime. Ubuntu 24.04's proot
@@ -141,46 +144,104 @@ DPKG_HOOK_SH = r"""#!/bin/sh
 zshrc=/etc/zsh/zshrc
 hook_dir=/etc/zsh/zshrc.d
 hook="$hook_dir/00-darky-osc7.zsh"
-if [ -f "$zshrc" ] && ! grep -q 'Darky shell integration' "$zshrc"; then
-  {
-    printf '\n# Darky shell integration: 00-darky-osc7.zsh\n'
-    printf 'for __darky_hook in /etc/zsh/zshrc.d/*.zsh; do\n'
-    printf '  [ -r "$__darky_hook" ] && source "$__darky_hook"\n'
-    printf 'done\n'
-    printf 'unset __darky_hook\n'
-  } >>"$zshrc"
+if [ -f "$zshrc" ]; then
+  if grep -Fq 'for __darky_hook in /etc/zsh/zshrc.d/*.zsh; do' "$zshrc"; then
+    sed 's|for __darky_hook in /etc/zsh/zshrc.d/\*\.zsh; do|for __darky_hook in /etc/zsh/zshrc.d/*.zsh(N); do|' "$zshrc" >"$zshrc.darky-tmp" &&
+      mv -f "$zshrc.darky-tmp" "$zshrc"
+  fi
+  if ! grep -q 'Darky shell integration' "$zshrc"; then
+    {
+      printf '\n# Darky shell integration: 00-darky-osc7.zsh\n'
+      printf 'for __darky_hook in /etc/zsh/zshrc.d/*.zsh(N); do\n'
+      printf '  [ -r "$__darky_hook" ] && source "$__darky_hook"\n'
+      printf 'done\n'
+      printf 'unset __darky_hook\n'
+    } >>"$zshrc"
+  fi
 fi
 if [ -d "$hook_dir" ] && [ ! -e "$hook" ]; then
   cat >"$hook" <<'ZSH'
-# Darky: report the guest working directory via OSC 7.
-__darky_osc7() {
+# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_precmd() {
+  local __darky_status=$?
+  printf '\033]133;D;%s\033\\' "$__darky_status"
   printf '\033]7;file://%s\033\\' "$PWD"
+  printf '\033]133;A\033\\\033]133;B\033\\'
+  __darky_need_c=1
 }
-autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd __darky_osc7
+__darky_preexec() {
+  if [ "${__darky_need_c-0}" = 1 ]; then
+    __darky_need_c=0
+    printf '\033]133;C\033\\'
+  fi
+}
+if [ "${__darky_hooks_installed-0}" != 1 ]; then
+  autoload -Uz add-zsh-hook 2>/dev/null && {
+    add-zsh-hook precmd __darky_precmd
+    add-zsh-hook preexec __darky_preexec
+  }
+  __darky_hooks_installed=1
+fi
 ZSH
 fi
 exit 0
 """
 
-OSC7_SH = r"""# Darky: report the guest working directory via OSC 7.
-__darky_osc7() {
+OSC7_SH = r"""# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_precmd() {
+  local __darky_status=$?
+  printf '\033]133;D;%s\033\\' "$__darky_status"
   printf '\033]7;file://%s\033\\' "$PWD"
+  printf '\033]133;A\033\\\033]133;B\033\\'
+  __darky_need_c=1
+}
+__darky_preexec() {
+  if [ "${__darky_need_c-0}" = 1 ]; then
+    __darky_need_c=0
+    printf '\033]133;C\033\\'
+  fi
 }
 if [ -n "${BASH_VERSION-}" ]; then
-  case ";${PROMPT_COMMAND-};" in
-    *";__darky_osc7;"*) ;;
-    *) PROMPT_COMMAND="__darky_osc7${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
-  esac
+  if [ "${__darky_hooks_installed-0}" != 1 ]; then
+    case ";${PROMPT_COMMAND-};" in
+      *";__darky_precmd;"*) ;;
+      *) PROMPT_COMMAND="__darky_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+    esac
+    trap '__darky_preexec' DEBUG
+    __darky_hooks_installed=1
+  fi
 elif [ -n "${ZSH_VERSION-}" ]; then
-  autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd __darky_osc7
+  if [ "${__darky_hooks_installed-0}" != 1 ]; then
+    autoload -Uz add-zsh-hook 2>/dev/null && {
+      add-zsh-hook precmd __darky_precmd
+      add-zsh-hook preexec __darky_preexec
+    }
+    __darky_hooks_installed=1
+  fi
 fi
 """
 
-OSC7_ZSH = r"""# Darky: report the guest working directory via OSC 7.
-__darky_osc7() {
+OSC7_ZSH = r"""# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_precmd() {
+  local __darky_status=$?
+  printf '\033]133;D;%s\033\\' "$__darky_status"
   printf '\033]7;file://%s\033\\' "$PWD"
+  printf '\033]133;A\033\\\033]133;B\033\\'
+  __darky_need_c=1
 }
-autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd __darky_osc7
+__darky_preexec() {
+  if [ "${__darky_need_c-0}" = 1 ]; then
+    __darky_need_c=0
+    printf '\033]133;C\033\\'
+  fi
+}
+if [ "${__darky_hooks_installed-0}" != 1 ]; then
+  autoload -Uz add-zsh-hook 2>/dev/null && {
+    add-zsh-hook precmd __darky_precmd
+    add-zsh-hook preexec __darky_preexec
+  }
+  __darky_hooks_installed=1
+fi
 """
 
 OSC7_FISH = r"""# Darky: report the guest working directory via OSC 7.
@@ -201,13 +262,24 @@ HELPER_SYMLINKS = (
     "darky-pick-file",
 )
 
-RUNTIME_FILES = (
+# Native host binaries are unpacked from the APK's lib/<abi>/ directory by
+# Android (extractNativeLibs), so runtime.zip only carries the guest helper
+# and notices. This keeps proot, its loader and libtalloc out of the zip.
+RUNTIME_CACHE_FILES = (
     "bin/proot",
     "libexec/proot/loader",
     "lib/libtalloc.so.2",
-    "lib/libandroid-shmem.so",
     "share/doc/darky-android/THIRD_PARTY_NOTICES.txt",
     "share/doc/darky-android/artifacts.txt",
+)
+RUNTIME_ZIP_FILES = (
+    "share/doc/darky-android/THIRD_PARTY_NOTICES.txt",
+    "share/doc/darky-android/artifacts.txt",
+)
+NATIVE_RUNTIME_LIBS = (
+    ("bin/proot", "libdarky_proot.so", 0o755),
+    ("libexec/proot/loader", "libdarky_proot_loader.so", 0o755),
+    ("lib/libtalloc.so.2", "libtalloc.so.2", 0o644),
 )
 
 
@@ -607,8 +679,11 @@ def run_rootfs_command(
         "DEBIAN_FRONTEND=noninteractive",
     ]
     command += argv
+    # Keep proot's own seccomp acceleration enabled by default. The bundled
+    # proot patch handles Android's outer seccomp policy (SIGSYS) so there is
+    # no reason to trace every syscall unconditionally.
     env = os.environ.copy()
-    env["PROOT_NO_SECCOMP"] = "1"
+    env.pop("PROOT_NO_SECCOMP", None)
     subprocess.run(command, env=env, check=True)
 
 
@@ -806,7 +881,7 @@ def ensure_base_tree(cache: pathlib.Path, debian_arch: str, offline: bool) -> pa
 
 
 def runtime_tree_ready(tree: pathlib.Path) -> bool:
-    if not all((tree / rel).is_file() for rel in RUNTIME_FILES):
+    if not all((tree / rel).is_file() for rel in RUNTIME_CACHE_FILES):
         return False
     manifest = tree / "share/doc/darky-android/artifacts.txt"
     try:
@@ -948,7 +1023,7 @@ def apply_rootfs_config(rootfs: pathlib.Path, abi: str, debian_arch: str) -> Non
                 text += "\n"
             text += (
                 "# Darky shell integration: 00-darky-osc7.zsh\n"
-                "for __darky_hook in /etc/zsh/zshrc.d/*.zsh; do\n"
+                "for __darky_hook in /etc/zsh/zshrc.d/*.zsh(N); do\n"
                 "  [ -r \"$__darky_hook\" ] && source \"$__darky_hook\"\n"
                 "done\n"
                 "unset __darky_hook\n"
@@ -1134,7 +1209,9 @@ def stage_abi(
         staging = pathlib.Path(tmp_name) / "rootfs"
         shutil.copytree(base_tree, staging, symlinks=True)
         apply_rootfs_config(staging, abi, debian_arch)
-        install_file(helper_binary, staging / "usr/local/bin/darky", 0o755)
+        # The helper is delivered by runtime.zip and installed into an
+        # existing rootfs by apply_runtime_overrides(), keeping rootfs.zip
+        # content independent of helper rebuilds.
         exclude = {"etc/darky/rootfs-version"}
         content_digest = canonical_tree_digest(staging, exclude)
         os_release = (staging / "etc/os-release").read_text(encoding="utf-8")
@@ -1149,7 +1226,6 @@ def stage_abi(
             f"DEBIAN_CODENAME={DEBIAN_CODENAME}\n"
             f"DEBIAN_ARCH={debian_arch}\n"
             f"BASE_IMAGE={BASE_IMAGE}\n"
-            f"HELPER_SHA256={sha256_file(helper_binary)}\n"
             f"ROOTFS_CONTENT_SHA256={content_digest}\n"
         )
         write_file(staging / "etc/darky/rootfs-version", rootfs_version)
@@ -1157,7 +1233,22 @@ def stage_abi(
         build_rootfs_zip(staging, rootfs_zip)
 
     runtime_zip = abi_dir / "runtime.zip"
-    build_runtime_zip(runtime_tree, runtime_zip)
+    with tempfile.TemporaryDirectory(prefix=f"darky-runtime-{abi}-") as runtime_tmp:
+        runtime_stage = pathlib.Path(runtime_tmp) / "runtime"
+        for rel in RUNTIME_ZIP_FILES:
+            source = runtime_tree / rel
+            dest = runtime_stage / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest)
+            os.chmod(dest, stat.S_IMODE(source.stat().st_mode))
+        install_file(helper_binary, runtime_stage / "bin/darky-helper", 0o755)
+        build_runtime_zip(runtime_stage, runtime_zip)
+    # Stage the native host libraries separately so build-android.sh can put
+    # them in lib/<abi>/ without duplicating them inside runtime.zip.
+    native_dir = abi_dir / "native"
+    native_dir.mkdir(parents=True, exist_ok=True)
+    for rel, name, mode in NATIVE_RUNTIME_LIBS:
+        install_file(runtime_tree / rel, native_dir / name, mode)
     rootfs_digest = sha256_file(rootfs_zip)
     runtime_digest = sha256_file(runtime_zip)
     version = (

@@ -1,0 +1,426 @@
+use crate::*;
+
+impl App {
+    pub(crate) fn ui_scale(&self) -> f32 {
+        self.window
+            .as_ref()
+            .map(|window| window.scale_factor() as f32)
+            .unwrap_or(1.0)
+    }
+
+    /// Reconcile the mobile keyboard flag with the real IME inset so that
+    /// system Back (which hides the keyboard without notifying the app) keeps
+    /// taps and the Kbd button in sync.
+    #[cfg(target_os = "android")]
+    pub(crate) fn sync_keyboard_state(&mut self, bottom: f32) {
+        let Some(base) = self.ime_base_bottom else {
+            self.ime_base_bottom = Some(bottom);
+            return;
+        };
+        let visible = bottom > base + 64.0;
+        if self.ui.mobile_keyboard != visible {
+            self.ui.mobile_keyboard = visible;
+            self.request_redraw();
+        }
+        if !visible && (bottom - base).abs() > 1.0 {
+            // Navigation-bar inset changed while the keyboard was hidden.
+            self.ime_base_bottom = Some(bottom);
+        }
+    }
+
+    pub(crate) fn surface_insets(&self, width: u32, height: u32) -> Insets {
+        #[cfg(target_os = "android")]
+        {
+            if let Some((left, top, right, bottom)) = crate::android::content_insets(width, height)
+            {
+                return Insets {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+            }
+        }
+        let _ = (width, height);
+        Insets::default()
+    }
+
+    pub(crate) fn draw(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.poll_system_fonts();
+        }
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        // Synchronized output holds presentation until the application ends
+        // the frame, so intermediate PTY chunks never reach the screen.
+        if let Some(tab) = self.tabs.get(self.active) {
+            if tab.terminal.synchronized_output
+                && self
+                    .sync_started
+                    .is_some_and(|started| started.elapsed() < SYNC_OUTPUT_TIMEOUT)
+            {
+                return;
+            }
+        }
+        let size = window.surface_size();
+        if size.width == 0 || size.height == 0 || self.gpu.is_none() || self.renderer.is_none() {
+            return;
+        }
+        {
+            let gpu = self.gpu.as_mut().unwrap();
+            if gpu.config.width != size.width || gpu.config.height != size.height {
+                let (cfg, transparent) = configure_surface(
+                    &gpu.surface,
+                    &gpu.adapter,
+                    &gpu.device,
+                    size.width,
+                    size.height,
+                );
+                gpu.config = cfg;
+                gpu.transparent = transparent;
+            }
+        }
+        let scale = window.scale_factor() as f32;
+        let now = Instant::now();
+        let rtl = i18n::is_rtl(self.lang);
+        let insets = self.surface_insets(size.width, size.height);
+        #[cfg(target_os = "android")]
+        self.sync_keyboard_state(insets.bottom);
+        let mut layout = {
+            let renderer = self.renderer.as_mut().unwrap();
+            compute_layout(
+                renderer,
+                size.width as f32,
+                size.height as f32,
+                scale,
+                &self.config,
+                self.ui.settings_open,
+                rtl,
+                insets,
+            )
+        };
+        layout.corner_radius = if window.is_maximized() {
+            0.0
+        } else {
+            12.0 * scale
+        };
+        let has_background = self.background.is_some();
+        layout.bg_alpha = if self.gpu.as_ref().is_some_and(|g| g.transparent) {
+            self.config.opacity.clamp(0.6, 1.0)
+        } else if has_background {
+            // Opaque surfaces cannot composite the desktop, but they can still
+            // let the in-app background image show through translucent quads.
+            self.config.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let term_area = layout.term;
+        let pane_rects = self.compute_pane_rects(term_area, scale);
+        self.last_panes = pane_rects.clone();
+        self.last_term_area = term_area;
+        self.last_pad = layout.pad;
+        let active_geom = self.resize_panes(&pane_rects, &layout);
+        if let Some((rect, cols, rows)) = active_geom {
+            self.last_cols = cols;
+            self.last_rows = rows;
+            if let Some(tab) = self.tabs.get(self.active) {
+                let (cx, cy) = tab.terminal.cursor_position();
+                let pad = layout.pad;
+                let x = rect.x + pad + cx as f32 * layout.cell_w;
+                let y = rect.y + pad + cy as f32 * layout.cell_h;
+                #[allow(deprecated)]
+                window.set_ime_cursor_area(
+                    Position::Physical(PhysicalPosition::new(x.round() as i32, y.round() as i32)),
+                    Size::Physical(PhysicalSize::new(
+                        layout.cell_w.round().max(1.0) as u32,
+                        layout.cell_h.round().max(1.0) as u32,
+                    )),
+                );
+            }
+        }
+        let corner_radius = layout.corner_radius;
+        let new_cell_px = (
+            layout.cell_w.round().max(1.0) as u32,
+            layout.cell_h.round().max(1.0) as u32,
+        );
+        self.last_cell_px = new_cell_px;
+
+        let blink_on = self.blink_on(now);
+        self.last_drawn_blink_phase = blink_on;
+
+        self.scene.clear();
+        let groups = self.group_ids();
+        let rep_indices: Vec<usize> = (0..groups.len())
+            .filter_map(|group_pos| self.group_rep_index(&groups, group_pos))
+            .collect();
+        let active_entry = self
+            .active_group()
+            .and_then(|group| groups.iter().position(|g| *g == group))
+            .unwrap_or(0);
+        self.ui.maximized = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.is_maximized());
+        let rep_titles: Vec<String> = rep_indices
+            .iter()
+            .filter_map(|&index| self.tabs.get(index).map(tab_display_title))
+            .collect();
+        let tabs_info: Vec<TabInfo> = rep_indices
+            .iter()
+            .zip(rep_titles.iter())
+            .filter_map(|(&index, title)| {
+                let tab = self.tabs.get(index)?;
+                Some(TabInfo {
+                    title: title.as_str(),
+                    cwd: tab.cwd.as_str(),
+                    tab_color: tab.tab_color,
+                    read_only: tab.read_only,
+                    has_bell_badge: tab.has_bell_badge,
+                    has_unread_activity: tab.has_unread_activity,
+                    silence_alert: tab.monitor_silence_secs.is_some() && tab.silence_notified,
+                })
+            })
+            .collect();
+        let theme_ref = resolve_theme(
+            &self.presets,
+            &self.config.theme,
+            &self.config.mode,
+            self.system_light,
+        );
+        let Some(theme_ref) = theme_ref else {
+            return;
+        };
+        let search_overlay = if self.search_open {
+            Some(SearchOverlay {
+                query: self.search_query.clone(),
+                case_sensitive: self.search_case,
+                regex: self.search_regex,
+                whole_word: self.search_whole_word,
+                count: self.search_matches.len(),
+                current: self.search_current,
+            })
+        } else {
+            None
+        };
+        let palette_overlay = if self.palette_open {
+            Some(PaletteOverlay {
+                query: self.palette_query.clone(),
+                items: self
+                    .palette_filtered
+                    .iter()
+                    .map(|cmd| cmd.label.to_string())
+                    .collect(),
+                selected: self.palette_selected,
+                rename: self.palette_rename,
+            })
+        } else {
+            None
+        };
+        let active_selection = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| view_selection(&tab.terminal, tab.selection));
+        let broadcast_ids: HashSet<usize> = if matches!(self.broadcast, BroadcastMode::Off) {
+            HashSet::new()
+        } else {
+            let table: Vec<(usize, usize, bool, bool)> = self
+                .tabs
+                .iter()
+                .map(|tab| (tab.id, tab.group, tab.pty.is_some(), tab.read_only))
+                .collect();
+            broadcast_target_indices(&table, self.active, &self.broadcast)
+                .into_iter()
+                .filter_map(|index| self.tabs.get(index).map(|tab| tab.id))
+                .collect()
+        };
+        let zoomed = self
+            .active_group()
+            .is_some_and(|group| self.zoomed_groups.contains(&group));
+        let hints_overlay = if self.hints_open {
+            Some(HintsOverlay {
+                badges: self
+                    .hint_matches
+                    .iter()
+                    .map(|hint| HintBadge {
+                        label: hint.label.clone(),
+                        row: hint.start_row,
+                        col: hint.start_col,
+                    })
+                    .collect(),
+                filter: self.hint_filter.clone(),
+                picked: self.hint_picked,
+            })
+        } else {
+            None
+        };
+        let list_overlay = self.list_mode.map(|mode| {
+            let msg = messages(self.lang);
+            let (title, placeholder) = match mode {
+                ListMode::Snippets => ("Snippets", "Search snippets..."),
+                ListMode::SshHosts => ("SSH manager", "Search SSH hosts..."),
+                ListMode::Unicode => ("Unicode / Emoji", "Search name or U+2713..."),
+            };
+            let _ = msg;
+            ListOverlay {
+                title: title.to_string(),
+                query: self.list_query.clone(),
+                placeholder: placeholder.to_string(),
+                items: self
+                    .list_entries
+                    .iter()
+                    .map(|entry| ListOverlayItem {
+                        label: entry.label.clone(),
+                        sub: entry.sub.clone(),
+                    })
+                    .collect(),
+                selected: self.list_selected,
+            }
+        });
+        let selection_extras = self.selection_extras_for();
+        let overlays = FrameOverlays {
+            search: search_overlay,
+            palette: palette_overlay,
+            paste_confirm: self.pending_paste.is_some(),
+            clipboard_read_confirm: self.pending_clipboard_read.is_some(),
+            search_matches: &self.search_matches,
+            search_current: if self.search_matches.is_empty() {
+                None
+            } else {
+                Some(self.search_current)
+            },
+            split_handles: &self.last_handles,
+            selection: active_selection,
+            selection_extras: &selection_extras,
+            hints: hints_overlay,
+            list: list_overlay,
+            broadcast: !matches!(self.broadcast, BroadcastMode::Off),
+            zoomed,
+        };
+        let panes: Vec<PaneView> = self
+            .last_panes
+            .iter()
+            .filter_map(|&(tab_id, rect)| {
+                let index = self.tabs.iter().position(|tab| tab.id == tab_id)?;
+                let tab = &self.tabs[index];
+                Some(PaneView {
+                    tab_id,
+                    term: &tab.terminal,
+                    rect,
+                    selection: view_selection(&tab.terminal, tab.selection),
+                    focused: index == self.active,
+                    broadcast: broadcast_ids.contains(&tab_id),
+                    flow_paused: tab.flow_paused,
+                    bell_flash: tab.bell_flash_until.is_some_and(|until| until > now),
+                })
+            })
+            .collect();
+        {
+            let builder = FrameBuilder::new(
+                self.renderer.as_mut().unwrap(),
+                &mut self.scene,
+                &mut self.measure,
+                layout,
+                self.lang,
+                &self.config,
+                &self.presets,
+                theme_ref,
+                &mut self.ui,
+                &tabs_info,
+                active_entry,
+                &panes,
+                blink_on,
+                overlays,
+            );
+            builder.build();
+        }
+
+        let mut images: Vec<(u64, &Image)> =
+            self.logos.iter().map(|img| (img.id as u64, img)).collect();
+        for &(tab_id, _) in &self.last_panes {
+            if let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) {
+                for (id, img) in &tab.terminal.graphics.images {
+                    let key = ((tab_id as u64) << 32) | (*id as u64);
+                    images.push((key, img));
+                }
+            }
+        }
+        let bg = theme_rgb(&theme_ref.background);
+        let background = [
+            bg[0] as f32 / 255.0,
+            bg[1] as f32 / 255.0,
+            bg[2] as f32 / 255.0,
+        ];
+        let opacity = self.config.opacity;
+        self.ui.transparent = self.gpu.as_ref().is_some_and(|g| g.transparent);
+
+        let gpu = self.gpu.as_mut().unwrap();
+        let renderer = self.renderer.as_mut().unwrap();
+        if let Some(bg) = self.background.as_mut() {
+            if renderer.background_generation() != Some(bg.generation) {
+                if let Some(pixels) = bg.pixels.take() {
+                    let uploaded = renderer.upload_background(
+                        &gpu.device,
+                        &gpu.queue,
+                        bg.generation,
+                        bg.width,
+                        bg.height,
+                        &pixels,
+                    );
+                    if !uploaded {
+                        eprintln!(
+                            "darky: background image: texture upload failed ({}x{})",
+                            bg.width, bg.height
+                        );
+                        renderer.clear_background();
+                        self.background = None;
+                    }
+                }
+            }
+        } else if renderer.background_generation().is_some() {
+            renderer.clear_background();
+        }
+        let frame = match gpu.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                let (cfg, transparent) = configure_surface(
+                    &gpu.surface,
+                    &gpu.adapter,
+                    &gpu.device,
+                    gpu.config.width.max(1),
+                    gpu.config.height.max(1),
+                );
+                gpu.config = cfg;
+                gpu.transparent = transparent;
+                window.request_redraw();
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Validation => {
+                eprintln!("darky: surface texture validation error");
+                return;
+            }
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        window.pre_present_notify();
+        renderer.draw(
+            &gpu.device,
+            &gpu.queue,
+            &view,
+            gpu.config.width,
+            gpu.config.height,
+            &self.scene,
+            &images,
+            background,
+            opacity,
+            corner_radius,
+            gpu.transparent,
+            self.config.background_blur,
+        );
+        gpu.queue.present(frame);
+    }
+}

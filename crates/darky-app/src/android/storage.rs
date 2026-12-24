@@ -1,0 +1,314 @@
+use super::*;
+
+pub(crate) fn java_file_path(
+    env: &mut jni::Env<'_>,
+    file: &JObject<'_>,
+) -> jni::errors::Result<Option<PathBuf>> {
+    if file.is_null() {
+        return Ok(None);
+    }
+    let path = env
+        .call_method(
+            file,
+            jni_str!("getAbsolutePath"),
+            jni_sig!("()Ljava/lang/String;"),
+            &[],
+        )?
+        .l()?;
+    if path.is_null() {
+        return Ok(None);
+    }
+    let text = java_string(env, &path)?;
+    let text = text.trim();
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(text)))
+    }
+}
+
+pub(crate) fn android_external_storage_root() -> Option<PathBuf> {
+    let result = with_activity(|env, _| {
+        let env_class = env.find_class(jni_str!("android/os/Environment"))?;
+        let file = env
+            .call_static_method(
+                &env_class,
+                jni_str!("getExternalStorageDirectory"),
+                jni_sig!("()Ljava/io/File;"),
+                &[],
+            )?
+            .l()?;
+        java_file_path(env, &file)
+    });
+    result.flatten()
+}
+
+pub(crate) fn android_external_files_dir() -> Option<PathBuf> {
+    let result = with_activity(|env, activity| {
+        let null = JObject::null();
+        let file = env
+            .call_method(
+                activity,
+                jni_str!("getExternalFilesDir"),
+                jni_sig!("(Ljava/lang/String;)Ljava/io/File;"),
+                &[JValue::Object(&null)],
+            )?
+            .l()?;
+        java_file_path(env, &file)
+    });
+    result.flatten()
+}
+
+pub(crate) fn request_runtime_storage_permission() {
+    let app = APP.read().ok().and_then(|guard| guard.clone());
+    let Some(app) = app else {
+        return;
+    };
+    app.run_on_java_main_thread(Box::new(move || {
+        let result = with_activity_checked(|env, activity| {
+            let mut missing = Vec::new();
+            for name in [
+                "android.permission.READ_EXTERNAL_STORAGE",
+                "android.permission.WRITE_EXTERNAL_STORAGE",
+            ] {
+                let permission = env.new_string(name)?;
+                let granted = env
+                    .call_method(
+                        activity,
+                        jni_str!("checkSelfPermission"),
+                        jni_sig!((java.lang.String) -> jint),
+                        &[JValue::Object(permission.as_ref())],
+                    )?
+                    .i()?;
+                if granted != 0 {
+                    missing.push(permission);
+                }
+            }
+            if missing.is_empty() {
+                return Ok(());
+            }
+            let string_class = env.find_class(jni_str!("java/lang/String"))?;
+            let empty = env.new_string("")?;
+            let array = env.new_object_array(missing.len() as i32, &string_class, &empty)?;
+            for (index, permission) in missing.iter().enumerate() {
+                let _ = array.set_element(env, index, permission);
+            }
+            env.call_method(
+                activity,
+                jni_str!("requestPermissions"),
+                jni_sig!(([java.lang.String], jint) -> void),
+                &[JValue::Object(array.as_ref()), JValue::Int(7)],
+            )?;
+            Ok(())
+        });
+        if let Some(Err(err)) = result {
+            log::warn!("could not request storage permission: {err:?}");
+        }
+    }));
+}
+
+/// Whether Darky can read and write shared Android storage. API 30+ uses
+/// `MANAGE_EXTERNAL_STORAGE` (`Environment.isExternalStorageManager`); older
+/// releases use the legacy READ/WRITE runtime permissions.
+pub fn has_all_files_access() -> bool {
+    let sdk = android_sdk_int();
+    let result = with_activity(|env, activity| -> jni::errors::Result<bool> {
+        if sdk >= 30 {
+            let env_class = env.find_class(jni_str!("android/os/Environment"))?;
+            env.call_static_method(
+                &env_class,
+                jni_str!("isExternalStorageManager"),
+                jni_sig!("()Z"),
+                &[],
+            )?
+            .z()
+        } else {
+            let permission = env.new_string("android.permission.WRITE_EXTERNAL_STORAGE")?;
+            let granted = env
+                .call_method(
+                    activity,
+                    jni_str!("checkSelfPermission"),
+                    jni_sig!((java.lang.String) -> jint),
+                    &[JValue::Object(permission.as_ref())],
+                )?
+                .i()?;
+            Ok(granted == 0)
+        }
+    });
+    result.unwrap_or(false)
+}
+
+/// Keep the guest cwd policy (`/sdcard` only when accessible, else `/root`)
+/// in sync with the current Android permission state.
+pub fn refresh_storage_access_state() {
+    let allowed = has_all_files_access();
+    // SAFETY: called from Java main thread callbacks or startup before workers.
+    std::env::set_var(
+        "DARKY_ANDROID_STORAGE_ACCESS",
+        if allowed { "1" } else { "0" },
+    );
+}
+
+/// Ask once per process for shared-storage access on API <= 29. On API 30+
+/// the guest stays at `/root` until the user grants All files access from
+/// Settings or `darky setup-storage`.
+pub fn ensure_storage_access() {
+    refresh_storage_access_state();
+    if android_sdk_int() >= 30 {
+        return;
+    }
+    if STORAGE_ACCESS_REQUESTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    request_runtime_storage_permission();
+}
+
+/// Open Android's All files access page (or legacy permission prompt).
+pub fn request_storage_access_settings() {
+    request_storage_permission();
+}
+
+pub(crate) fn request_storage_permission() {
+    let app = APP.read().ok().and_then(|guard| guard.clone());
+    let Some(app) = app else {
+        return;
+    };
+    let sdk = android_sdk_int();
+    if sdk < 30 {
+        request_runtime_storage_permission();
+        return;
+    }
+    app.run_on_java_main_thread(Box::new(move || {
+        let result = with_activity_checked(|env, activity| {
+            let env_class = env.find_class(jni_str!("android/os/Environment"))?;
+            let manager = env
+                .call_static_method(
+                    &env_class,
+                    jni_str!("isExternalStorageManager"),
+                    jni_sig!("()Z"),
+                    &[],
+                )?
+                .z()?;
+            if manager {
+                return Ok(());
+            }
+            let uri_class = env.find_class(jni_str!("android/net/Uri"))?;
+            let package = env.new_string("package:dev.darky.darky")?;
+            let uri = env
+                .call_static_method(
+                    &uri_class,
+                    jni_str!("parse"),
+                    jni_sig!((java.lang.String) -> android.net.Uri),
+                    &[JValue::Object(package.as_ref())],
+                )?
+                .l()?;
+            let action =
+                env.new_string("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
+            let intent_class = env.find_class(jni_str!("android/content/Intent"))?;
+            let intent = env.new_object(
+                &intent_class,
+                jni_sig!((java.lang.String) -> void),
+                &[JValue::Object(action.as_ref())],
+            )?;
+            env.call_method(
+                &intent,
+                jni_str!("setData"),
+                jni_sig!((android.net.Uri) -> android.content.Intent),
+                &[JValue::Object(uri.as_ref())],
+            )?;
+            env.call_method(
+                activity,
+                jni_str!("startActivity"),
+                jni_sig!((android.content.Intent) -> void),
+                &[JValue::Object(intent.as_ref())],
+            )?;
+            Ok(())
+        });
+        if let Some(Err(err)) = result {
+            log::warn!("could not request storage permission: {err:?}");
+        }
+    }));
+}
+
+pub(crate) fn setup_android_storage_links(paths: &AndroidGuestPaths) -> Result<(), String> {
+    let storage = paths.host_home.join("storage");
+    // Preserve user files and custom links inside ~/storage: only create the
+    // directory when missing and refresh the standard symlinks below.
+    if storage.exists() {
+        // Follow a user-supplied symlink to a directory so a custom location
+        // for ~/storage keeps working, but never delete non-directories.
+        if !storage.is_dir() {
+            return Err(format!(
+                "{} exists but is not a directory",
+                storage.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(&storage)
+            .map_err(|err| format!("could not create {}: {err}", storage.display()))?;
+    }
+    let root =
+        android_external_storage_root().unwrap_or_else(|| PathBuf::from("/storage/emulated/0"));
+    let root = root.to_string_lossy().trim_end_matches('/').to_string();
+    let target = |rel: &str| {
+        if rel.is_empty() {
+            root.clone()
+        } else {
+            format!("{root}/{rel}")
+        }
+    };
+    let app_files = android_external_files_dir()
+        .map(|path| path.to_string_lossy().trim_end_matches('/').to_string())
+        .unwrap_or_else(|| target("Android/data/dev.darky.darky/files"));
+    let media = target("Android/media/dev.darky.darky");
+    let shared = root.clone();
+    let links = [
+        ("shared", shared),
+        ("documents", target("Documents")),
+        ("downloads", target("Download")),
+        ("dcim", target("DCIM")),
+        ("pictures", target("Pictures")),
+        ("music", target("Music")),
+        ("movies", target("Movies")),
+        ("podcasts", target("Podcasts")),
+        ("audiobooks", target("Audiobooks")),
+        ("external-0", app_files),
+        ("media-0", media),
+    ];
+    for (name, target) in links {
+        let link = storage.join(name);
+        match link.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if fs::read_link(&link).ok().as_deref() == Some(Path::new(&target)) {
+                    continue;
+                }
+                fs::remove_file(&link)
+                    .map_err(|err| format!("could not replace storage link {name}: {err}"))?;
+            }
+            Ok(_) => {
+                // Leave a user-created file or directory with a standard name
+                // alone rather than destroying it.
+                log::warn!(
+                    "keeping non-symlink path while preparing storage link {}",
+                    link.display()
+                );
+                continue;
+            }
+            Err(_) => {}
+        }
+        symlink(&target, &link)
+            .map_err(|err| format!("could not create storage link {name}: {err}"))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn setup_android_storage_links_current() -> Result<(), String> {
+    let Some(paths) = ANDROID_GUEST_PATHS
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+    else {
+        return Err("Android guest paths are not initialized".to_string());
+    };
+    setup_android_storage_links(&paths)
+}

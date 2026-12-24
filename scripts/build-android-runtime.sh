@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Cross-compile Darky's Android host runtime: proot, talloc and the shared
-# memory shim. Sources are pinned by URL and SHA-256 and verified on every
-# build. The resulting tree is packaged into runtime.zip by
-# scripts/android-rootfs.py.
+# Cross-compile Darky's Android host runtime: proot and talloc. Sources are
+# pinned by URL and SHA-256 and verified on every build. The resulting tree is
+# staged by scripts/android-rootfs.py: the helper/notices go into runtime.zip
+# while proot/loader/talloc are packaged as APK native libraries.
 #
 # Usage: scripts/build-android-runtime.sh [--abi ABI]... [--out DIR]
 #          [--cache DIR] [--ndk DIR] [--offline]
@@ -18,12 +18,9 @@ TALLOC_VERSION="2.4.3"
 TALLOC_URL="https://download.samba.org/pub/talloc/talloc-${TALLOC_VERSION}.tar.gz"
 TALLOC_SHA256="dc46c40b9f46bb34dd97fe41f548b0e8b247b77a918576733c528e83abd854dd"
 
-SHMEM_VERSION="0.5"
-SHMEM_LICENSE="BSD-3-Clause"
-SHMEM_DIR="$ROOT/packaging/android-runtime/libandroid-shmem"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1797465600}"
 MIN_SDK=26
-RUNTIME_REVISION=8
+RUNTIME_REVISION=11
 
 CACHE="${DARKY_ANDROID_CACHE:-$HOME/.cache/darky/android}"
 OUT="$ROOT/target/android/runtime"
@@ -32,7 +29,7 @@ OFFLINE=0
 ABIS=()
 
 usage() {
-    sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,7p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -144,13 +141,6 @@ TALLOC_TAR="$SOURCES/talloc-${TALLOC_VERSION}.tar.gz"
 fetch_verified "$PROOT_URL" "$PROOT_SHA256" "$PROOT_TAR"
 fetch_verified "$TALLOC_URL" "$TALLOC_SHA256" "$TALLOC_TAR"
 
-for shmem_file in shmem.c shm.h exports.txt LICENSE; do
-    if [ ! -f "$SHMEM_DIR/$shmem_file" ]; then
-        echo "build-android-runtime: missing vendored shim file: $SHMEM_DIR/$shmem_file" >&2
-        exit 1
-    fi
-done
-
 OUT="$(mkdir -p "$OUT" && cd "$OUT" && pwd)"
 JOBS="$(nproc 2>/dev/null || echo 2)"
 
@@ -237,6 +227,7 @@ EOF
         export PATH="$TOOLCHAIN:$PATH"
         export SOURCE_DATE_EPOCH
         CC="$cc" AR="$ar" RANLIB="$ranlib" CFLAGS="-O2 -g0" \
+            LDFLAGS="-Wl,-z,max-page-size=16384" \
             ./configure \
             --host="$triple" \
             --cross-compile \
@@ -293,7 +284,7 @@ PY
             GIT_COMMIT=source \
             CFLAGS="-O2 -g0 -Wall -Wextra -I$talloc_src -I$talloc_bin" \
             CPPFLAGS="-D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -I. -I../lib/uthash/include" \
-            LDFLAGS="-L$talloc_bin -ltalloc -Wl,-z,noexecstack" \
+            LDFLAGS="-L$talloc_bin -ltalloc -Wl,-z,noexecstack -Wl,-z,max-page-size=16384" \
             proot >"$work/proot-make.log" 2>&1
     ) || {
         echo "build-android-runtime: proot build failed for $abi" >&2
@@ -309,15 +300,6 @@ PY
     chmod 755 "$dest/bin/proot" "$dest/libexec/proot/loader"
     "$strip" --strip-unneeded "$dest/bin/proot"
     "$strip" --strip-all "$dest/libexec/proot/loader"
-
-    echo "==> [$abi] building shared-memory shim"
-    "$cc" -fPIC -shared -std=c11 -O2 -Wall -Wextra \
-        -Wl,--version-script="$SHMEM_DIR/exports.txt" \
-        -Wl,-z,noexecstack \
-        -Wl,-z,max-page-size=16384 \
-        -I"$SHMEM_DIR" \
-        "$SHMEM_DIR/shmem.c" -llog -o "$dest/lib/libandroid-shmem.so"
-    "$strip" --strip-unneeded "$dest/lib/libandroid-shmem.so"
 
     echo "==> [$abi] writing notices and artifact manifest"
     cp "$ROOT/packaging/android-runtime/NOTICE.txt" \
@@ -342,12 +324,6 @@ PY
         echo "  source: $TALLOC_URL"
         echo "  sha256: $TALLOC_SHA256"
         echo "  license: LGPL-3.0-or-later"
-        echo "libandroid-shmem $SHMEM_VERSION"
-        echo "  source: vendored BSD-3-Clause shim at packaging/android-runtime/libandroid-shmem"
-        echo "  license: $SHMEM_LICENSE"
-        for shmem_file in shmem.c shm.h exports.txt LICENSE; do
-            echo "  $shmem_file sha256: $(sha256_file "$SHMEM_DIR/$shmem_file")"
-        done
         echo
         echo "Built artifacts:"
         (cd "$dest" && find . -type f ! -path './share/doc/*' | sort | while read -r file; do

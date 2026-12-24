@@ -1,0 +1,437 @@
+//! Android entry point and platform glue.
+//!
+//! The Android build is a `cdylib` loaded by `android.app.NativeActivity`
+//! through `android-activity`. In addition to the shared event loop and
+//! renderer this module boots a bundled Debian guest (extracted from APK
+//! assets at first launch), exposes it through proot, implements the Darky
+//! helper socket protocol for app-level commands, and provides Android-specific
+//! storage, clipboard and lifecycle integration.
+
+mod bootstrap;
+mod helper_server;
+mod jni_bridge;
+mod lifecycle;
+mod storage;
+
+pub(crate) use bootstrap::*;
+pub(crate) use helper_server::*;
+pub(crate) use jni_bridge::*;
+pub(crate) use lifecycle::*;
+pub(crate) use storage::*;
+
+
+use crate::helper_proto::{self, expand_guest_path, parse_shell_words, safe_share_file_name};
+use crate::{App, ControlFlow, EventLoop};
+use jni::objects::{JObject, JString, JValue};
+use jni::vm::JavaVM;
+use jni::{jni_sig, jni_str};
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, TrySendError};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use winit::platform::android::activity::AndroidApp;
+use winit::platform::android::EventLoopBuilderExtAndroid;
+
+static APP: RwLock<Option<AndroidApp>> = RwLock::new(None);
+static ANDROID_GUEST_PATHS: RwLock<Option<AndroidGuestPaths>> = RwLock::new(None);
+static NOTIFICATION_PROXY: RwLock<Option<winit::event_loop::EventLoopProxy>> = RwLock::new(None);
+static NOTIFICATION_CLICKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PICK_RESULT: Mutex<Option<mpsc::Sender<Option<String>>>> = Mutex::new(None);
+static PICK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STORAGE_ACCESS_REQUESTED: AtomicBool = AtomicBool::new(false);
+static NETWORK_CHANGED: AtomicBool = AtomicBool::new(false);
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static EVENT_LOOP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SYSTEM_LIGHT_TX: Mutex<Option<mpsc::Sender<Option<bool>>>> = Mutex::new(None);
+static ATOMIC_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuestSetupPhase {
+    Idle,
+    Working,
+    Ready,
+    Failed,
+}
+
+struct GuestSetupState {
+    phase: GuestSetupPhase,
+    progress: f32,
+    error: Option<String>,
+}
+
+static GUEST_SETUP: Mutex<GuestSetupState> = Mutex::new(GuestSetupState {
+    phase: GuestSetupPhase::Idle,
+    progress: 0.0,
+    error: None,
+});
+static GUEST_SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuestSetupView {
+    pub active: bool,
+    pub ready: bool,
+    pub progress: f32,
+    pub error: Option<String>,
+}
+
+
+
+const SHARE_DIR_NAME: &str = "shared";
+const PICKED_DIR_NAME: &str = "picked";
+const PICK_TIMEOUT: Duration = Duration::from_secs(300);
+const HELPER_SOCKET_DIR: &str = "run";
+const HELPER_SOCKET_FILE: &str = "am.sock";
+const HELPER_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const HELPER_WORKERS: usize = 8;
+const HELPER_QUEUE: usize = 32;
+const DEFAULT_DNS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
+const HELPER_SYMLINKS: [&str; 9] = [
+    "darky-open-url",
+    "darky-clipboard-get",
+    "darky-clipboard-set",
+    "darky-setup-storage",
+    "darky-wake-lock",
+    "darky-wake-unlock",
+    "darky-rc",
+    "darky-share",
+    "darky-pick-file",
+];
+
+#[derive(Clone, Debug)]
+pub(crate) struct AndroidGuestPaths {
+    base: PathBuf,
+    host_runtime: PathBuf,
+    host_home: PathBuf,
+    host_cache: PathBuf,
+    rootfs: PathBuf,
+    rootfs_staging: PathBuf,
+    runtime_staging: PathBuf,
+    launch_wrapper: PathBuf,
+    ready_marker: PathBuf,
+    fail_marker: PathBuf,
+    version_marker: PathBuf,
+    helper_socket: PathBuf,
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+const APT_SOURCES: &str = "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: http://deb.debian.org/debian-security\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n";
+const APT_CONF: &str = "APT::Sandbox::User \"root\";\nAcquire::Retries \"3\";\nDPkg::Options { \"--force-confdef\"; \"--force-confold\"; };\nDPkg::Post-Invoke { \"/usr/local/sbin/darky-dpkg-hook\"; };\n";
+const POLICY_RC_D: &str = "#!/bin/sh\nexit 101\n";
+const DPKG_HOOK_SH: &str = r#"#!/bin/sh
+# Darky: keep the zsh shell integration included after apt/dpkg changes.
+zshrc=/etc/zsh/zshrc
+hook_dir=/etc/zsh/zshrc.d
+hook="$hook_dir/00-darky-osc7.zsh"
+if [ -f "$zshrc" ]; then
+  if grep -Fq 'for __darky_hook in /etc/zsh/zshrc.d/*.zsh; do' "$zshrc"; then
+    sed 's|for __darky_hook in /etc/zsh/zshrc.d/\*\.zsh; do|for __darky_hook in /etc/zsh/zshrc.d/*.zsh(N); do|' "$zshrc" >"$zshrc.darky-tmp" &&
+      mv -f "$zshrc.darky-tmp" "$zshrc"
+  fi
+  if ! grep -q 'Darky shell integration' "$zshrc"; then
+    {
+      printf '\n# Darky shell integration: 00-darky-osc7.zsh\n'
+      printf 'for __darky_hook in /etc/zsh/zshrc.d/*.zsh(N); do\n'
+      printf '  [ -r "$__darky_hook" ] && source "$__darky_hook"\n'
+      printf 'done\n'
+      printf 'unset __darky_hook\n'
+    } >>"$zshrc"
+  fi
+fi
+if [ "$(id -u)" = 0 ] && [ -d "$hook_dir" ] && [ ! -e "$hook" ]; then
+  cat >"$hook" <<'ZSH'
+# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_precmd() {
+  local __darky_status=$?
+  printf '\033]133;D;%s\033\\' "$__darky_status"
+  printf '\033]7;file://%s\033\\' "$PWD"
+  printf '\033]133;A\033\\\033]133;B\033\\'
+  __darky_need_c=1
+}
+__darky_preexec() {
+  if [ "${__darky_need_c-0}" = 1 ]; then
+    __darky_need_c=0
+    printf '\033]133;C\033\\'
+  fi
+}
+if [ "${__darky_hooks_installed-0}" != 1 ]; then
+  autoload -Uz add-zsh-hook 2>/dev/null && {
+    add-zsh-hook precmd __darky_precmd
+    add-zsh-hook preexec __darky_preexec
+  }
+  __darky_hooks_installed=1
+fi
+ZSH
+fi
+exit 0
+"#;
+const OSC7_SH: &str = r#"# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_precmd() {
+  local __darky_status=$?
+  printf '\033]133;D;%s\033\\' "$__darky_status"
+  printf '\033]7;file://%s\033\\' "$PWD"
+  printf '\033]133;A\033\\\033]133;B\033\\'
+  __darky_need_c=1
+}
+__darky_preexec() {
+  if [ "${__darky_need_c-0}" = 1 ]; then
+    __darky_need_c=0
+    printf '\033]133;C\033\\'
+  fi
+}
+if [ -n "${BASH_VERSION-}" ]; then
+  if [ "${__darky_hooks_installed-0}" != 1 ]; then
+    case ";${PROMPT_COMMAND-};" in
+      *";__darky_precmd;"*) ;;
+      *) PROMPT_COMMAND="__darky_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+    esac
+    trap '__darky_preexec' DEBUG
+    __darky_hooks_installed=1
+  fi
+elif [ -n "${ZSH_VERSION-}" ]; then
+  if [ "${__darky_hooks_installed-0}" != 1 ]; then
+    autoload -Uz add-zsh-hook 2>/dev/null && {
+      add-zsh-hook precmd __darky_precmd
+      add-zsh-hook preexec __darky_preexec
+    }
+    __darky_hooks_installed=1
+  fi
+fi
+"#;
+
+const OSC7_ZSH: &str = r#"# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
+__darky_precmd() {
+  local __darky_status=$?
+  printf '\033]133;D;%s\033\\' "$__darky_status"
+  printf '\033]7;file://%s\033\\' "$PWD"
+  printf '\033]133;A\033\\\033]133;B\033\\'
+  __darky_need_c=1
+}
+__darky_preexec() {
+  if [ "${__darky_need_c-0}" = 1 ]; then
+    __darky_need_c=0
+    printf '\033]133;C\033\\'
+  fi
+}
+if [ "${__darky_hooks_installed-0}" != 1 ]; then
+  autoload -Uz add-zsh-hook 2>/dev/null && {
+    add-zsh-hook precmd __darky_precmd
+    add-zsh-hook preexec __darky_preexec
+  }
+  __darky_hooks_installed=1
+fi
+"#;
+
+const OSC7_FISH: &str = r#"# Darky: report the guest working directory via OSC 7.
+function __darky_osc7 --on-event fish_prompt
+    printf '\e]7;file://%s\e\\' $PWD
+end
+"#;
+
+const ZSH_HOOK_LOOP: &str = "for __darky_hook in /etc/zsh/zshrc.d/*.zsh(N); do\n  [ -r \"$__darky_hook\" ] && source \"$__darky_hook\"\ndone\nunset __darky_hook\n";
+
+
+
+
+
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuestUpdate {
+    UpToDate,
+    UpdateRuntime,
+    FreshExtract,
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_updates_preserve_existing_rootfs() {
+        assert_eq!(
+            guest_update_action(true, true, true),
+            GuestUpdate::UpToDate
+        );
+        assert_eq!(
+            guest_update_action(true, true, false),
+            GuestUpdate::UpdateRuntime
+        );
+        assert_eq!(
+            guest_update_action(true, false, false),
+            GuestUpdate::UpdateRuntime
+        );
+        assert_eq!(
+            guest_update_action(false, false, false),
+            GuestUpdate::FreshExtract
+        );
+    }
+
+    #[test]
+    fn launch_wrapper_only_disables_seccomp_as_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "darky-wrapper-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = AndroidGuestPaths {
+            base: dir.clone(),
+            host_runtime: dir.join("runtime"),
+            host_home: dir.join("home"),
+            host_cache: dir.join("cache"),
+            rootfs: dir.join("rootfs"),
+            rootfs_staging: dir.join("rootfs-staging"),
+            runtime_staging: dir.join("runtime-staging"),
+            launch_wrapper: dir.join("launch"),
+            ready_marker: dir.join("ready"),
+            fail_marker: dir.join("fail"),
+            version_marker: dir.join("rootfs/etc/darky/rootfs-version"),
+            helper_socket: dir.join("apps/run/am.sock"),
+        };
+        write_launch_wrapper(&paths).unwrap();
+        let script = fs::read_to_string(&paths.launch_wrapper).unwrap();
+        assert!(script.contains("PROBE_OK"));
+        assert!(script.contains("PROBE_OFF"));
+        assert!(script.contains("export PROOT_NO_SECCOMP=1"));
+        // Seccomp stays enabled unless the first-run probe explicitly fails.
+        assert!(script.contains("if [ -f \"$PROBE_OFF\" ]; then export PROOT_NO_SECCOMP=1; fi"));
+        assert!(!script.contains("\nexport PROOT_NO_SECCOMP=1\nexec"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generated_rc_tokens_are_hex_and_unique() {
+        let first = generate_rc_token();
+        let second = generate_rc_token();
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn zsh_rc_patch_adds_guarded_glob_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "darky-zshrc-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let zshrc = dir.join(".zshrc");
+        fs::write(&zshrc, "setopt prompt_subst\n").unwrap();
+        patch_zshrc(&zshrc).unwrap();
+        patch_zshrc(&zshrc).unwrap();
+        let text = fs::read_to_string(&zshrc).unwrap();
+        assert_eq!(text.matches("Darky shell integration").count(), 1);
+        assert!(text.contains("/etc/zsh/zshrc.d/*.zsh(N)"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -12,8 +12,9 @@ use glyphon::{
     Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight,
     Wrap,
 };
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent,
@@ -45,6 +46,7 @@ pub struct Renderer {
     sampler: Sampler,
 
     surface_is_srgb: bool,
+    surface_format: TextureFormat,
 
     // glyphon
     font_system: FontSystem,
@@ -73,9 +75,11 @@ pub struct Renderer {
     below_image_buffer: GrowBuffer,
     // Shaped text buffers keyed by their content so unchanged rows never get
     // re-shaped. Position and clipping are applied per frame in `TextArea`.
-    shaped: HashMap<ShapedKey, ShapedEntry>,
+    shaped: HashMap<u64, Vec<ShapedEntry>>,
     frame: u64,
     viewport_size: (u32, u32),
+    #[cfg(target_os = "android")]
+    pending_system_fonts: Option<std::sync::mpsc::Receiver<Vec<Vec<u8>>>>,
 }
 
 /// A vertex buffer kept alive across frames and resized only when a frame
@@ -134,6 +138,7 @@ impl GrowBuffer {
 }
 
 struct ShapedEntry {
+    key: ShapedKey,
     buffer: Buffer,
     last_used: u64,
 }
@@ -188,6 +193,9 @@ struct BlurChain {
     width: u32,
     height: u32,
     levels: Vec<BlurTarget>,
+    /// Background generation and level count that produced the cached result
+    /// in `levels[0]`.
+    rendered: Option<(u64, usize)>,
 }
 
 /// Upper bound for cached Kitty GPU textures across all tabs. Inactive tab
@@ -338,6 +346,23 @@ fn create_font_system() -> FontSystem {
     }
 }
 
+#[cfg(target_os = "android")]
+fn spawn_system_font_loader() -> Option<std::sync::mpsc::Receiver<Vec<Vec<u8>>>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    match std::thread::Builder::new()
+        .name("darky-system-fonts".into())
+        .spawn(move || {
+            let _ = tx.send(crate::fonts::load_android_system_font_data());
+        })
+    {
+        Ok(_) => Some(rx),
+        Err(err) => {
+            eprintln!("darky: could not start system font loader: {err}");
+            None
+        }
+    }
+}
+
 fn pick_installed_ui_font(font_system: &FontSystem) -> String {
     #[cfg(target_os = "android")]
     const CANDIDATES: &[&str] = &["Vazirmatn"];
@@ -371,18 +396,64 @@ fn glyphon_color(color: [f32; 4]) -> Color {
     )
 }
 
+fn shaped_key_hash(
+    item: &TextItem,
+    family: &str,
+    font_size: f32,
+    line_height: f32,
+    width: Option<f32>,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    family.hash(&mut hasher);
+    font_size.to_bits().hash(&mut hasher);
+    line_height.to_bits().hash(&mut hasher);
+    width.map(f32::to_bits).hash(&mut hasher);
+    item.spans.len().hash(&mut hasher);
+    for span in &item.spans {
+        span.text.hash(&mut hasher);
+        span.color.map(f32::to_bits).hash(&mut hasher);
+        span.bold.hash(&mut hasher);
+        span.italic.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn shaped_key_matches(
+    key: &ShapedKey,
+    item: &TextItem,
+    family: &str,
+    font_size: f32,
+    line_height: f32,
+    width: Option<f32>,
+) -> bool {
+    if key.family != family
+        || key.font_size_bits != font_size.to_bits()
+        || key.line_height_bits != line_height.to_bits()
+        || key.width_bits != width.map(f32::to_bits)
+        || key.spans.len() != item.spans.len()
+    {
+        return false;
+    }
+    key.spans.iter().zip(item.spans.iter()).all(|(a, b)| {
+        a.text == b.text
+            && a.color_bits == b.color.map(f32::to_bits)
+            && a.bold == b.bold
+            && a.italic == b.italic
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shape_items(
     font_system: &mut FontSystem,
-    shaped: &mut HashMap<ShapedKey, ShapedEntry>,
+    shaped: &mut HashMap<u64, Vec<ShapedEntry>>,
     frame: u64,
     items: &[TextItem],
     mono_name: &str,
     ui_name: &str,
     mono_installed: bool,
     ui_installed: bool,
-) -> Vec<ShapedKey> {
-    let mut keys: Vec<ShapedKey> = Vec::with_capacity(items.len());
+) -> Vec<(u64, usize)> {
+    let mut handles: Vec<(u64, usize)> = Vec::with_capacity(items.len());
     for item in items {
         let (family_name, installed) = match item.family {
             FontFamily::Mono => (mono_name, mono_installed),
@@ -390,6 +461,53 @@ fn shape_items(
         };
         let font_size = snap_px(item.font_size);
         let line_height = snap_px(item.line_height.max(font_size));
+        let hash = shaped_key_hash(item, family_name, font_size, line_height, item.width);
+        if let Some(bucket) = shaped.get_mut(&hash) {
+            if let Some((index, entry)) = bucket.iter_mut().enumerate().find(|(_, entry)| {
+                shaped_key_matches(
+                    &entry.key,
+                    item,
+                    family_name,
+                    font_size,
+                    line_height,
+                    item.width,
+                )
+            }) {
+                entry.last_used = frame;
+                handles.push((hash, index));
+                continue;
+            }
+        }
+        let family = pick_family(family_name, installed, item.family == FontFamily::Mono);
+        let metrics = Metrics::new(font_size, line_height);
+        let mut buffer = Buffer::new(font_system, metrics);
+        buffer.set_hinting(Hinting::Enabled);
+        buffer.set_wrap(Wrap::None);
+        if let Some(w) = item.width {
+            buffer.set_size(Some(w), None);
+        } else {
+            buffer.set_size(None, None);
+        }
+        let default_attrs = Attrs::new().family(family).weight(Weight(500));
+        let spans: Vec<(&str, Attrs)> = item
+            .spans
+            .iter()
+            .map(|span| {
+                let mut attrs = Attrs::new()
+                    .family(family)
+                    .weight(Weight(500))
+                    .color(glyphon_color(span.color));
+                if span.bold {
+                    attrs = attrs.weight(Weight(700));
+                }
+                if span.italic {
+                    attrs = attrs.style(Style::Italic);
+                }
+                (span.text.as_str(), attrs)
+            })
+            .collect();
+        buffer.set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(font_system, false);
         let key = ShapedKey {
             family: family_name.to_string(),
             font_size_bits: font_size.to_bits(),
@@ -406,64 +524,30 @@ fn shape_items(
                 })
                 .collect(),
         };
-        if let Some(entry) = shaped.get_mut(&key) {
-            entry.last_used = frame;
-        } else {
-            let family = pick_family(family_name, installed, item.family == FontFamily::Mono);
-            let metrics = Metrics::new(font_size, line_height);
-            let mut buffer = Buffer::new(font_system, metrics);
-            buffer.set_hinting(Hinting::Enabled);
-            buffer.set_wrap(Wrap::None);
-            if let Some(w) = item.width {
-                buffer.set_size(Some(w), None);
-            } else {
-                buffer.set_size(None, None);
-            }
-            let default_attrs = Attrs::new().family(family).weight(Weight(500));
-            let spans: Vec<(&str, Attrs)> = item
-                .spans
-                .iter()
-                .map(|span| {
-                    let mut attrs = Attrs::new()
-                        .family(family)
-                        .weight(Weight(500))
-                        .color(glyphon_color(span.color));
-                    if span.bold {
-                        attrs = attrs.weight(Weight(700));
-                    }
-                    if span.italic {
-                        attrs = attrs.style(Style::Italic);
-                    }
-                    (span.text.as_str(), attrs)
-                })
-                .collect();
-            buffer.set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
-            buffer.shape_until_scroll(font_system, false);
-            shaped.insert(
-                key.clone(),
-                ShapedEntry {
-                    buffer,
-                    last_used: frame,
-                },
-            );
-        }
-        keys.push(key);
+        let bucket = shaped.entry(hash).or_default();
+        let index = bucket.len();
+        bucket.push(ShapedEntry {
+            key,
+            buffer,
+            last_used: frame,
+        });
+        handles.push((hash, index));
     }
-    keys
+    handles
 }
 
 fn build_text_areas<'a>(
     items: &[TextItem],
-    keys: &[ShapedKey],
-    shaped: &'a HashMap<ShapedKey, ShapedEntry>,
+    keys: &[(u64, usize)],
+    shaped: &'a HashMap<u64, Vec<ShapedEntry>>,
     width: u32,
     height: u32,
 ) -> Vec<TextArea<'a>> {
     items
         .iter()
         .zip(keys.iter())
-        .filter_map(|(item, key)| {
-            let entry = shaped.get(key)?;
+        .filter_map(|(item, (hash, index))| {
+            let entry = shaped.get(hash)?.get(*index)?;
             let clip = item.clip.unwrap_or((0.0, 0.0, width as f32, height as f32));
             Some(TextArea {
                 buffer: &entry.buffer,
@@ -862,6 +946,7 @@ impl Renderer {
 
         Self {
             surface_is_srgb: surface_format.is_srgb(),
+            surface_format,
             globals_buffer,
             globals_bind_group,
             quad_layout: globals_layout.clone(),
@@ -910,6 +995,53 @@ impl Renderer {
             shaped: HashMap::new(),
             frame: 0,
             viewport_size: (0, 0),
+            #[cfg(target_os = "android")]
+            pending_system_fonts: spawn_system_font_loader(),
+        }
+    }
+
+    /// Whether the background Android fallback-font loader is still running.
+    pub fn has_pending_system_fonts(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.pending_system_fonts.is_some()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            false
+        }
+    }
+
+    /// Merge background-loaded Android system fonts into the font system once
+    /// they arrive. Returns true when the font database changed and text needs
+    /// to be reshaped.
+    pub fn poll_system_fonts(&mut self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            let Some(rx) = &self.pending_system_fonts else {
+                return false;
+            };
+            match rx.try_recv() {
+                Ok(data) => {
+                    self.pending_system_fonts = None;
+                    if !data.is_empty() {
+                        self.font_system = crate::fonts::android_font_system_with_extra(data);
+                        self.ui_family = pick_installed_ui_font(&self.font_system);
+                        self.installed_cache.clear();
+                        self.shaped.clear();
+                    }
+                    true
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_system_fonts = None;
+                    false
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            false
         }
     }
 
@@ -924,6 +1056,159 @@ impl Renderer {
             .any(|f| f.families.iter().any(|(n, _)| n == name));
         self.installed_cache.insert(name.to_string(), found);
         found
+    }
+
+    fn sweep_shaped_cache(&mut self, frame: u64) {
+        let count: usize = self.shaped.values().map(Vec::len).sum();
+        if count <= 512 {
+            return;
+        }
+        if frame.is_multiple_of(120) {
+            self.shaped.retain(|_, bucket| {
+                bucket.retain(|entry| frame.saturating_sub(entry.last_used) < 60);
+                !bucket.is_empty()
+            });
+        }
+        let count: usize = self.shaped.values().map(Vec::len).sum();
+        if count <= 2048 {
+            return;
+        }
+        let mut stale: Vec<(u64, u64, usize)> = Vec::new();
+        for (hash, bucket) in &self.shaped {
+            for (index, entry) in bucket.iter().enumerate() {
+                if entry.last_used < frame {
+                    stale.push((entry.last_used, *hash, index));
+                }
+            }
+        }
+        stale.sort_by_key(|entry| entry.0);
+        let remove_count = count.saturating_sub(2048);
+        let mut per_bucket: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (_, hash, index) in stale.into_iter().take(remove_count) {
+            per_bucket.entry(hash).or_default().push(index);
+        }
+        for (hash, mut indices) in per_bucket {
+            if let Some(bucket) = self.shaped.get_mut(&hash) {
+                indices.sort_unstable_by(|a, b| b.cmp(a));
+                for index in indices {
+                    if index < bucket.len() {
+                        bucket.remove(index);
+                    }
+                }
+            }
+        }
+        self.shaped.retain(|_, bucket| !bucket.is_empty());
+    }
+
+    /// Encode all scene layers in one render pass. Opaque targets render
+    /// directly on the swapchain; transparent targets render to the offscreen
+    /// texture and are composited afterwards.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_scene_pass<'a>(
+        &'a self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &'a TextureView,
+        label: &'static str,
+        clear: wgpu::Color,
+        background_bind_group: Option<&'a BindGroup>,
+        quad_count: u32,
+        below_count: u32,
+        image_count: u32,
+        ui_quad_count: u32,
+        overlay_count: u32,
+        term_ready: bool,
+        ui_ready: bool,
+        overlay_ready: bool,
+        below_owners: &'a [u64],
+        image_owners: &'a [u64],
+    ) {
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(clear),
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        if let Some(background_bind) = background_bind_group {
+            pass.set_pipeline(&self.background_pipeline);
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            pass.set_bind_group(1, background_bind, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        if quad_count > 0 {
+            pass.set_pipeline(&self.quad_pipeline);
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.quad_buffer.slice());
+            pass.draw(0..6, 0..quad_count);
+        }
+        if below_count > 0 {
+            pass.set_pipeline(&self.image_pipeline);
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.below_image_buffer.slice());
+            for (index, owner) in below_owners.iter().enumerate() {
+                if let Some(gpu_image) = self.images.get(owner) {
+                    pass.set_bind_group(1, &gpu_image.bind_group, &[]);
+                    pass.draw(0..6, index as u32..index as u32 + 1);
+                }
+            }
+        }
+        if term_ready {
+            if let Err(err) = self
+                .text_renderer
+                .render(&self.atlas, &self.viewport, &mut pass)
+            {
+                eprintln!("darky: text render failed: {err:?}");
+            }
+        }
+        if image_count > 0 {
+            pass.set_pipeline(&self.image_pipeline);
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.image_buffer.slice());
+            for (index, owner) in image_owners.iter().enumerate() {
+                if let Some(gpu_image) = self.images.get(owner) {
+                    pass.set_bind_group(1, &gpu_image.bind_group, &[]);
+                    pass.draw(0..6, index as u32..index as u32 + 1);
+                }
+            }
+        }
+        if ui_quad_count > 0 {
+            pass.set_pipeline(&self.quad_pipeline);
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.ui_quad_buffer.slice());
+            pass.draw(0..6, 0..ui_quad_count);
+        }
+        if ui_ready {
+            if let Err(err) =
+                self.ui_text_renderer
+                    .render(&self.atlas, &self.viewport, &mut pass)
+            {
+                eprintln!("darky: ui text render failed: {err:?}");
+            }
+        }
+        if overlay_count > 0 {
+            pass.set_pipeline(&self.quad_pipeline);
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.overlay_buffer.slice());
+            pass.draw(0..6, 0..overlay_count);
+        }
+        if overlay_ready {
+            if let Err(err) =
+                self.overlay_text_renderer
+                    .render(&self.atlas, &self.viewport, &mut pass)
+            {
+                eprintln!("darky: overlay text render failed: {err:?}");
+            }
+        }
     }
 
     fn ensure_offscreen(&mut self, device: &Device, width: u32, height: u32) {
@@ -1125,6 +1410,7 @@ impl Renderer {
             width,
             height,
             levels,
+            rendered: None,
         });
     }
 
@@ -1309,7 +1595,10 @@ impl Renderer {
     ) {
         let width = width.max(1);
         let height = height.max(1);
-        self.ensure_offscreen(device, width, height);
+        let direct_target = can_render_direct(transparent, self.surface_format);
+        if !direct_target {
+            self.ensure_offscreen(device, width, height);
+        }
         self.upload_images(device, queue, images);
         let blur_levels = if self.background.is_some() {
             kawase_levels(background_blur, width, height)
@@ -1340,10 +1629,7 @@ impl Renderer {
         // in the per-frame TextArea.
         self.frame = self.frame.wrapping_add(1);
         let frame = self.frame;
-        if self.shaped.len() > 512 && frame.is_multiple_of(120) {
-            self.shaped
-                .retain(|_, entry| frame.saturating_sub(entry.last_used) < 60);
-        }
+        self.sweep_shaped_cache(frame);
         let mono_name = self.mono_family.clone();
         let ui_name = self.ui_family.clone();
         let mono_installed = self.is_installed(&mono_name);
@@ -1378,23 +1664,6 @@ impl Renderer {
             mono_installed,
             ui_installed,
         );
-        // Bound the shaping cache immediately during fast bursts of output.
-        // Only evict entries from earlier frames so the current frame's text
-        // is never dropped before it is drawn.
-        if self.shaped.len() > 2048 {
-            let mut stale: Vec<(u64, _)> = self
-                .shaped
-                .iter()
-                .filter(|(_, entry)| entry.last_used < frame)
-                .map(|(key, entry)| (entry.last_used, key.clone()))
-                .collect();
-            stale.sort_by_key(|(used, _)| *used);
-            let remove_count = self.shaped.len().saturating_sub(2048);
-            for (_, key) in stale.into_iter().take(remove_count) {
-                self.shaped.remove(&key);
-            }
-        }
-
         if self.viewport_size != (width, height) {
             self.viewport.update(queue, Resolution { width, height });
             self.viewport_size = (width, height);
@@ -1535,14 +1804,20 @@ impl Renderer {
                 .write(device, queue, bytemuck::cast_slice(&below_instances));
         }
 
-        let offscreen = self.offscreen.as_ref().expect("offscreen created");
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("darky frame"),
         });
 
         let active_blur_levels =
             blur_levels.min(self.blur_chain.as_ref().map_or(0, |chain| chain.levels.len()));
-        if active_blur_levels > 0 {
+        let blur_generation = self.background.as_ref().map(|background| background.generation);
+        let blur_cache_key = blur_generation.map(|generation| (generation, active_blur_levels));
+        let needs_blur = active_blur_levels > 0
+            && self
+                .blur_chain
+                .as_ref()
+                .is_some_and(|chain| chain.rendered != blur_cache_key);
+        if needs_blur {
             if let (Some(background), Some(chain)) =
                 (self.background.as_ref(), self.blur_chain.as_ref())
             {
@@ -1594,6 +1869,9 @@ impl Renderer {
                     pass.draw(0..6, 0..1);
                 }
             }
+            if let Some(chain) = self.blur_chain.as_mut() {
+                chain.rendered = blur_cache_key;
+            }
         }
         let background_bind_group = if active_blur_levels > 0 {
             self.blur_chain
@@ -1604,127 +1882,43 @@ impl Renderer {
             self.background.as_ref().map(|background| &background.bind_group)
         };
 
-        {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("darky offscreen pass"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &offscreen.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        // The terminal/topbar quads paint the background with
-                        // their own alpha; starting transparent avoids
-                        // double-blending it and keeps text fully opaque.
-                        load: LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            if let Some(background_bind) = background_bind_group {
-                pass.set_pipeline(&self.background_pipeline);
-                pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                pass.set_bind_group(1, background_bind, &[]);
-                pass.draw(0..6, 0..1);
-            }
-
-            if quad_count > 0 {
-                pass.set_pipeline(&self.quad_pipeline);
-                pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.quad_buffer.slice());
-                pass.draw(0..6, 0..quad_count);
-            }
-
-            if below_count > 0 {
-                pass.set_pipeline(&self.image_pipeline);
-                pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.below_image_buffer.slice());
-                for (index, owner) in below_owners.iter().enumerate() {
-                    if let Some(gpu_image) = self.images.get(owner) {
-                        pass.set_bind_group(1, &gpu_image.bind_group, &[]);
-                        pass.draw(0..6, index as u32..index as u32 + 1);
-                    }
-                }
-            }
-
-            if term_ready {
-                if let Err(err) = self
-                    .text_renderer
-                    .render(&self.atlas, &self.viewport, &mut pass)
-                {
-                    eprintln!("darky: text render failed: {err:?}");
-                }
-            }
-
-            if image_count > 0 {
-                pass.set_pipeline(&self.image_pipeline);
-                pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.image_buffer.slice());
-                for (index, owner) in image_owners.iter().enumerate() {
-                    if let Some(gpu_image) = self.images.get(owner) {
-                        pass.set_bind_group(1, &gpu_image.bind_group, &[]);
-                        pass.draw(0..6, index as u32..index as u32 + 1);
-                    }
-                }
-            }
-        }
-
-        {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("darky ui pass"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &offscreen.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Load,
-                        store: StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            if ui_quad_count > 0 {
-                pass.set_pipeline(&self.quad_pipeline);
-                pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.ui_quad_buffer.slice());
-                pass.draw(0..6, 0..ui_quad_count);
-            }
-
-            if ui_ready {
-                if let Err(err) =
-                    self.ui_text_renderer
-                        .render(&self.atlas, &self.viewport, &mut pass)
-                {
-                    eprintln!("darky: ui text render failed: {err:?}");
-                }
-            }
-
-            if overlay_count > 0 {
-                pass.set_pipeline(&self.quad_pipeline);
-                pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.overlay_buffer.slice());
-                pass.draw(0..6, 0..overlay_count);
-            }
-
-            if overlay_ready {
-                if let Err(err) =
-                    self.overlay_text_renderer
-                        .render(&self.atlas, &self.viewport, &mut pass)
-                {
-                    eprintln!("darky: overlay text render failed: {err:?}");
-                }
-            }
-        }
-
-        {
+        if direct_target {
+            self.encode_scene_pass(
+                &mut encoder,
+                target,
+                "darky direct pass",
+                wgpu::Color::BLACK,
+                background_bind_group,
+                quad_count,
+                below_count,
+                image_count,
+                ui_quad_count,
+                overlay_count,
+                term_ready,
+                ui_ready,
+                overlay_ready,
+                &below_owners,
+                &image_owners,
+            );
+        } else {
+            let offscreen = self.offscreen.as_ref().expect("offscreen created");
+            self.encode_scene_pass(
+                &mut encoder,
+                &offscreen.view,
+                "darky scene pass",
+                wgpu::Color::TRANSPARENT,
+                background_bind_group,
+                quad_count,
+                below_count,
+                image_count,
+                ui_quad_count,
+                overlay_count,
+                term_ready,
+                ui_ready,
+                overlay_ready,
+                &below_owners,
+                &image_owners,
+            );
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("darky composite pass"),
                 color_attachments: &[Some(RenderPassColorAttachment {
@@ -1757,6 +1951,10 @@ impl Renderer {
             None => true,
         })
     }
+}
+
+fn can_render_direct(transparent: bool, format: TextureFormat) -> bool {
+    !transparent && format == OFFSCREEN_FORMAT
 }
 
 fn pick_family(name: &str, installed: bool, mono: bool) -> Family<'_> {
@@ -1896,6 +2094,71 @@ mod tests {
         let curl = Quad::rect(0.0, 0.0, 8.0, 4.0, [1.0; 4])
             .procedural(ProceduralKind::Undercurl, [1.2, 1.0, 1.0, 0.0]);
         assert_eq!(quad_instance(curl).params[3], 5.0);
+    }
+
+    #[test]
+    fn shaped_key_hash_and_match_track_every_shaping_input() {
+        use crate::scene::{TextItem, TextSpan};
+        let mut item = TextItem::single(
+            0.0,
+            0.0,
+            14.0,
+            [0.9, 0.9, 0.9, 1.0],
+            FontFamily::Mono,
+            "hello",
+        );
+        let h1 = shaped_key_hash(&item, "JetBrains Mono", 14.0, 19.0, None);
+        let h2 = shaped_key_hash(&item, "JetBrains Mono", 14.0, 19.0, None);
+        assert_eq!(h1, h2);
+        let key = ShapedKey {
+            family: "JetBrains Mono".to_string(),
+            font_size_bits: 14.0f32.to_bits(),
+            line_height_bits: 19.0f32.to_bits(),
+            width_bits: None,
+            spans: item
+                .spans
+                .iter()
+                .map(|span| ShapedSpan {
+                    text: span.text.clone(),
+                    color_bits: span.color.map(f32::to_bits),
+                    bold: span.bold,
+                    italic: span.italic,
+                })
+                .collect(),
+        };
+        assert!(shaped_key_matches(
+            &key,
+            &item,
+            "JetBrains Mono",
+            14.0,
+            19.0,
+            None
+        ));
+        item.spans.push(TextSpan::new("!", [1.0, 0.0, 0.0, 1.0]));
+        assert_ne!(
+            h1,
+            shaped_key_hash(&item, "JetBrains Mono", 14.0, 19.0, None)
+        );
+        assert!(!shaped_key_matches(
+            &key,
+            &item,
+            "JetBrains Mono",
+            14.0,
+            19.0,
+            None
+        ));
+        assert_ne!(
+            h1,
+            shaped_key_hash(&item, "JetBrains Mono", 14.0, 19.0, Some(120.0))
+        );
+    }
+
+    #[test]
+    fn opaque_surfaces_render_directly_only_for_supported_formats() {
+        assert!(can_render_direct(false, OFFSCREEN_FORMAT));
+        assert!(!can_render_direct(true, OFFSCREEN_FORMAT));
+        assert!(!can_render_direct(false, TextureFormat::Bgra8UnormSrgb));
+        assert!(!can_render_direct(false, TextureFormat::Rgba8Unorm));
     }
 
     #[test]

@@ -192,6 +192,31 @@ case " ${RUSTFLAGS:-} " in
     *) export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-z,max-page-size=16384" ;;
 esac
 
+check_page_alignment() {
+    local elf="$1"
+    local readelf="$TOOLCHAIN/llvm-readelf"
+    if [ ! -x "$readelf" ]; then
+        echo "build-android: missing NDK tool: $readelf" >&2
+        exit 1
+    fi
+    if [ ! -f "$elf" ]; then
+        echo "build-android: missing ELF file: $elf" >&2
+        exit 1
+    fi
+    local aligns
+    aligns="$("$readelf" -l "$elf" | awk '$1 == "LOAD" { print $NF }')"
+    if [ -z "$aligns" ]; then
+        echo "build-android: no PT_LOAD segments found in $elf" >&2
+        exit 1
+    fi
+    while IFS= read -r align; do
+        if [ $((align)) -lt 16384 ]; then
+            echo "build-android: $elf has PT_LOAD alignment $align (< 16 KB)" >&2
+            exit 1
+        fi
+    done <<< "$aligns"
+}
+
 libs=()
 for target in "${TARGETS[@]}"; do
     abi="$(abi_for "$target")"
@@ -215,22 +240,7 @@ for target in "${TARGETS[@]}"; do
         echo "build-android: missing built library: $so" >&2
         exit 1
     fi
-    readelf="$TOOLCHAIN/llvm-readelf"
-    if [ ! -x "$readelf" ]; then
-        echo "build-android: missing NDK tool: $readelf" >&2
-        exit 1
-    fi
-    load_aligns="$("$readelf" -l "$so" | awk '$1 == "LOAD" { print $NF }')"
-    if [ -z "$load_aligns" ]; then
-        echo "build-android: no PT_LOAD segments found in $so" >&2
-        exit 1
-    fi
-    while IFS= read -r align; do
-        if [ $((align)) -lt 16384 ]; then
-            echo "build-android: $so has PT_LOAD alignment $align (< 16 KB)" >&2
-            exit 1
-        fi
-    done <<< "$load_aligns"
+    check_page_alignment "$so"
     mkdir -p "$STAGE/lib/$abi"
     cp "$so" "$STAGE/lib/$abi/libdarky_app.so"
     libs+=("$abi")
@@ -243,6 +253,12 @@ for abi in "${libs[@]}"; do
     GUEST_ABI_ARGS+=(--abi "$(guest_abi_for "$abi")")
 done
 python3 "$ROOT/scripts/android-rootfs.py" "${GUEST_ABI_ARGS[@]}" --out "$ANDROID_STAGE"
+
+# Every native ELF placed in lib/<abi>/ must be 16 KB page-size compatible,
+# not just libdarky_app.so.
+while IFS= read -r native_lib; do
+    check_page_alignment "$native_lib"
+done < <(find "$ANDROID_STAGE" -path '*/native/*' -type f -name '*.so*' | sort)
 
 echo "==> Compiling Android Java layer"
 JAVA_SRC="$ROOT/packaging/android/src"
@@ -308,18 +324,20 @@ with zipfile.ZipFile(apk, "a") as zf:
         guest_abi = guest_abis[target]
         data = (stage / "lib" / abi / "libdarky_app.so").read_bytes()
         zf.writestr(f"lib/{abi}/libdarky_app.so", data, compress_type=zipfile.ZIP_STORED)
-        runtime_zip = stage / "android-assets" / guest_abi / "runtime.zip"
-        with zipfile.ZipFile(runtime_zip) as runtime:
-            for source, name in (
-                ("bin/proot", "libdarky_proot.so"),
-                ("libexec/proot/loader", "libdarky_proot_loader.so"),
-                ("lib/libtalloc.so.2", "libtalloc.so.2"),
-            ):
-                zf.writestr(
-                    f"lib/{abi}/{name}",
-                    runtime.read(source),
-                    compress_type=zipfile.ZIP_STORED,
-                )
+        native_dir = stage / "android-assets" / guest_abi / "native"
+        for name in (
+            "libdarky_proot.so",
+            "libdarky_proot_loader.so",
+            "libtalloc.so.2",
+        ):
+            library = native_dir / name
+            if not library.is_file():
+                raise SystemExit(f"missing Android native runtime library: {library}")
+            zf.writestr(
+                f"lib/{abi}/{name}",
+                library.read_bytes(),
+                compress_type=zipfile.ZIP_STORED,
+            )
         for name in ("rootfs.zip", "runtime.zip", "version"):
             asset = stage / "android-assets" / guest_abi / name
             if not asset.is_file():

@@ -1,0 +1,488 @@
+use crate::*;
+
+impl App {
+    pub(crate) fn toggle_block_selection(&mut self) {
+        self.selection_block = !self.selection_block;
+        let mode = if self.selection_block {
+            SelectionMode::Block
+        } else {
+            SelectionMode::Linear
+        };
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if let Some(selection) = &mut tab.selection {
+                selection.mode = mode;
+            }
+        }
+        self.request_redraw();
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn refresh_android_rc_state(&mut self) {
+        let (enabled, token) = crate::android::rc_intent_state();
+        self.ui.android_rc_enabled = enabled;
+        self.ui.android_rc_token = token;
+    }
+
+    pub(crate) fn toggle_settings(&mut self) {
+        self.ui.settings_open = !self.ui.settings_open;
+        if self.ui.settings_open {
+            #[cfg(target_os = "android")]
+            self.refresh_android_rc_state();
+        }
+        self.ui.theme_menu_open = false;
+        self.ui.starship_menu_open = false;
+        self.ui.android_help = false;
+        self.ui.settings_scroll = 0.0;
+        self.ui.settings_notice = None;
+        self.ui.drag_slider = None;
+        self.request_redraw();
+    }
+
+    pub(crate) fn close_settings(&mut self) {
+        self.ui.settings_open = false;
+        self.ui.theme_menu_open = false;
+        self.ui.starship_menu_open = false;
+        self.ui.android_help = false;
+        self.ui.settings_scroll = 0.0;
+        self.ui.settings_notice = None;
+        self.ui.drag_slider = None;
+        self.request_redraw();
+    }
+
+    pub(crate) fn pick_starship_theme(&mut self, palette: &str) {
+        let msg = messages(self.lang);
+        let path = integrations::starship_config_path();
+        match integrations::apply_starship_palette(&path, palette) {
+            Ok(()) => {
+                self.config.starship_theme = palette.to_string();
+                let short = integrations::palette_short(palette);
+                let label = self
+                    .presets
+                    .themes
+                    .get(short)
+                    .map(|theme| i18n::theme_label(self.lang, short, &theme.name))
+                    .unwrap_or_else(|| palette.to_string());
+                if integrations::find_starship().is_some() {
+                    match integrations::enable_starship_prompt(&self.config.shell) {
+                        Ok(_) => {
+                            self.ui.settings_notice =
+                                Some((fmt_arg(msg.starship_saved, &label), false));
+                        }
+                        Err(err) => {
+                            self.ui.settings_notice =
+                                Some((format!("{}{err}", msg.starship_init_failed), true));
+                        }
+                    }
+                } else {
+                    self.start_starship_install();
+                }
+                self.schedule_save();
+            }
+            Err(err) => {
+                self.ui.settings_notice = Some((format!("{}{err}", msg.starship_failed), true));
+            }
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn start_starship_install(&mut self) {
+        if self.starship_installing {
+            return;
+        }
+        self.starship_installing = true;
+        self.ui.settings_notice =
+            Some((messages(self.lang).starship_installing.to_string(), false));
+        let slot = Arc::clone(&self.starship_install_slot);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let outcome = integrations::install_starship_local();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(outcome);
+            }
+            proxy.wake_up();
+        });
+        self.request_redraw();
+    }
+
+    pub(crate) fn poll_starship_install(&mut self) {
+        let result = self
+            .starship_install_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let Some(outcome) = result else {
+            return;
+        };
+        self.starship_installing = false;
+        let msg = messages(self.lang);
+        match outcome {
+            Ok(_) => match integrations::enable_starship_prompt(&self.config.shell) {
+                Ok(_) => {
+                    self.ui.settings_notice = Some((msg.starship_installed.to_string(), false));
+                }
+                Err(err) => {
+                    self.ui.settings_notice =
+                        Some((format!("{}{err}", msg.starship_init_failed), true));
+                }
+            },
+            Err(err) => {
+                self.ui.settings_notice =
+                    Some((format!("{}{err}", msg.starship_install_failed), true));
+            }
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn update_slider(&mut self, kind: SliderKind, rect: Rect, x: f32) {
+        let t = if rect.w > 0.0 {
+            ((x - rect.x) / rect.w).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (min, max) = kind.range();
+        let raw = min + (max - min) * t;
+        match kind {
+            SliderKind::FontSize => {
+                self.config.font_size = raw.round().clamp(10.0, 22.0);
+            }
+            SliderKind::LineHeight => {
+                self.config.line_height = ((raw * 100.0).round() / 100.0).clamp(1.0, 1.6);
+            }
+            SliderKind::Padding => {
+                self.config.padding = raw.round().clamp(0.0, 28.0);
+            }
+        }
+        self.apply_config();
+        self.schedule_save();
+    }
+
+    pub(crate) fn handle_hit(&mut self, hit: HitBox, _x: f32, _y: f32, event_loop: &dyn ActiveEventLoop) {
+        let keep_menu = matches!(
+            hit.action,
+            HitAction::ThemeMenuToggle
+                | HitAction::Theme(_)
+                | HitAction::StarshipMenuToggle
+                | HitAction::StarshipPick(_)
+        );
+        if !keep_menu {
+            self.ui.theme_menu_open = false;
+            self.ui.starship_menu_open = false;
+        }
+        match hit.action {
+            HitAction::PaletteItem(index) => {
+                if self.palette_open {
+                    if let Some(cmd) = self.palette_filtered.get(index).copied() {
+                        self.close_palette();
+                        self.execute_palette(cmd.id);
+                    }
+                }
+            }
+            HitAction::PasteConfirm => self.confirm_paste(),
+            HitAction::PasteCancel => self.cancel_paste(),
+            HitAction::ClipboardReadConfirm => self.confirm_clipboard_read(),
+            HitAction::ClipboardReadCancel => self.cancel_clipboard_read(),
+            HitAction::Osc52ReadPolicyToggle => {
+                self.config.osc52_read_policy =
+                    next_osc52_read_policy(&self.config.osc52_read_policy).to_string();
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::SearchBar => {}
+            HitAction::SearchCase => {
+                self.search_case = !self.search_case;
+                self.recompute_search();
+                self.request_redraw();
+            }
+            HitAction::SearchRegex => {
+                self.search_regex = !self.search_regex;
+                self.recompute_search();
+                self.request_redraw();
+            }
+            HitAction::SearchWholeWord => {
+                self.search_whole_word = !self.search_whole_word;
+                self.recompute_search();
+                self.request_redraw();
+            }
+            HitAction::SearchPrev => self.step_search(false),
+            HitAction::SearchNext => self.step_search(true),
+            HitAction::SearchClose => {
+                if self.search_open {
+                    self.toggle_search();
+                }
+            }
+            HitAction::CursorStyle(style) => {
+                self.config.cursor_style = style;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::CursorBlinkToggle => {
+                self.config.cursor_blink = !self.config.cursor_blink;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::CloseOnExitToggle => {
+                self.config.close_on_exit = !self.config.close_on_exit;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::ConfirmPasteToggle => {
+                self.config.confirm_paste = !self.config.confirm_paste;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::AllowOsc52Toggle => {
+                self.config.allow_osc52 = !self.config.allow_osc52;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::AndroidGuide => {
+                self.ui.android_help = true;
+                self.request_redraw();
+            }
+            HitAction::AndroidGuideClose => {
+                self.ui.android_help = false;
+                self.request_redraw();
+            }
+            HitAction::AndroidOpenAppSettings => {
+                #[cfg(target_os = "android")]
+                crate::android::open_app_settings();
+            }
+            HitAction::AndroidOpenDeveloperSettings => {
+                #[cfg(target_os = "android")]
+                crate::android::open_developer_settings();
+            }
+            HitAction::AndroidGrantStorage => {
+                #[cfg(target_os = "android")]
+                crate::android::request_storage_access_settings();
+            }
+            HitAction::AndroidResetRootfs => {
+                #[cfg(target_os = "android")]
+                {
+                    if self.ui.android_reset_confirm {
+                        self.ui.android_reset_confirm = false;
+                        if crate::android::request_guest_reset() {
+                            self.show_toast(messages(self.lang).android_reset_requested, false);
+                        }
+                    } else {
+                        self.ui.android_reset_confirm = true;
+                        self.request_redraw();
+                    }
+                }
+            }
+            HitAction::AndroidAllowNotifications => {
+                #[cfg(target_os = "android")]
+                crate::android::request_notification_permission();
+            }
+            HitAction::AndroidRcEnable | HitAction::AndroidRcRegenerate => {
+                #[cfg(target_os = "android")]
+                {
+                    let msg = messages(self.lang);
+                    if let Some(token) = crate::android::enable_rc_intent(true) {
+                        self.ui.android_rc_enabled = true;
+                        self.ui.android_rc_token = token;
+                        self.show_toast(msg.android_rc_enabled, false);
+                    } else {
+                        self.show_toast(msg.android_rc_failed, true);
+                    }
+                    self.request_redraw();
+                }
+            }
+            HitAction::AndroidRcCopy => {
+                #[cfg(target_os = "android")]
+                {
+                    let msg = messages(self.lang);
+                    if self.ui.android_rc_token.is_empty() {
+                        let (enabled, token) = crate::android::rc_intent_state();
+                        self.ui.android_rc_enabled = enabled;
+                        self.ui.android_rc_token = token;
+                    }
+                    if !self.ui.android_rc_token.is_empty()
+                        && self.clipboard_store(self.ui.android_rc_token.clone())
+                    {
+                        self.show_toast(msg.android_rc_copied, false);
+                    } else {
+                        self.show_toast(msg.copy_failed, true);
+                    }
+                    self.request_redraw();
+                }
+            }
+            HitAction::AndroidRcDisable => {
+                #[cfg(target_os = "android")]
+                {
+                    let msg = messages(self.lang);
+                    if crate::android::disable_rc_intent() {
+                        self.ui.android_rc_enabled = false;
+                        self.ui.android_rc_token.clear();
+                        self.show_toast(msg.android_rc_disabled, false);
+                    } else {
+                        self.show_toast(msg.android_rc_failed, true);
+                    }
+                    self.request_redraw();
+                }
+            }
+            HitAction::GuestSetupRetry => {
+                #[cfg(target_os = "android")]
+                {
+                    crate::android::retry_guest_setup();
+                    self.request_redraw();
+                }
+            }
+            HitAction::NewTab => {
+                self.add_tab();
+                self.request_redraw();
+            }
+            HitAction::CloseTab(index) => {
+                self.close_group_at(index);
+                if self.tabs.is_empty() {
+                    event_loop.exit();
+                }
+            }
+            HitAction::SelectTab(index) => self.select_group(index),
+            HitAction::SettingsToggle => self.toggle_settings(),
+            HitAction::SettingsClose => self.close_settings(),
+            HitAction::SettingsTab(tab) => {
+                self.ui.settings_tab = tab;
+                self.ui.settings_scroll = 0.0;
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                        self.ui.drag_slider = None;
+                self.request_redraw();
+            }
+            HitAction::WinMin => {
+                if let Some(window) = &self.window {
+                    window.set_minimized(true);
+                }
+            }
+            HitAction::WinMax => {
+                if let Some(window) = &self.window {
+                    window.set_maximized(!window.is_maximized());
+                }
+            }
+            HitAction::WinClose => {
+                self.flush_save();
+                self.save_session();
+                event_loop.exit();
+            }
+            HitAction::ThemeMenuToggle => {
+                self.ui.theme_menu_open = !self.ui.theme_menu_open;
+                self.ui.starship_menu_open = false;
+                self.request_redraw();
+            }
+            HitAction::StarshipMenuToggle => {
+                self.ui.starship_menu_open = !self.ui.starship_menu_open;
+                self.ui.theme_menu_open = false;
+                self.request_redraw();
+            }
+            HitAction::Theme(id) => {
+                if COLOR_THEMES.contains(&id.as_str()) {
+                    self.config.theme = id;
+                    self.ui.theme_menu_open = false;
+                    self.apply_config();
+                    self.schedule_save();
+                }
+            }
+            HitAction::Mode(id) => {
+                if is_valid_mode(&id) {
+                    self.config.mode = id;
+                    self.ui.theme_menu_open = false;
+                    self.ui.starship_menu_open = false;
+                    self.apply_config();
+                    self.schedule_save();
+                }
+            }
+            HitAction::StarshipPick(palette) => {
+                self.ui.starship_menu_open = false;
+                self.pick_starship_theme(&palette);
+            }
+            HitAction::Slider(kind) => {
+                self.ui.drag_slider = Some(kind);
+                self.update_slider(kind, hit.rect, _x);
+            }
+            HitAction::Noop => {}
+            HitAction::RestoreSessionToggle => {
+                self.config.restore_session = !self.config.restore_session;
+                if !self.config.restore_session {
+                    if let Err(err) = app_config::remove_session() {
+                        eprintln!("darky: could not clear session: {err}");
+                    }
+                } else {
+                    self.save_session();
+                }
+                self.schedule_save();
+                self.request_redraw();
+            }
+            HitAction::Reset => {
+                let defaults = Config::defaults(&self.presets);
+                self.config = defaults;
+                if let Err(err) = app_config::remove_session() {
+                    eprintln!("darky: could not clear session: {err}");
+                }
+                // Reset also restores the active Starship palette on disk.
+                let _ = integrations::apply_starship_palette(
+                    &integrations::starship_config_path(),
+                    &self.config.starship_theme,
+                );
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                self.ui.settings_notice = None;
+                self.ui.settings_scroll = 0.0;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::CopySelection => self.copy_selection(),
+            HitAction::PasteClipboard => self.paste_into_terminal(),
+            HitAction::SelectAll => self.select_all(),
+            HitAction::SearchToggle => self.toggle_search(),
+            HitAction::PaletteToggle => {
+                if self.palette_open {
+                    self.close_palette();
+                } else {
+                    self.open_palette();
+                }
+            }
+            HitAction::SelectionHandle(_) => {}
+            HitAction::SelectionBlockToggle => self.toggle_block_selection(),
+            HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
+            HitAction::BroadcastToggle => {
+                self.broadcast = BroadcastMode::Off;
+                self.save_session();
+                self.request_redraw();
+            }
+            HitAction::ZoomToggle => self.toggle_pane_zoom(),
+            HitAction::FlowResume => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.flow_paused = false;
+                    let pty_id = tab.pty;
+                    if let Some(id) = pty_id {
+                        let _ = self.pty.write_bytes(id, b"\x11");
+                    }
+                }
+                self.request_redraw();
+            }
+            HitAction::PaletteCommand(id) => self.execute_palette(&id),
+            HitAction::HintPick(index) => {
+                if self.hints_open && index < self.hint_matches.len() {
+                    self.hint_picked = Some(index);
+                    self.request_redraw();
+                }
+            }
+            HitAction::HintOpen(index) => self.open_hint(index),
+            HitAction::HintCopy(index) => self.copy_hint(index),
+            HitAction::HintPaste(index) => self.paste_hint(index),
+            HitAction::HintClose => self.close_hints(),
+            HitAction::OverlayItem(index) => self.activate_list_item(index),
+            HitAction::OverlayClose => {
+                if self.list_mode.is_some() {
+                    self.close_list();
+                }
+            }
+            HitAction::KeybarPage(page) => {
+                self.ui.mobile_keybar_page = page % 3;
+                self.request_redraw();
+            }
+            HitAction::SelectionOpenUrl(url) => open_url(&url),
+            HitAction::SelectionOutputBlock => self.select_output_block_for_selection(),
+            HitAction::SelectionShare => self.share_selection(),
+        }
+    }
+}

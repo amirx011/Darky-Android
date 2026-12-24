@@ -1,15 +1,16 @@
-#![cfg_attr(target_os = "android", allow(dead_code, unused_imports))]
-
 //! Detect the desktop's light/dark colour-scheme preference.
 //!
 //! The XDG desktop portal is the primary source; gsettings and KDE's
 //! `kdeglobals` are fallbacks for sessions without a portal or `gdbus`.
 
+#[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+#[cfg(not(target_os = "android"))]
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program)
         .args(args)
@@ -26,6 +27,7 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
 /// Parse the portal's `org.freedesktop.appearance color-scheme` reply.
 ///
 /// `1` prefers dark, `2` prefers light and `0` means no preference.
+#[cfg(not(target_os = "android"))]
 pub fn parse_portal_color_scheme(output: &str) -> Option<bool> {
     let at = output.find("uint32")?;
     let digits: String = output[at + 6..]
@@ -40,6 +42,7 @@ pub fn parse_portal_color_scheme(output: &str) -> Option<bool> {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn portal_prefers_light() -> Option<bool> {
     let output = command_output(
         "gdbus",
@@ -59,6 +62,7 @@ fn portal_prefers_light() -> Option<bool> {
     parse_portal_color_scheme(&output)
 }
 
+#[cfg(not(target_os = "android"))]
 fn gsettings_get(schema: &str, key: &str) -> Option<String> {
     let value = command_output("gsettings", &["get", schema, key])?;
     Some(
@@ -72,10 +76,12 @@ fn gsettings_get(schema: &str, key: &str) -> Option<String> {
 
 /// A GTK theme containing "dark" means the desktop prefers a dark scheme
 /// (so it does *not* prefer light).
+#[cfg(not(target_os = "android"))]
 pub fn gtk_theme_prefers_light(name: &str) -> bool {
     !name.to_ascii_lowercase().contains("dark")
 }
 
+#[cfg(not(target_os = "android"))]
 fn gsettings_prefers_light() -> Option<bool> {
     if let Some(scheme) = gsettings_get("org.gnome.desktop.interface", "color-scheme") {
         match scheme.as_str() {
@@ -91,6 +97,7 @@ fn gsettings_prefers_light() -> Option<bool> {
 
 /// Read `[Colors:Window] BackgroundNormal` from `kdeglobals` text and decide
 /// whether the window background is light.
+#[cfg(not(target_os = "android"))]
 pub fn parse_kde_background_normal(text: &str) -> Option<bool> {
     let mut in_window = false;
     for line in text.lines() {
@@ -120,6 +127,7 @@ pub fn parse_kde_background_normal(text: &str) -> Option<bool> {
     None
 }
 
+#[cfg(not(target_os = "android"))]
 fn kde_prefers_light() -> Option<bool> {
     let dir = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
@@ -150,23 +158,34 @@ pub struct SystemAppearance {
 }
 
 impl SystemAppearance {
+    /// On Android `poll` is ignored: UI-mode changes arrive on the channel
+    /// from `DarkyActivity.onConfigurationChanged`. Desktop sessions keep the
+    /// timer because there is no desktop portal event source here.
     pub fn start(poll: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
-        let _ = std::thread::Builder::new()
-            .name("darky-appearance".into())
-            .spawn(move || {
-                let mut last = detect_system_light();
-                loop {
-                    std::thread::sleep(poll);
-                    let current = detect_system_light();
-                    if current != last {
-                        last = current;
-                        if tx.send(current).is_err() {
-                            break;
+        #[cfg(target_os = "android")]
+        {
+            let _ = poll;
+            crate::android::set_system_light_sender(tx);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = std::thread::Builder::new()
+                .name("darky-appearance".into())
+                .spawn(move || {
+                    let mut last = detect_system_light();
+                    loop {
+                        std::thread::sleep(poll);
+                        let current = detect_system_light();
+                        if current != last {
+                            last = current;
+                            if tx.send(current).is_err() {
+                                break;
+                            }
                         }
                     }
-                }
-            });
+                });
+        }
         Self { rx }
     }
 
@@ -180,7 +199,7 @@ impl SystemAppearance {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
 

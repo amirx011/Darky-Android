@@ -8,8 +8,11 @@
 //! `hicolor`. SVG icons are rendered with resvg, PNG icons decoded in-process.
 
 use darky_term::Image;
+#[cfg(not(target_os = "android"))]
 use std::collections::VecDeque;
+#[cfg(not(target_os = "android"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
 use std::process::{Command, Stdio};
 
 pub const LOGO_SMALL_ID: u32 = 0xFFFF_FFE0;
@@ -27,9 +30,11 @@ pub const ICON_FLAG_MAX: u8 = 1 << 1;
 pub const ICON_FLAG_RESTORE: u8 = 1 << 2;
 pub const ICON_FLAG_CLOSE: u8 = 1 << 3;
 
+#[cfg(not(target_os = "android"))]
 const ICON_SIZE: u32 = 64;
 
 #[derive(Clone, Debug)]
+#[cfg(not(target_os = "android"))]
 struct SourceIcon {
     width: u32,
     height: u32,
@@ -38,6 +43,7 @@ struct SourceIcon {
 }
 
 #[derive(Clone, Debug, Default)]
+#[cfg(not(target_os = "android"))]
 pub struct WindowIconSources {
     min: Option<SourceIcon>,
     max: Option<SourceIcon>,
@@ -45,6 +51,7 @@ pub struct WindowIconSources {
     close: Option<SourceIcon>,
 }
 
+#[cfg(not(target_os = "android"))]
 impl WindowIconSources {
     pub fn load() -> Self {
         let ctx = ThemeContext::from_env();
@@ -143,6 +150,7 @@ impl WindowIconSources {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl SourceIcon {
     fn image(&self, id: u32, tint: [u8; 3], force_tint: bool, generation: u64) -> Image {
         let pixels = if force_tint || self.monochrome {
@@ -170,6 +178,7 @@ impl SourceIcon {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 struct ThemeContext {
     config_home: PathBuf,
     data_home: PathBuf,
@@ -178,6 +187,7 @@ struct ThemeContext {
     override_theme: Option<String>,
 }
 
+#[cfg(not(target_os = "android"))]
 impl ThemeContext {
     fn from_env() -> Self {
         let home = env_path("HOME").unwrap_or_default();
@@ -254,12 +264,14 @@ impl ThemeContext {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn env_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
 
+#[cfg(not(target_os = "android"))]
 fn push_unique(list: &mut Vec<PathBuf>, dir: PathBuf) {
     if !list.iter().any(|existing| existing == &dir) {
         list.push(dir);
@@ -268,12 +280,14 @@ fn push_unique(list: &mut Vec<PathBuf>, dir: PathBuf) {
 
 /// Active KWin window decoration (`kwinrc` `[org.kde.kdecoration2]` or `3`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(not(target_os = "android"))]
 pub struct KdeDecoration {
     pub library: String,
     pub theme: String,
 }
 
 /// Read the KWin decoration library and theme from `kwinrc` text.
+#[cfg(not(target_os = "android"))]
 pub fn parse_kwin_decoration(text: &str) -> Option<KdeDecoration> {
     let mut library = String::new();
     let mut theme = String::new();
@@ -310,6 +324,7 @@ pub fn parse_kwin_decoration(text: &str) -> Option<KdeDecoration> {
     found.then_some(KdeDecoration { library, theme })
 }
 
+#[cfg(not(target_os = "android"))]
 fn kde_aurorae_theme_dir(ctx: &ThemeContext, theme: &str) -> Option<PathBuf> {
     if theme.trim().is_empty() {
         return None;
@@ -331,6 +346,7 @@ fn kde_aurorae_theme_dir(ctx: &ThemeContext, theme: &str) -> Option<PathBuf> {
     })
 }
 
+#[cfg(not(target_os = "android"))]
 fn gsettings_icon_theme() -> Option<String> {
     let output = Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", "icon-theme"])
@@ -351,6 +367,7 @@ fn gsettings_icon_theme() -> Option<String> {
 }
 
 /// Read `[Icons] Theme` from the text of `kdeglobals`.
+#[cfg(not(target_os = "android"))]
 pub fn parse_kde_icon_theme(text: &str) -> Option<String> {
     let mut in_icons = false;
     for line in text.lines() {
@@ -376,6 +393,7 @@ pub fn parse_kde_icon_theme(text: &str) -> Option<String> {
 }
 
 /// Read `gtk-icon-theme-name` from a GTK `settings.ini` file.
+#[cfg(not(target_os = "android"))]
 pub fn parse_gtk_icon_theme(text: &str) -> Option<String> {
     for line in text.lines() {
         let line = line.trim();
@@ -392,6 +410,7 @@ pub fn parse_gtk_icon_theme(text: &str) -> Option<String> {
     None
 }
 
+#[cfg(not(target_os = "android"))]
 fn parse_index_theme(text: &str) -> (Vec<String>, Vec<String>) {
     let mut dirs = Vec::new();
     let mut inherits = Vec::new();
@@ -429,6 +448,7 @@ fn parse_index_theme(text: &str) -> (Vec<String>, Vec<String>) {
     (dirs, inherits)
 }
 
+#[cfg(not(target_os = "android"))]
 fn theme_chain(base_dirs: &[PathBuf], theme: &str) -> Vec<String> {
     let mut chain = Vec::new();
     let mut queue = VecDeque::new();
@@ -463,6 +483,7 @@ fn theme_chain(base_dirs: &[PathBuf], theme: &str) -> Vec<String> {
     chain
 }
 
+#[cfg(not(target_os = "android"))]
 fn theme_dirs(base: &Path, theme: &str) -> Vec<PathBuf> {
     let theme_dir = base.join(theme);
     let mut dirs = Vec::new();
@@ -495,6 +516,7 @@ fn theme_dirs(base: &Path, theme: &str) -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(not(target_os = "android"))]
 fn dir_size_hint(dir: &str) -> f32 {
     if dir.contains("scalable") {
         return 22.0;
@@ -510,11 +532,13 @@ fn dir_size_hint(dir: &str) -> f32 {
     digits.parse::<f32>().unwrap_or(22.0)
 }
 
+#[cfg(not(target_os = "android"))]
 struct Candidate {
     path: PathBuf,
     score: f32,
 }
 
+#[cfg(not(target_os = "android"))]
 fn find_icon(base_dirs: &[PathBuf], chain: &[String], name: &str) -> Option<PathBuf> {
     let names = [name.to_string(), format!("{name}-symbolic")];
     for theme in chain {
@@ -554,6 +578,7 @@ fn find_icon(base_dirs: &[PathBuf], chain: &[String], name: &str) -> Option<Path
     None
 }
 
+#[cfg(not(target_os = "android"))]
 fn load_icon(path: &Path) -> Option<SourceIcon> {
     let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
     let (width, height, pixels) = match ext.as_str() {
@@ -587,6 +612,7 @@ fn load_icon(path: &Path) -> Option<SourceIcon> {
     })
 }
 
+#[cfg(not(target_os = "android"))]
 fn find_css_color(svg: &str, start: usize) -> Option<String> {
     let mut search_from = start;
     while let Some(offset) = svg[search_from..].find("color") {
@@ -614,6 +640,7 @@ fn find_css_color(svg: &str, start: usize) -> Option<String> {
     None
 }
 
+#[cfg(not(target_os = "android"))]
 fn resolve_current_color(svg: &str) -> String {
     let color = svg
         .find(".ColorScheme-Text")
@@ -623,6 +650,7 @@ fn resolve_current_color(svg: &str) -> String {
     svg.replace("currentColor", fallback)
 }
 
+#[cfg(not(target_os = "android"))]
 fn rasterize_svg(
     svg: &str,
     resources_dir: Option<&Path>,
@@ -651,6 +679,7 @@ fn rasterize_svg(
     Some((size, size, pixels))
 }
 
+#[cfg(not(target_os = "android"))]
 fn detect_monochrome(pixels: &[u8]) -> bool {
     let mut min = [255u8; 3];
     let mut max = [0u8; 3];
@@ -672,7 +701,28 @@ fn detect_monochrome(pixels: &[u8]) -> bool {
             .all(|(lo, hi)| i16::from(*hi) - i16::from(*lo) <= 32)
 }
 
-#[cfg(test)]
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Debug, Default)]
+pub struct WindowIconSources;
+
+#[cfg(target_os = "android")]
+impl WindowIconSources {
+    pub fn load() -> Self {
+        Self
+    }
+
+    pub fn availability(&self) -> u8 {
+        0
+    }
+
+    /// Desktop titlebar decorations are not used on Android.
+    pub fn images(&self, _fg: [u8; 3], _bg: [u8; 3], _generation: u64) -> Vec<Image> {
+        Vec::new()
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
 

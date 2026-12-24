@@ -167,7 +167,7 @@ pub fn take_requests() -> Vec<RcEnvelope> {
     out
 }
 
-#[cfg(test)]
+#[allow(dead_code)]
 pub fn submit_raw_for_test(cmd: RcCommand) -> RcReply {
     let (tx, rx) = mpsc::channel();
     let _ = tx.send(cmd);

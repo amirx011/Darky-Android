@@ -1,0 +1,1830 @@
+use crate::*;
+
+impl App {
+    pub(crate) fn set_soft_keyboard(&mut self, show: bool) {
+        #[cfg(target_os = "android")]
+        {
+            if let Some(window) = &self.window {
+                let result = if show {
+                    let caps = winit::window::ImeCapabilities::new()
+                        .with_hint_and_purpose()
+                        .with_cursor_area();
+                    let data = winit::window::ImeRequestData::default()
+                        .with_hint_and_purpose(
+                            winit::window::ImeHint::NONE,
+                            winit::window::ImePurpose::Normal,
+                        )
+                        .with_cursor_area(
+                            winit::dpi::LogicalPosition::new(0.0, 0.0).into(),
+                            winit::dpi::LogicalSize::new(0.0, 0.0).into(),
+                        );
+                    let request = winit::window::ImeRequest::Enable(
+                        winit::window::ImeEnableRequest::new(caps, data).unwrap(),
+                    );
+                    let result = window.request_ime_update(request);
+                    if result.is_err() {
+                        // Android hid the keyboard on its own (system Back);
+                        // winit still thinks IME is enabled, so ask directly.
+                        crate::android::show_soft_keyboard();
+                    }
+                    result
+                } else {
+                    let result = window.request_ime_update(winit::window::ImeRequest::Disable);
+                    crate::android::hide_soft_keyboard();
+                    result
+                };
+                log::info!(
+                    "soft keyboard show={show} result={result:?} document={:?}",
+                    crate::android::content_rect()
+                );
+            }
+            self.ui.mobile_keyboard = show;
+            self.request_redraw();
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = show;
+    }
+
+    pub(crate) fn mobile_key_mods(&self) -> u8 {
+        let mut mods = 0u8;
+        if self.ui.mobile_ctrl {
+            mods |= KITTY_MOD_CTRL;
+        }
+        if self.ui.mobile_alt {
+            mods |= KITTY_MOD_ALT;
+        }
+        if self.ui.mobile_super {
+            mods |= KITTY_MOD_SUPER;
+        }
+        mods
+    }
+
+    pub(crate) fn clear_mobile_key_mods(&mut self) {
+        if !self.ui.mobile_ctrl_sticky {
+            self.ui.mobile_ctrl = false;
+        }
+        if !self.ui.mobile_alt_sticky {
+            self.ui.mobile_alt = false;
+        }
+        self.ui.mobile_super = false;
+    }
+
+    pub(crate) fn emit_mobile_key(&mut self, code: u32, text: Option<String>) {
+        let mods = self.mobile_key_mods();
+        let bytes = {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            encode_mobile_key_bytes(&tab.terminal, code, text, mods)
+        };
+        self.clear_mobile_key_mods();
+        if !bytes.is_empty() {
+            self.last_input = Instant::now();
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.selection = None;
+            }
+            self.send_active(&bytes);
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn toggle_mobile_modifier(&mut self, ctrl: bool, now: Instant) {
+        let double_tap = Duration::from_millis(400);
+        if ctrl {
+            if self.ui.mobile_ctrl_sticky {
+                self.ui.mobile_ctrl_sticky = false;
+                self.ui.mobile_ctrl = false;
+                self.last_ctrl_tap = None;
+            } else if self.ui.mobile_ctrl
+                && self
+                    .last_ctrl_tap
+                    .is_some_and(|at| now.saturating_duration_since(at) < double_tap)
+            {
+                self.ui.mobile_ctrl_sticky = true;
+                self.ui.mobile_ctrl = true;
+                self.last_ctrl_tap = None;
+            } else {
+                self.ui.mobile_ctrl = !self.ui.mobile_ctrl;
+                self.ui.mobile_ctrl_sticky = false;
+                self.last_ctrl_tap = self.ui.mobile_ctrl.then_some(now);
+            }
+        } else if self.ui.mobile_alt_sticky {
+            self.ui.mobile_alt_sticky = false;
+            self.ui.mobile_alt = false;
+            self.last_alt_tap = None;
+        } else if self.ui.mobile_alt
+            && self
+                .last_alt_tap
+                .is_some_and(|at| now.saturating_duration_since(at) < double_tap)
+        {
+            self.ui.mobile_alt_sticky = true;
+            self.ui.mobile_alt = true;
+            self.last_alt_tap = None;
+        } else {
+            self.ui.mobile_alt = !self.ui.mobile_alt;
+            self.ui.mobile_alt_sticky = false;
+            self.last_alt_tap = self.ui.mobile_alt.then_some(now);
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn handle_mobile_key(&mut self, key: MobileKey, event_loop: &dyn ActiveEventLoop) {
+        match key {
+            MobileKey::Ctrl => self.toggle_mobile_modifier(true, Instant::now()),
+            MobileKey::Alt => self.toggle_mobile_modifier(false, Instant::now()),
+            MobileKey::Super => {
+                self.ui.mobile_super = !self.ui.mobile_super;
+                self.request_redraw();
+            }
+            MobileKey::Copy => {
+                self.clear_mobile_key_mods();
+                self.copy_selection();
+            }
+            MobileKey::Paste => {
+                self.clear_mobile_key_mods();
+                self.paste_into_terminal();
+            }
+            MobileKey::Keyboard => {
+                self.clear_mobile_key_mods();
+                let show = !self.ui.mobile_keyboard;
+                self.set_soft_keyboard(show);
+            }
+            MobileKey::Pipe => self.emit_mobile_key('|' as u32, Some("|".to_string())),
+            MobileKey::Slash => self.emit_mobile_key('/' as u32, Some("/".to_string())),
+            MobileKey::Tilde => self.emit_mobile_key('~' as u32, Some("~".to_string())),
+            MobileKey::Minus => self.emit_mobile_key('-' as u32, Some("-".to_string())),
+            MobileKey::More => {
+                self.clear_mobile_key_mods();
+                if self.palette_open {
+                    self.close_palette();
+                } else {
+                    self.open_palette();
+                }
+            }
+            MobileKey::Hints => {
+                self.clear_mobile_key_mods();
+                self.open_hints();
+            }
+            MobileKey::Zoom => {
+                self.clear_mobile_key_mods();
+                self.toggle_pane_zoom();
+            }
+            MobileKey::Broadcast => {
+                self.clear_mobile_key_mods();
+                self.broadcast = match self.broadcast {
+                    BroadcastMode::Off => BroadcastMode::AllTabs,
+                    _ => BroadcastMode::Off,
+                };
+                self.request_redraw();
+            }
+            MobileKey::ReadOnly => {
+                self.clear_mobile_key_mods();
+                self.toggle_read_only();
+            }
+            MobileKey::Esc
+            | MobileKey::Tab
+            | MobileKey::Left
+            | MobileKey::Up
+            | MobileKey::Down
+            | MobileKey::Right
+            | MobileKey::Home
+            | MobileKey::End
+            | MobileKey::PgUp
+            | MobileKey::PgDn
+            | MobileKey::Delete
+            | MobileKey::Insert
+            | MobileKey::F1
+            | MobileKey::F2
+            | MobileKey::F3
+            | MobileKey::F4
+            | MobileKey::F5
+            | MobileKey::F6 => {
+                let code = match key {
+                    MobileKey::Esc => KITTY_KEY_ESCAPE,
+                    MobileKey::Tab => KITTY_KEY_TAB,
+                    MobileKey::Left => KITTY_KEY_LEFT,
+                    MobileKey::Up => KITTY_KEY_UP,
+                    MobileKey::Down => KITTY_KEY_DOWN,
+                    MobileKey::Right => KITTY_KEY_RIGHT,
+                    MobileKey::Home => KITTY_KEY_HOME,
+                    MobileKey::End => KITTY_KEY_END,
+                    MobileKey::PgUp => KITTY_KEY_PAGE_UP,
+                    MobileKey::PgDn => KITTY_KEY_PAGE_DOWN,
+                    MobileKey::Delete => KITTY_KEY_DELETE,
+                    MobileKey::Insert => KITTY_KEY_INSERT,
+                    MobileKey::F1 => KITTY_KEY_F1,
+                    MobileKey::F2 => KITTY_KEY_F1 + 1,
+                    MobileKey::F3 => KITTY_KEY_F1 + 2,
+                    MobileKey::F4 => KITTY_KEY_F1 + 3,
+                    MobileKey::F5 => KITTY_KEY_F1 + 4,
+                    MobileKey::F6 => KITTY_KEY_F1 + 5,
+                    _ => unreachable!(),
+                };
+                let text = match key {
+                    MobileKey::Esc => Some("\x1b".to_string()),
+                    MobileKey::Tab => Some("\t".to_string()),
+                    _ => None,
+                };
+                let _ = event_loop;
+                self.emit_mobile_key(code, text);
+            }
+        }
+    }
+
+    pub(crate) fn handle_shortcut(&mut self, event: &KeyEvent, event_loop: &dyn ActiveEventLoop) -> bool {
+        let mods = self.modifiers;
+        let ctrl = mods.control_key();
+        let shift = mods.shift_key();
+        let alt = mods.alt_key();
+        let pk = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+
+        if ctrl && !alt && !mods.meta_key() && pk == Some(KeyCode::Tab) && !self.tabs.is_empty() {
+            let groups = self.group_ids();
+            let n = groups.len();
+            let current = self
+                .active_group()
+                .and_then(|g| groups.iter().position(|x| *x == g))
+                .unwrap_or(0);
+            let next = if shift {
+                (current + n - 1) % n
+            } else {
+                (current + 1) % n
+            };
+            self.select_group(next);
+            return true;
+        }
+
+        if shift && !ctrl && !alt && !mods.meta_key() {
+            let dir: isize = match pk {
+                Some(KeyCode::PageUp) => 1,
+                Some(KeyCode::PageDown) => -1,
+                _ => 0,
+            };
+            if dir != 0 {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    if !tab.terminal.alt_active() {
+                        let page = tab.terminal.rows.saturating_sub(1).max(1) as isize;
+                        let max = tab.terminal.max_scroll_offset() as isize;
+                        let next = (tab.terminal.scroll_offset as isize + dir * page).clamp(0, max);
+                        tab.terminal.scroll_offset = next as usize;
+                    }
+                }
+                self.request_redraw();
+                return true;
+            }
+        }
+
+        let binding = shortcut_name(event, mods);
+        if binding.is_empty() {
+            return false;
+        }
+
+        if self.action_pressed("new_tab", &binding) {
+            self.add_tab();
+            return true;
+        }
+        if self.action_pressed("close_tab", &binding) {
+            self.close_tab(self.active);
+            if self.tabs.is_empty() {
+                event_loop.exit();
+            }
+            return true;
+        }
+        if self.action_pressed("copy", &binding) {
+            self.copy_selection();
+            return true;
+        }
+        if self.action_pressed("paste", &binding) {
+            self.paste_into_terminal();
+            return true;
+        }
+        if self.action_pressed("search", &binding) {
+            self.toggle_search();
+            return true;
+        }
+        if self.action_pressed("palette", &binding) {
+            self.open_palette();
+            return true;
+        }
+        if self.action_pressed("split_right", &binding) {
+            self.split_pane(SplitAxis::Columns);
+            return true;
+        }
+        if self.action_pressed("split_down", &binding) {
+            self.split_pane(SplitAxis::Rows);
+            return true;
+        }
+        if self.action_pressed("settings", &binding) {
+            self.toggle_settings();
+            return true;
+        }
+        if self.action_pressed("clear_scrollback", &binding) {
+            self.clear_scrollback();
+            return true;
+        }
+        if self.action_pressed("zoom_in", &binding) {
+            self.zoom_font(1.0);
+            return true;
+        }
+        if self.action_pressed("zoom_out", &binding) {
+            self.zoom_font(-1.0);
+            return true;
+        }
+        if self.action_pressed("zoom_reset", &binding) {
+            self.set_font_size(self.presets.defaults.font_size);
+            return true;
+        }
+        if self.action_pressed("focus_left", &binding) {
+            self.focus_pane_dir(-1, 0);
+            return true;
+        }
+        if self.action_pressed("focus_right", &binding) {
+            self.focus_pane_dir(1, 0);
+            return true;
+        }
+        if self.action_pressed("focus_up", &binding) {
+            self.focus_pane_dir(0, -1);
+            return true;
+        }
+        if self.action_pressed("focus_down", &binding) {
+            self.focus_pane_dir(0, 1);
+            return true;
+        }
+        if self.action_pressed("prompt_prev", &binding) {
+            self.jump_prompt(-1);
+            return true;
+        }
+        if self.action_pressed("prompt_next", &binding) {
+            self.jump_prompt(1);
+            return true;
+        }
+        if self.action_pressed("copy_last_output", &binding) {
+            self.copy_last_output();
+            return true;
+        }
+        if self.action_pressed("jump_prev_error", &binding) {
+            self.jump_error(-1);
+            return true;
+        }
+        if self.action_pressed("jump_next_error", &binding) {
+            self.jump_error(1);
+            return true;
+        }
+        if self.action_pressed("open_last_output_pager", &binding) {
+            self.open_last_output_pager();
+            return true;
+        }
+        if self.action_pressed("toggle_pane_zoom", &binding) {
+            self.toggle_pane_zoom();
+            return true;
+        }
+        if self.action_pressed("equalize_splits", &binding) {
+            self.equalize_splits();
+            return true;
+        }
+        if self.action_pressed("rotate_split", &binding) {
+            self.rotate_split();
+            return true;
+        }
+        if self.action_pressed("swap_pane_next", &binding) {
+            self.swap_pane_next();
+            return true;
+        }
+        if self.action_pressed("hints", &binding) {
+            self.open_hints();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn handle_key(&mut self, event: KeyEvent, event_loop: &dyn ActiveEventLoop) {
+        let kitty_flags = match self.tabs.get(self.active) {
+            Some(tab) => tab.terminal.kitty_keyboard_flags(),
+            None => 0,
+        };
+        let modifier_only = is_modifier_key(&event.logical_key);
+        // Modifier keys never produce legacy terminal input on their own, but
+        // under Kitty's "report all keys" mode apps such as Neovim/Kakoune
+        // expect their press/release events.
+        if modifier_only && (kitty_flags & KITTY_KB_ALL_KEYS) == 0 {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if event.state == ElementState::Pressed
+            && matches!(event.logical_key, Key::Named(NamedKey::BrowserBack))
+        {
+            if self.pending_paste.is_some() {
+                self.cancel_paste();
+                self.set_soft_keyboard(false);
+            } else if self.pending_clipboard_read.is_some() {
+                self.cancel_clipboard_read();
+            } else if self.ui.android_help {
+                self.ui.android_help = false;
+                self.request_redraw();
+            } else if self.list_mode.is_some() {
+                self.close_list();
+            } else if self.hints_open {
+                self.close_hints();
+            } else if self.palette_open {
+                self.close_palette();
+            } else if self.search_open {
+                self.toggle_search();
+            } else if self.ui.theme_menu_open || self.ui.starship_menu_open {
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                self.request_redraw();
+            } else if self.ui.settings_open {
+                self.close_settings();
+            } else if self.ui.mobile_keyboard {
+                self.set_soft_keyboard(false);
+            } else {
+                self.flush_save();
+                self.save_session();
+                crate::android::move_task_to_back();
+            }
+            return;
+        }
+        if self.ui.android_help {
+            if event.state == ElementState::Pressed
+                && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            {
+                self.ui.android_help = false;
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.ui.theme_menu_open || self.ui.starship_menu_open {
+            if event.state == ElementState::Pressed
+                && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            {
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.pending_paste.is_some() {
+            if event.state == ElementState::Pressed {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Enter) => self.confirm_paste(),
+                    Key::Named(NamedKey::Escape) => self.cancel_paste(),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if self.pending_clipboard_read.is_some() {
+            if event.state == ElementState::Pressed {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Enter) => self.confirm_clipboard_read(),
+                    Key::Named(NamedKey::Escape) => self.cancel_clipboard_read(),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if self.hints_open {
+            if event.state == ElementState::Pressed {
+                self.handle_hints_key(&event);
+            }
+            return;
+        }
+        if self.list_mode.is_some() {
+            if event.state == ElementState::Pressed {
+                self.handle_list_key(&event);
+            }
+            return;
+        }
+        if self.palette_open {
+            if event.state == ElementState::Pressed {
+                self.handle_palette_key(&event);
+            }
+            return;
+        }
+        if self.search_open {
+            if event.state == ElementState::Pressed {
+                self.handle_search_key(&event);
+            }
+            return;
+        }
+        if event.state == ElementState::Pressed && self.handle_shortcut(&event, event_loop) {
+            return;
+        }
+        let kitty_active = kitty_flags != 0;
+        if event.state == ElementState::Released && (kitty_flags & KITTY_KB_REPORT_EVENTS) == 0 {
+            return;
+        }
+        let mut effective_mods = self.modifiers;
+        if self.ui.mobile_ctrl {
+            effective_mods |= ModifiersState::CONTROL;
+        }
+        if self.ui.mobile_alt {
+            effective_mods |= ModifiersState::ALT;
+        }
+        let input = build_key_input(&event, effective_mods, kitty_active);
+        let bytes = {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            if !kitty_active
+                && input.code == KITTY_KEY_TAB
+                && effective_mods.shift_key()
+                && !effective_mods.control_key()
+                && !effective_mods.alt_key()
+            {
+                vec![0x1b, b'[', b'Z']
+            } else {
+                tab.terminal.encode_key(&input)
+            }
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        if event.state.is_pressed() {
+            self.last_input = Instant::now();
+            if !modifier_only {
+                if self.ui.mobile_ctrl || self.ui.mobile_alt {
+                    self.ui.mobile_ctrl = false;
+                    self.ui.mobile_alt = false;
+                }
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.selection = None;
+                }
+            }
+        }
+        self.send_active(&bytes);
+        self.request_redraw();
+    }
+
+    pub(crate) fn handle_ime_commit(&mut self, text: &str) {
+        self.ui.preedit.clear();
+        if self.ui.theme_menu_open
+            || self.ui.starship_menu_open
+            || self.pending_paste.is_some()
+            || self.pending_clipboard_read.is_some()
+        {
+            return;
+        }
+        if self.hints_open {
+            let filtered: String = text
+                .chars()
+                .filter(|c| !c.is_control())
+                .flat_map(char::to_lowercase)
+                .collect();
+            if !filtered.is_empty() {
+                self.hint_filter.push_str(&filtered);
+                self.refresh_hint_pick();
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.list_mode.is_some() {
+            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !filtered.is_empty() {
+                self.list_query.push_str(&filtered);
+                self.list_selected = 0;
+                self.refresh_list_entries();
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.palette_open {
+            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !filtered.is_empty() {
+                self.palette_query.push_str(&filtered);
+                self.palette_selected = 0;
+                if !self.palette_rename {
+                    self.refresh_palette();
+                }
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.search_open {
+            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !filtered.is_empty() {
+                self.search_query.push_str(&filtered);
+                self.recompute_search();
+                self.request_redraw();
+            }
+            return;
+        }
+        if text.is_empty() {
+            return;
+        }
+        self.last_input = Instant::now();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selection = None;
+        }
+        // Soft keyboards usually deliver characters as key events, but some
+        // (gesture typing, clipboard suggestions) send an IME commit instead.
+        // Honor the mobile Ctrl/Alt latches either way.
+        if self.ui.mobile_ctrl || self.ui.mobile_alt {
+            let mut mods = self.modifiers;
+            if self.ui.mobile_ctrl {
+                mods |= ModifiersState::CONTROL;
+            }
+            if self.ui.mobile_alt {
+                mods |= ModifiersState::ALT;
+            }
+            self.ui.mobile_ctrl = false;
+            self.ui.mobile_alt = false;
+            let mut chars = text.chars();
+            let mut bytes = Vec::new();
+            if let Some(first) = chars.next() {
+                let mut kitty_mods = 0u8;
+                if mods.shift_key() {
+                    kitty_mods |= KITTY_MOD_SHIFT;
+                }
+                if mods.alt_key() {
+                    kitty_mods |= KITTY_MOD_ALT;
+                }
+                if mods.control_key() {
+                    kitty_mods |= KITTY_MOD_CTRL;
+                }
+                if mods.meta_key() {
+                    kitty_mods |= KITTY_MOD_SUPER;
+                }
+                let lower = first.to_lowercase().next().unwrap_or(first);
+                let input = KeyInput {
+                    code: lower as u32,
+                    shifted: None,
+                    base_layout: None,
+                    text: Some(first.to_string()),
+                    mods: kitty_mods,
+                    event_type: KeyEventType::Press,
+                    keypad: false,
+                };
+                let encoded = self
+                    .tabs
+                    .get(self.active)
+                    .map(|tab| tab.terminal.encode_key(&input))
+                    .unwrap_or_default();
+                if !encoded.is_empty() {
+                    bytes.extend_from_slice(&encoded);
+                } else if mods.alt_key() {
+                    bytes.push(0x1b);
+                }
+            }
+            for ch in chars {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            self.send_active(&bytes);
+        } else {
+            self.send_active(text.as_bytes());
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn grid_cell(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let grid = self.ui.grid?;
+        if !grid.clip.contains(x, y) {
+            return None;
+        }
+        let col = ((x - grid.origin_x) / grid.cell_w)
+            .floor()
+            .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
+        let row = ((y - grid.origin_y) / grid.cell_h)
+            .floor()
+            .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
+        Some((row, col))
+    }
+
+    /// Like `grid_cell`, but clamps to the nearest visible cell when the
+    /// finger or mouse leaves the grid while extending a selection.
+    pub(crate) fn grid_cell_clamped(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let grid = self.ui.grid?;
+        if grid.cols == 0 || grid.rows == 0 {
+            return None;
+        }
+        let col = ((x - grid.origin_x) / grid.cell_w)
+            .floor()
+            .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
+        let row = ((y - grid.origin_y) / grid.cell_h)
+            .floor()
+            .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
+        Some((row, col))
+    }
+
+    pub(crate) fn selection_handle_at(&self, x: f32, y: f32) -> Option<SelectionHandle> {
+        let mut best: Option<(SelectionHandle, f32)> = None;
+        for hit in &self.ui.hits {
+            if let HitAction::SelectionHandle(kind) = &hit.action {
+                if hit.rect.contains(x, y) {
+                    let dx = x - hit.rect.center_x();
+                    let dy = y - hit.rect.center_y();
+                    let dist = dx * dx + dy * dy;
+                    if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                        best = Some((*kind, dist));
+                    }
+                }
+            }
+        }
+        best.map(|(kind, _)| kind)
+    }
+
+    pub(crate) fn drag_selection_handle(&mut self, kind: SelectionHandle, x: f32, y: f32) {
+        let Some((row, col)) = self.grid_cell_clamped(x, y) else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let abs = tab.terminal.absolute_row(row);
+        let Some(selection) = tab.selection else {
+            return;
+        };
+        let (mut start, mut end) = selection.normalized();
+        match kind {
+            SelectionHandle::Start => {
+                start = (abs, col).min(end);
+            }
+            SelectionHandle::End => {
+                end = (abs, col).max(start);
+            }
+        }
+        let next = Selection {
+            anchor: start,
+            head: end,
+            mode: selection.mode,
+        };
+        if tab.selection != Some(next) {
+            tab.selection = Some(next);
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn mouse_report_point(&self, x: f32, y: f32, clamped: bool) -> Option<(usize, usize)> {
+        let grid = self.ui.grid?;
+        if grid.cols == 0 || grid.rows == 0 {
+            return None;
+        }
+        if !clamped && !grid.clip.contains(x, y) {
+            return None;
+        }
+        let pixel = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.terminal.mouse_encoding == MouseEncoding::SgrPixel);
+        if pixel {
+            let max_x = ((grid.cols as f32 * grid.cell_w).ceil() as usize).saturating_sub(1);
+            let max_y = ((grid.rows as f32 * grid.cell_h).ceil() as usize).saturating_sub(1);
+            let px = ((x - grid.origin_x).max(0.0).floor() as usize).min(max_x);
+            let py = ((y - grid.origin_y).max(0.0).floor() as usize).min(max_y);
+            Some((px, py))
+        } else {
+            let col = ((x - grid.origin_x) / grid.cell_w)
+                .floor()
+                .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
+            let row = ((y - grid.origin_y) / grid.cell_h)
+                .floor()
+                .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
+            Some((col, row))
+        }
+    }
+
+    pub(crate) fn send_mouse_report(&mut self, button: u8, kind: MouseReport, col: usize, row: usize) {
+        let bytes = {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            encode_mouse(&tab.terminal, button, kind, col, row, self.modifiers)
+        };
+        if let Some(bytes) = bytes {
+            self.send_active(&bytes);
+            self.last_input = Instant::now();
+        }
+    }
+
+    pub(crate) fn pointer_in_terminal(&self, x: f32, y: f32) -> bool {
+        self.ui.term_rect.is_some_and(|rect| rect.contains(x, y))
+            && self.ui.grid.is_some_and(|grid| grid.clip.contains(x, y))
+    }
+
+    pub(crate) fn resize_direction(&self, x: f32, y: f32) -> Option<ResizeDirection> {
+        if cfg!(target_os = "android") {
+            return None;
+        }
+        let window = self.window.as_ref()?;
+        if window.is_maximized() {
+            return None;
+        }
+        let size = window.surface_size();
+        let (w, h) = (size.width as f32, size.height as f32);
+        let e = 6.0 * window.scale_factor() as f32;
+        let (l, r, t, b) = (x < e, x > w - e, y < e, y > h - e);
+        Some(match (l, r, t, b) {
+            (true, _, true, _) => ResizeDirection::NorthWest,
+            (_, true, true, _) => ResizeDirection::NorthEast,
+            (true, _, _, true) => ResizeDirection::SouthWest,
+            (_, true, _, true) => ResizeDirection::SouthEast,
+            (true, ..) => ResizeDirection::West,
+            (_, true, ..) => ResizeDirection::East,
+            (_, _, true, _) => ResizeDirection::North,
+            (_, _, _, true) => ResizeDirection::South,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn handle_pointer_button(
+        &mut self,
+        state: ElementState,
+        position: PhysicalPosition<f64>,
+        source: ButtonSource,
+        event_loop: &dyn ActiveEventLoop,
+    ) {
+        let x = position.x as f32;
+        let y = position.y as f32;
+        let now = Instant::now();
+        let touch_finger = match source {
+            ButtonSource::Touch { finger_id, .. } => Some(finger_id),
+            // Synthetic touches from adb / instrumentation arrive with an
+            // unknown tool type; Android never forwards real mice through
+            // this event source, so treat it as a primary finger.
+            #[cfg(target_os = "android")]
+            ButtonSource::Unknown(_) => Some(FingerId::from_raw(0)),
+            _ => None,
+        };
+        let button = source.mouse_button().or({
+            #[cfg(target_os = "android")]
+            if touch_finger.is_some() {
+                Some(MouseButton::Left)
+            } else {
+                None
+            }
+            #[cfg(not(target_os = "android"))]
+            None
+        });
+
+        if let Some(finger_id) = touch_finger {
+            if self.handle_touch_button(state, finger_id, x, y, event_loop) {
+                return;
+            }
+        }
+
+        match state {
+            ElementState::Pressed => {
+                if self.pending_clipboard_read.is_some() {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        match hit.action {
+                            HitAction::ClipboardReadConfirm => self.confirm_clipboard_read(),
+                            HitAction::ClipboardReadCancel => self.cancel_clipboard_read(),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                if self.pending_paste.is_some() {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        match hit.action {
+                            HitAction::PasteConfirm => self.confirm_paste(),
+                            HitAction::PasteCancel => self.cancel_paste(),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                if self.palette_open {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        if matches!(hit.action, HitAction::PaletteItem(_)) {
+                            self.handle_hit(hit, x, y, event_loop);
+                        } else {
+                            self.close_palette();
+                        }
+                    } else {
+                        self.close_palette();
+                    }
+                    return;
+                }
+                if self.hints_open {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        match hit.action {
+                            HitAction::HintPick(_)
+                            | HitAction::HintOpen(_)
+                            | HitAction::HintCopy(_)
+                            | HitAction::HintPaste(_)
+                            | HitAction::HintClose
+                            | HitAction::MobileKey(_)
+                            | HitAction::KeybarPage(_) => {
+                                self.handle_hit(hit, x, y, event_loop);
+                            }
+                            _ => self.close_hints(),
+                        }
+                    } else {
+                        self.close_hints();
+                    }
+                    return;
+                }
+                if self.list_mode.is_some() {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        match hit.action {
+                            HitAction::OverlayItem(_) | HitAction::OverlayClose => {
+                                self.handle_hit(hit, x, y, event_loop);
+                            }
+                            HitAction::MobileKey(key) => {
+                                self.handle_mobile_key(key, event_loop);
+                            }
+                            HitAction::KeybarPage(page) => {
+                                self.ui.mobile_keybar_page = page % 3;
+                                self.request_redraw();
+                            }
+                            _ => self.close_list(),
+                        }
+                    } else {
+                        self.close_list();
+                    }
+                    return;
+                }
+                if self.ui.settings_open
+                    && !self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
+                    && !self.ui.android_help
+                {
+                    self.close_settings();
+                    return;
+                }
+                if button == Some(MouseButton::Left) {
+                    if let Some(kind) = self.ui.hit_at(x, y).and_then(|hit| match &hit.action {
+                        HitAction::SelectionHandle(_) => self.selection_handle_at(x, y),
+                        _ => None,
+                    }) {
+                        self.selection_handle_drag = Some(kind);
+                        return;
+                    }
+                }
+                if button == Some(MouseButton::Left) {
+                    if let Some(dir) = self.resize_direction(x, y) {
+                        if let Some(window) = &self.window {
+                            let _ = window.drag_resize_window(dir);
+                        }
+                        return;
+                    }
+                }
+                if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                    match (button, &hit.action) {
+                        (Some(MouseButton::Left), _) => self.handle_hit(hit, x, y, event_loop),
+                        (Some(MouseButton::Middle), HitAction::SelectTab(i)) => {
+                            let i = *i;
+                            self.close_group_at(i);
+                            if self.tabs.is_empty() {
+                                event_loop.exit();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                if button == Some(MouseButton::Left)
+                    && self.ui.topbar_rect.is_some_and(|rect| rect.contains(x, y))
+                {
+                    let double = self.last_topbar_click.is_some_and(|t| {
+                        now.saturating_duration_since(t) < Duration::from_millis(400)
+                    });
+                    if double {
+                        if let Some(window) = &self.window {
+                            window.set_maximized(!window.is_maximized());
+                        }
+                        self.last_topbar_click = None;
+                    } else {
+                        self.last_topbar_click = Some(now);
+                        if let Some(window) = &self.window {
+                            let _ = window.drag_window();
+                        }
+                    }
+                    return;
+                }
+                if button == Some(MouseButton::Left) {
+                    if let Some(handle) = self.split_handle_at(x, y) {
+                        self.split_drag = Some(SplitDrag {
+                            path: handle.path,
+                            axis: if handle.columns {
+                                SplitAxis::Columns
+                            } else {
+                                SplitAxis::Rows
+                            },
+                            area: handle.area,
+                        });
+                        self.apply_split_drag(x, y);
+                        return;
+                    }
+                }
+                if self.focus_pane_at(x, y) {
+                    return;
+                }
+                if self.pointer_in_terminal(x, y) {
+                    self.last_input = now;
+                    if button == Some(MouseButton::Left)
+                        && self.modifiers.control_key()
+                        && !self.modifiers.alt_key()
+                    {
+                        if self.modifiers.shift_key() {
+                            if self.select_command_output_at(x, y) {
+                                return;
+                            }
+                        } else if let Some(url) = self.link_at(x, y) {
+                            open_url(&url);
+                            return;
+                        }
+                    }
+                    let mouse_mode = self
+                        .tabs
+                        .get(self.active)
+                        .map(|tab| tab.terminal.mouse_mode);
+                    let bypass = self.modifiers.shift_key();
+                    if let (Some(mode), Some((col, row))) =
+                        (mouse_mode, self.mouse_report_point(x, y, false))
+                    {
+                        if mode != MouseMode::Off && !bypass {
+                            if let Some(button_code) = mouse_button_code(button) {
+                                self.mouse_button_down = Some(button_code);
+                                self.send_mouse_report(button_code, MouseReport::Press, col, row);
+                            }
+                            let _ = &mode;
+                            return;
+                        }
+                    }
+                    if gesture_starts_selection(button) {
+                        if let Some((row, col)) = self.grid_cell(x, y) {
+                            let count = match self.last_click {
+                                Some((at, cell, n))
+                                    if now.saturating_duration_since(at)
+                                        < Duration::from_millis(400)
+                                        && cell == (row, col) =>
+                                {
+                                    n.saturating_add(1).min(3)
+                                }
+                                _ => 1,
+                            };
+                            self.last_click = Some((now, (row, col), count));
+                            if let Some(tab) = self.tabs.get_mut(self.active) {
+                                let abs = tab.terminal.absolute_row(row);
+                                let (anchor, head) = if self.modifiers.shift_key() {
+                                    (
+                                        tab.selection.map(|sel| sel.anchor).unwrap_or((abs, col)),
+                                        (abs, col),
+                                    )
+                                } else if count >= 2 {
+                                    let line = tab
+                                        .terminal
+                                        .view_line(row, tab.terminal.scroll_offset)
+                                        .cloned();
+                                    let Some(line) = line else {
+                                        return;
+                                    };
+                                    let selection = if count >= 3 {
+                                        Selection {
+                                            anchor: (abs, 0),
+                                            head: (abs, line.cells.len().saturating_sub(1)),
+                                            mode: SelectionMode::Linear,
+                                        }
+                                    } else {
+                                        word_selection_in_line(&line, abs, col, &self.config.word_chars)
+                                    };
+                                    (selection.anchor, selection.head)
+                                } else {
+                                    ((abs, col), (abs, col))
+                                };
+                                let mode = if self.selection_block
+                                    || (self.modifiers.control_key() && self.modifiers.alt_key())
+                                {
+                                    SelectionMode::Block
+                                } else {
+                                    SelectionMode::Linear
+                                };
+                                tab.selection = Some(Selection {
+                                    anchor,
+                                    head,
+                                    mode,
+                                });
+                            }
+                            self.selection_drag = true;
+                            self.selection_drag_keep = count >= 2;
+                            self.request_redraw();
+                        }
+                    }
+                }
+            }
+            ElementState::Released => {
+                if self.split_drag.take().is_some() {
+                    self.save_session();
+                    self.request_redraw();
+                    return;
+                }
+                if self.selection_handle_drag.take().is_some() {
+                    self.request_redraw();
+                }
+                if self.ui.drag_slider.take().is_some() {
+                    self.request_redraw();
+                }
+                if self.selection_drag && button == Some(MouseButton::Left) {
+                    self.selection_drag = false;
+                    let keep = std::mem::take(&mut self.selection_drag_keep);
+                    let empty = !keep
+                        && self.tabs.get(self.active).is_some_and(|tab| {
+                            tab.selection.is_some_and(|sel| sel.anchor == sel.head)
+                        });
+                    if empty {
+                        if let Some(tab) = self.tabs.get_mut(self.active) {
+                            tab.selection = None;
+                        }
+                    }
+                    self.request_redraw();
+                }
+                if let Some(button_code) = self.mouse_button_down.take() {
+                    if button == mouse_button_from_code(button_code) {
+                        if let Some((col, row)) = self.mouse_report_point(x, y, true) {
+                            self.send_mouse_report(button_code, MouseReport::Release, col, row);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn link_at(&self, x: f32, y: f32) -> Option<String> {
+        let (row, col) = self.grid_cell(x, y)?;
+        let tab = self.tabs.get(self.active)?;
+        if let Some(url) = url_at_view_cell(&tab.terminal, row, col) {
+            return Some(url);
+        }
+        let cell = tab
+            .terminal
+            .view_line(row, tab.terminal.scroll_offset)?
+            .cells
+            .get(col)?;
+        let id = cell.hyperlink?;
+        tab.terminal.hyperlinks.get(&id).cloned()
+    }
+
+    /// Handle a finger touching the terminal viewport. Returns `true` when the
+    /// touch was consumed as a terminal gesture; widget hits fall through to
+    /// the regular click handler.
+    pub(crate) fn handle_touch_button(
+        &mut self,
+        state: ElementState,
+        finger_id: FingerId,
+        x: f32,
+        y: f32,
+        event_loop: &dyn ActiveEventLoop,
+    ) -> bool {
+        if self.pending_paste.is_some()
+            || self.pending_clipboard_read.is_some()
+            || self.palette_open
+            || self.hints_open
+            || self.list_mode.is_some()
+        {
+            return false;
+        }
+        match state {
+            ElementState::Pressed => {
+                // A tap outside the settings panel dismisses it without
+                // activating the control underneath.
+                if self.ui.settings_open
+                    && !self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
+                    && !self.ui.android_help
+                {
+                    self.close_settings();
+                    return true;
+                }
+                // Touch controls defer activation to release so a drag
+                // anywhere on the settings panel scrolls it. Sliders are the
+                // exception: they need immediate press-and-drag adjustment.
+                if self.ui.settings_open && self.ui.panel_rect.is_some_and(|r| r.contains(x, y)) {
+                    let slider_hit = self
+                        .ui
+                        .hit_at(x, y)
+                        .is_some_and(|hit| matches!(hit.action, HitAction::Slider(_)));
+                    if !slider_hit {
+                        self.touch = Some(TouchGesture {
+                            finger: finger_id,
+                            start: (x, y),
+                            last: (x, y),
+                            started: Instant::now(),
+                            moved: false,
+                            long_press: false,
+                            mode: TouchMode::Tap,
+                            cell: None,
+                            anchor: None,
+                            initial_selection: None,
+                            mouse_passthrough: false,
+                            mouse_sent: false,
+                            panel: true,
+                            keybar: false,
+                            keybar_swiped: false,
+                        });
+                        return true;
+                    }
+                }
+                if self.ui.keybar_rect.is_some_and(|rect| rect.contains(x, y)) {
+                    let keybar_hit = self.ui.hit_at(x, y).is_some_and(|hit| {
+                        matches!(
+                            hit.action,
+                            HitAction::MobileKey(_) | HitAction::KeybarPage(_)
+                        )
+                    });
+                    if keybar_hit || self.ui.hit_at(x, y).is_none() {
+                        self.touch = Some(TouchGesture {
+                            finger: finger_id,
+                            start: (x, y),
+                            last: (x, y),
+                            started: Instant::now(),
+                            moved: false,
+                            long_press: false,
+                            mode: TouchMode::Tap,
+                            cell: None,
+                            anchor: None,
+                            initial_selection: None,
+                            mouse_passthrough: false,
+                            mouse_sent: false,
+                            panel: false,
+                            keybar: true,
+                            keybar_swiped: false,
+                        });
+                        return true;
+                    }
+                }
+                if self.ui.hit_at(x, y).is_some()
+                    || self.ui.topbar_rect.is_some_and(|r| r.contains(x, y))
+                    || self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
+                {
+                    return false;
+                }
+                if !self.pointer_in_terminal(x, y) {
+                    return false;
+                }
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                if self.focus_pane_at(x, y) {
+                    // The pane grid updates on the next frame; consume this tap
+                    // as the focus tap so it cannot select in the old pane.
+                    return true;
+                }
+                let mouse_mode = self
+                    .tabs
+                    .get(self.active)
+                    .map(|tab| tab.terminal.mouse_mode);
+                let mouse_passthrough = mouse_mode.is_some_and(|mode| mode != MouseMode::Off)
+                    && !self.modifiers.shift_key();
+                let cell = self.grid_cell(x, y);
+                let anchor = cell.and_then(|(row, col)| {
+                    self.tabs
+                        .get(self.active)
+                        .map(|tab| (tab.terminal.absolute_row(row), col))
+                });
+                self.touch = Some(TouchGesture {
+                    finger: finger_id,
+                    start: (x, y),
+                    last: (x, y),
+                    started: Instant::now(),
+                    moved: false,
+                    long_press: false,
+                    mode: TouchMode::Tap,
+                    cell,
+                    anchor,
+                    initial_selection: None,
+                    mouse_passthrough,
+                    mouse_sent: false,
+                    panel: false,
+                    keybar: false,
+                    keybar_swiped: false,
+                });
+                true
+            }
+            ElementState::Released => {
+                let Some(touch) = self.touch.take() else {
+                    return false;
+                };
+                if touch.finger != finger_id {
+                    self.touch = Some(touch);
+                    return false;
+                }
+                let now = Instant::now();
+                if touch.keybar {
+                    if !touch.moved && !touch.long_press {
+                        if let Some(hit) = self.ui.hit_at(touch.start.0, touch.start.1).cloned() {
+                            match hit.action {
+                                HitAction::MobileKey(key) => {
+                                    self.handle_mobile_key(key, event_loop);
+                                }
+                                HitAction::KeybarPage(page) => {
+                                    self.ui.mobile_keybar_page = page % 3;
+                                    self.request_redraw();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.request_redraw();
+                    return true;
+                }
+                if touch.panel {
+                    if !touch.moved {
+                        if let Some(hit) = self.ui.hit_at(touch.start.0, touch.start.1).cloned() {
+                            self.handle_hit(hit, touch.start.0, touch.start.1, event_loop);
+                        }
+                    }
+                } else if touch.long_press {
+                    // Long-press selection is already live; keep it visible so
+                    // the handles and Copy toolbar can be used.
+                } else if touch.mouse_sent {
+                    if let Some((col, row)) = self.mouse_report_point(x, y, true) {
+                        self.send_mouse_report(0, MouseReport::Release, col, row);
+                        self.last_mouse_cell = Some((col, row));
+                    }
+                    self.mouse_button_down = None;
+                } else if touch.mouse_passthrough && !touch.moved {
+                    if let Some((col, row)) = self.mouse_report_point(x, y, true) {
+                        self.send_mouse_report(0, MouseReport::Press, col, row);
+                        self.send_mouse_report(0, MouseReport::Release, col, row);
+                        self.last_input = now;
+                        self.last_mouse_cell = Some((col, row));
+                    }
+                } else if !touch.moved {
+                    self.handle_touch_tap(touch.cell, now);
+                } else if touch.mode == TouchMode::Select {
+                    let empty = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.selection.is_some_and(|sel| sel.anchor == sel.head));
+                    if empty {
+                        if let Some(tab) = self.tabs.get_mut(self.active) {
+                            tab.selection = None;
+                        }
+                    }
+                }
+                self.request_redraw();
+                true
+            }
+        }
+    }
+
+    pub(crate) fn handle_touch_tap(&mut self, cell: Option<(usize, usize)>, now: Instant) {
+        if !self.ui.mobile_keyboard {
+            self.set_soft_keyboard(true);
+        }
+        let Some((row, col)) = cell else {
+            return;
+        };
+        let count = match self.last_click {
+            Some((at, clicked, n))
+                if now.saturating_duration_since(at) < Duration::from_millis(400)
+                    && clicked == (row, col) =>
+            {
+                n.saturating_add(1).min(3)
+            }
+            _ => 1,
+        };
+        self.last_click = Some((now, (row, col), count));
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if count < 2 {
+            tab.selection = None;
+        } else if count >= 3 {
+            tab.selection = line_selection_at(&tab.terminal, row);
+        } else {
+            let word_chars = self.config.word_chars.clone();
+            tab.selection = word_selection_at_with(&tab.terminal, row, col, &word_chars);
+        }
+        self.request_redraw();
+    }
+
+    /// Turn a stationary press on the terminal into word selection. Runs from
+    /// `about_to_wait` once the finger has been held for `TOUCH_LONG_PRESS`.
+    pub(crate) fn trigger_touch_long_press(&mut self) {
+        if self.touch.as_ref().is_some_and(|touch| {
+            touch.keybar && !touch.moved && !touch.long_press
+        }) {
+            let Some((sx, sy)) = self.touch.as_ref().map(|touch| touch.start) else {
+                return;
+            };
+            let Some(hit) = self.ui.hit_at(sx, sy).cloned() else {
+                return;
+            };
+            if let HitAction::MobileKey(key) = hit.action {
+                match key {
+                    MobileKey::Ctrl => {
+                        self.ui.mobile_ctrl = true;
+                        self.ui.mobile_ctrl_sticky = true;
+                        self.last_ctrl_tap = None;
+                    }
+                    MobileKey::Alt => {
+                        self.ui.mobile_alt = true;
+                        self.ui.mobile_alt_sticky = true;
+                        self.last_alt_tap = None;
+                    }
+                    _ => return,
+                }
+                if let Some(touch) = self.touch.as_mut() {
+                    touch.long_press = true;
+                }
+                self.request_redraw();
+            }
+            return;
+        }
+        let Some((row, col)) = self
+            .touch
+            .as_ref()
+            .filter(|touch| !touch.panel && !touch.keybar && !touch.moved && !touch.long_press)
+            .and_then(|touch| touch.cell)
+        else {
+            return;
+        };
+        let Some(mut selection) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| {
+                let word_chars = self.config.word_chars.as_str();
+                word_selection_at_with(&tab.terminal, row, col, word_chars)
+            })
+        else {
+            return;
+        };
+        if self.selection_block {
+            selection.mode = SelectionMode::Block;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selection = Some(selection);
+        }
+        if let Some(touch) = self.touch.as_mut() {
+            touch.long_press = true;
+            touch.mode = TouchMode::Select;
+            touch.anchor = Some(selection.anchor);
+            touch.initial_selection = Some(selection);
+        }
+        self.last_input = Instant::now();
+        self.request_redraw();
+    }
+
+    pub(crate) fn handle_touch_moved(&mut self, finger_id: FingerId, x: f32, y: f32) {
+        let slop = 8.0 * self.ui_scale();
+        let Some(mut touch) = self.touch.take() else {
+            return;
+        };
+        if touch.finger != finger_id {
+            self.touch = Some(touch);
+            return;
+        }
+        let dx = x - touch.start.0;
+        let dy = y - touch.start.1;
+        if touch.keybar {
+            if !touch.moved {
+                if dx.abs() < slop && dy.abs() < slop {
+                    self.touch = Some(touch);
+                    return;
+                }
+                touch.moved = true;
+            }
+            if !touch.keybar_swiped {
+                let threshold = slop * 2.0;
+                let delta = if dx <= -threshold {
+                    1
+                } else if dx >= threshold {
+                    -1
+                } else {
+                    0
+                };
+                if delta != 0 {
+                    self.ui.mobile_keybar_page =
+                        keybar_swipe_page(self.ui.mobile_keybar_page, delta);
+                    touch.keybar_swiped = true;
+                    touch.last = (x, y);
+                    self.touch = Some(touch);
+                    self.request_redraw();
+                    return;
+                }
+            }
+            touch.last = (x, y);
+            self.touch = Some(touch);
+            return;
+        }
+        if !touch.moved {
+            if dx.abs() < slop && dy.abs() < slop {
+                self.touch = Some(touch);
+                return;
+            }
+            touch.moved = true;
+            touch.mode = if touch.long_press {
+                TouchMode::Select
+            } else if touch.panel {
+                TouchMode::Scroll
+            } else if touch.mouse_passthrough {
+                TouchMode::Mouse
+            } else if dy.abs() >= dx.abs() {
+                TouchMode::Scroll
+            } else {
+                TouchMode::Select
+            };
+        }
+        let delta_y = y - touch.last.1;
+        touch.last = (x, y);
+        let mode = touch.mode;
+        let panel = touch.panel;
+        match mode {
+            TouchMode::Scroll => {
+                if panel {
+                    if delta_y != 0.0 {
+                        let next = settings_scroll_by_pixels(
+                            self.ui.settings_scroll,
+                            delta_y,
+                            self.ui.max_settings_scroll,
+                        );
+                        if (next - self.ui.settings_scroll).abs() > 0.001 {
+                            self.ui.settings_scroll = next;
+                            self.request_redraw();
+                        }
+                    }
+                } else if delta_y != 0.0 {
+                    self.handle_wheel(
+                        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, delta_y as f64)),
+                        x,
+                        y,
+                    );
+                }
+            }
+            TouchMode::Mouse => {
+                if !touch.mouse_sent {
+                    if let Some((col, row)) = self.mouse_report_point(x, y, true) {
+                        self.send_mouse_report(0, MouseReport::Press, col, row);
+                        self.mouse_button_down = Some(0);
+                        self.last_mouse_cell = Some((col, row));
+                        touch.mouse_sent = true;
+                    }
+                }
+                if touch.mouse_sent {
+                    if let Some((col, row)) = self.mouse_report_point(x, y, true) {
+                        if self.last_mouse_cell != Some((col, row)) {
+                            self.last_mouse_cell = Some((col, row));
+                            self.send_mouse_report(0, MouseReport::Motion, col, row);
+                        }
+                    }
+                }
+            }
+            TouchMode::Select => {
+                let head = self.grid_cell_clamped(x, y).and_then(|(row, col)| {
+                    self.tabs
+                        .get(self.active)
+                        .map(|tab| (tab.terminal.absolute_row(row), col))
+                });
+                if let Some(head) = head {
+                    let next = touch_selection_update(touch.initial_selection, touch.anchor, head);
+                    if let Some(mut selection) = next {
+                        if self.selection_block {
+                            selection.mode = SelectionMode::Block;
+                        }
+                        if let Some(tab) = self.tabs.get_mut(self.active) {
+                            if tab.selection != Some(selection) {
+                                tab.selection = Some(selection);
+                                self.request_redraw();
+                            }
+                        }
+                    }
+                }
+            }
+            TouchMode::Tap => {}
+        }
+        self.touch = Some(touch);
+    }
+
+    pub(crate) fn handle_pointer_moved(&mut self, x: f32, y: f32) {
+        if let Some(kind) = self.selection_handle_drag {
+            self.drag_selection_handle(kind, x, y);
+            return;
+        }
+        if self.split_drag.is_some() {
+            self.apply_split_drag(x, y);
+        }
+        let pointer_shape = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.terminal.pointer_shape())
+            .unwrap_or_default();
+        let over_link = self.modifiers.control_key() && self.link_at(x, y).is_some();
+        let over_handle = self.split_handle_at(x, y).map(|handle| handle.columns);
+        let resize = if over_link || over_handle.is_some() {
+            None
+        } else {
+            self.resize_direction(x, y)
+        };
+        #[cfg(not(target_os = "android"))]
+        let hidden = pointer_hidden(pointer_shape, over_link, over_handle, resize.is_some());
+        #[cfg(not(target_os = "android"))]
+        if let Some(window) = &self.window {
+            let icon = if over_link {
+                CursorIcon::Pointer
+            } else if let Some(columns) = over_handle {
+                if columns {
+                    CursorIcon::ColResize
+                } else {
+                    CursorIcon::RowResize
+                }
+            } else if let Some(direction) = resize {
+                CursorIcon::from(direction)
+            } else {
+                cursor_icon_for_pointer_shape(pointer_shape)
+            };
+            window.set_cursor(WindowCursor::Icon(icon));
+            window.set_cursor_visible(!hidden);
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = resize;
+            let icon = if over_link {
+                PointerShape::Pointer.android_icon()
+            } else if let Some(columns) = over_handle {
+                if columns {
+                    PointerShape::ResizeHorizontal.android_icon()
+                } else {
+                    PointerShape::ResizeVertical.android_icon()
+                }
+            } else {
+                pointer_shape.android_icon()
+            };
+            if self.last_pointer_icon != Some(icon) {
+                self.last_pointer_icon = Some(icon);
+                crate::android::set_pointer_icon(icon);
+            }
+        }
+        let old_hover = self.ui.hover;
+        self.ui.hover = Some((x, y));
+        let mut redraw = old_hover != Some((x, y));
+
+        if self.split_drag.is_some() {
+            return;
+        }
+
+        if let Some(kind) = self.ui.drag_slider {
+            let rect = self.ui.hits.iter().rev().find_map(|hit| match &hit.action {
+                HitAction::Slider(k) if *k == kind => Some(hit.rect),
+                _ => None,
+            });
+            if let Some(rect) = rect {
+                self.update_slider(kind, rect, x);
+            }
+            return;
+        }
+
+        if self.selection_drag {
+            if let Some((row, col)) = self.grid_cell_clamped(x, y) {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    let abs = tab.terminal.absolute_row(row);
+                    if let Some(selection) = &mut tab.selection {
+                        if selection.head != (abs, col) {
+                            selection.head = (abs, col);
+                            self.selection_drag_keep = true;
+                            redraw = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mouse_mode = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.terminal.mouse_mode);
+        let bypass = self.modifiers.shift_key();
+        if let (Some(mode), Some((col, row))) = (mouse_mode, self.mouse_report_point(x, y, false)) {
+            if mode != MouseMode::Off
+                && !bypass
+                && self.last_mouse_cell != Some((col, row))
+                && (self.mouse_button_down.is_some() || mode == MouseMode::Move)
+            {
+                self.last_mouse_cell = Some((col, row));
+                if let Some(button_code) = self.mouse_button_down {
+                    if matches!(mode, MouseMode::Drag | MouseMode::Move) {
+                        self.send_mouse_report(button_code, MouseReport::Motion, col, row);
+                    }
+                } else if mode == MouseMode::Move {
+                    self.send_mouse_report(3, MouseReport::Motion, col, row);
+                }
+            }
+        }
+
+        if redraw {
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn handle_wheel(&mut self, delta: MouseScrollDelta, x: f32, y: f32) {
+        if self.pending_paste.is_some()
+            || self.pending_clipboard_read.is_some()
+            || self.palette_open
+        {
+            return;
+        }
+        if self.modifiers.control_key() {
+            let lines = wheel_lines(delta);
+            if lines > 0.0 {
+                self.zoom_font(1.0);
+            } else if lines < 0.0 {
+                self.zoom_font(-1.0);
+            }
+            return;
+        }
+        if self.ui.settings_open {
+            if let Some(panel) = self.ui.panel_rect {
+                if panel.contains(x, y) {
+                    let next = settings_scroll_from_delta(
+                        self.ui.settings_scroll,
+                        delta,
+                        self.ui_scale(),
+                        self.ui.max_settings_scroll,
+                    );
+                    if (next - self.ui.settings_scroll).abs() > 0.01 {
+                        self.ui.settings_scroll = next;
+                        self.request_redraw();
+                    }
+                    return;
+                }
+            }
+        }
+        let in_any_pane = self.last_panes.iter().any(|(_, rect)| rect.contains(x, y));
+        if !in_any_pane && !self.pointer_in_terminal(x, y) {
+            return;
+        }
+        if self.focus_pane_at(x, y) {
+            // Focus follows the wheel; the next frame refreshes the active grid.
+        }
+        let lines = wheel_lines(delta);
+        if let MouseScrollDelta::LineDelta(dx, _) = delta {
+            if dx != 0.0 {
+                let mouse_mode = self
+                    .tabs
+                    .get(self.active)
+                    .map(|tab| tab.terminal.mouse_mode);
+                if mouse_mode.is_some_and(|mode| mode != MouseMode::Off)
+                    && !self.modifiers.shift_key()
+                {
+                    if let Some((col, row)) = self.mouse_report_point(x, y, false) {
+                        let button = if dx < 0.0 { 66 } else { 67 };
+                        self.send_mouse_report(button, MouseReport::Press, col, row);
+                    }
+                    return;
+                }
+            }
+        }
+        let rows = wheel_scroll_rows(delta, self.last_cell_px.1 as f32);
+        if lines == 0.0 && rows == 0.0 {
+            return;
+        }
+        let mouse_mode = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.terminal.mouse_mode);
+        if mouse_mode.is_some_and(|mode| mode != MouseMode::Off) && !self.modifiers.shift_key() {
+            if let Some((col, row)) = self.mouse_report_point(x, y, false) {
+                let button = if rows > 0.0 { 64 } else { 65 };
+                self.send_mouse_report(button, MouseReport::Press, col, row);
+            }
+            return;
+        }
+        if let Some((true, app_keys)) = self
+            .tabs
+            .get(self.active)
+            .map(|t| {
+                (
+                    t.terminal.alt_active() && t.terminal.alternate_scroll,
+                    t.terminal.app_cursor_keys,
+                )
+            })
+        {
+            // No scrollback on the alternate screen: let the app see arrow keys.
+            let key: &[u8] = match (rows > 0.0, app_keys) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            let count = rows.abs().ceil().clamp(1.0, 5.0) as usize;
+            let data: Vec<u8> = key
+                .iter()
+                .copied()
+                .cycle()
+                .take(key.len() * count)
+                .collect();
+            self.send_active(&data);
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let max_scroll = tab.terminal.max_scroll_offset();
+            let (next, remainder) = apply_scroll_rows(
+                tab.terminal.scroll_offset,
+                max_scroll,
+                self.scroll_remainder,
+                rows,
+            );
+            self.scroll_remainder = remainder;
+            if next != tab.terminal.scroll_offset {
+                tab.terminal.scroll_offset = next;
+                self.last_input = Instant::now();
+                self.request_redraw();
+            }
+        }
+    }
+}

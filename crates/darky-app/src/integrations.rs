@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const STARSHIP_TEMPLATE: &str = include_str!("../../../legacy/starship.toml");
 pub const FASTFETCH_CONFIG: &str = include_str!("../../../legacy/fastfetch.jsonc");
 
-pub const SHELL_IDS: [&str; 1] = ["bash"];
+pub const SHELL_IDS: [&str; 2] = ["bash", "zsh"];
 
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -239,6 +239,7 @@ pub fn shell_id_from_path(path: &str) -> Option<&'static str> {
 pub fn shell_rc_path(home: &Path, shell_id: &str) -> Option<PathBuf> {
     match shell_id {
         "bash" => Some(home.join(".bashrc")),
+        "zsh" => Some(home.join(".zshrc")),
         _ => None,
     }
 }
@@ -254,6 +255,7 @@ fn has_active_line(text: &str, needle: &str) -> bool {
 pub fn starship_init_line(shell_id: &str) -> Option<&'static str> {
     match shell_id {
         "bash" => Some("eval \"$(starship init bash)\"  # Darky"),
+        "zsh" => Some("eval \"$(starship init zsh)\"  # Darky"),
         _ => None,
     }
 }
@@ -341,7 +343,7 @@ fn android_guest_default_shell() -> Option<PathBuf> {
             }
         }
     }
-    for name in ["bash", "sh"] {
+    for name in ["bash", "zsh", "sh"] {
         for guest in [
             format!("{}/bin/{name}", darky_core::pty::GUEST_PREFIX),
             format!("/bin/{name}"),
@@ -851,11 +853,11 @@ mod tests {
     fn shell_rc_paths_and_starship_init_lines_cover_supported_shells() {
         let home = Path::new("/tmp/example-home");
         assert_eq!(shell_rc_path(home, "bash"), Some(home.join(".bashrc")));
-        assert_eq!(shell_rc_path(home, "zsh"), None);
+        assert_eq!(shell_rc_path(home, "zsh"), Some(home.join(".zshrc")));
         assert_eq!(shell_rc_path(home, "fish"), None);
         assert_eq!(shell_rc_path(home, "sh"), None);
         assert_eq!(shell_id_from_path("/usr/bin/bash"), Some("bash"));
-        assert_eq!(shell_id_from_path("/usr/bin/zsh"), None);
+        assert_eq!(shell_id_from_path("/usr/bin/zsh"), Some("zsh"));
         assert_eq!(shell_id_from_path("fish"), None);
         assert_eq!(shell_id_from_path(""), None);
         assert_eq!(shell_id_from_path("/bin/tcsh"), None);
@@ -863,7 +865,10 @@ mod tests {
             starship_init_line("bash"),
             Some("eval \"$(starship init bash)\"  # Darky")
         );
-        assert_eq!(starship_init_line("zsh"), None);
+        assert_eq!(
+            starship_init_line("zsh"),
+            Some("eval \"$(starship init zsh)\"  # Darky")
+        );
         assert_eq!(starship_init_line("fish"), None);
         assert_eq!(starship_init_line("tcsh"), None);
     }
@@ -880,7 +885,11 @@ mod tests {
         assert!(first.contains("eval \"$(starship init bash)\"  # Darky"));
         assert!(!ensure_starship_init(&bashrc, "bash").unwrap());
         assert_eq!(fs::read_to_string(&bashrc).unwrap(), first);
-        assert!(ensure_starship_init(&dir.join(".zshrc"), "zsh").is_err());
+        let zshrc = dir.join(".zshrc");
+        assert!(ensure_starship_init(&zshrc, "zsh").unwrap());
+        let zsh_text = fs::read_to_string(&zshrc).unwrap();
+        assert!(zsh_text.contains("eval \"$(starship init zsh)\"  # Darky"));
+        assert!(!ensure_starship_init(&zshrc, "zsh").unwrap());
         assert!(ensure_starship_init(&dir.join(".config/fish/config.fish"), "fish").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -900,7 +909,12 @@ mod tests {
             enable_starship_for_shells("/usr/bin/bash", Some("/usr/bin/bash"), &dir).unwrap();
         assert!(changed.is_empty());
         assert!(enable_starship_for_shells("", None, &dir).is_err());
-        assert!(enable_starship_for_shells("/usr/bin/zsh", None, &dir).is_err());
+        let zsh_changed =
+            enable_starship_for_shells("/usr/bin/zsh", Some("/bin/zsh"), &dir).unwrap();
+        assert_eq!(zsh_changed.len(), 1);
+        assert!(fs::read_to_string(dir.join(".zshrc"))
+            .unwrap()
+            .contains("starship init zsh"));
         assert!(enable_starship_for_shells("/usr/bin/fish", None, &dir).is_err());
         let _ = fs::remove_dir_all(&dir);
     }

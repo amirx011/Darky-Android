@@ -23,10 +23,14 @@ pub const ANDROID_FONT_DIRS: &[&str] = &[
     "/odm/fonts",
 ];
 
-/// Per-file and total ceilings keep first-frame loading predictable on phones.
+/// Per-file and total ceilings keep lazy fallback loading predictable on
+/// phones. Fallback faces are read in the background after the first frame.
 pub const MAX_SINGLE_FONT_BYTES: u64 = 48 * 1024 * 1024;
-pub const MAX_TOTAL_FONT_BYTES: u64 = 96 * 1024 * 1024;
-pub const MAX_FONT_FILES: usize = 32;
+pub const MAX_TOTAL_FONT_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_FONT_FILES: usize = 16;
+/// Keep the fallback budget spread across categories instead of filling it
+/// with dozens of CJK/symbol variants.
+pub const MAX_FILES_PER_PRIORITY: usize = 2;
 
 pub fn is_supported_font_path(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -109,10 +113,16 @@ pub fn collect_font_files(
     candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let mut files = Vec::new();
     let mut total = 0u64;
-    for (_, _, path, size) in candidates {
-        if files.len() >= max_files || total.saturating_add(size) > max_total {
+    let mut per_priority = [0usize; 5];
+    for (priority, _, path, size) in candidates {
+        let slot = usize::from(priority.min(4));
+        if files.len() >= max_files
+            || per_priority[slot] >= MAX_FILES_PER_PRIORITY
+            || total.saturating_add(size) > max_total
+        {
             continue;
         }
+        per_priority[slot] += 1;
         total += size;
         files.push((path, size));
     }
@@ -259,8 +269,40 @@ fn system_locale() -> String {
     "en-US".to_string()
 }
 
+/// Read the bounded Android system fallback fonts off the UI thread. The
+/// caller swaps the resulting bytes into a fresh `FontSystem` after the first
+/// frame so cold start never blocks on slow `/system/fonts` partitions.
 #[cfg(target_os = "android")]
-pub fn android_font_system() -> glyphon::FontSystem {
+pub fn load_android_system_font_data() -> Vec<Vec<u8>> {
+    let dirs: Vec<PathBuf> = ANDROID_FONT_DIRS.iter().map(PathBuf::from).collect();
+    let files = collect_font_files(&dirs, MAX_TOTAL_FONT_BYTES, MAX_FONT_FILES);
+    let mut loaded = Vec::with_capacity(files.len());
+    let mut total = 0u64;
+    for (path, expected) in files {
+        if expected > MAX_SINGLE_FONT_BYTES
+            || total.saturating_add(expected) > MAX_TOTAL_FONT_BYTES
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.is_empty()
+            || bytes.len() as u64 > MAX_SINGLE_FONT_BYTES
+            || total.saturating_add(bytes.len() as u64) > MAX_TOTAL_FONT_BYTES
+        {
+            continue;
+        }
+        total += bytes.len() as u64;
+        loaded.push(bytes);
+    }
+    loaded
+}
+
+#[cfg(target_os = "android")]
+fn build_android_font_system(
+    extra: impl IntoIterator<Item = Vec<u8>>,
+) -> glyphon::FontSystem {
     const EMBEDDED_FONTS: &[&[u8]] = &[
         include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.otf"),
         include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.otf"),
@@ -272,8 +314,9 @@ pub fn android_font_system() -> glyphon::FontSystem {
     for data in EMBEDDED_FONTS {
         db.load_font_data(data.to_vec());
     }
-    let dirs: Vec<PathBuf> = ANDROID_FONT_DIRS.iter().map(PathBuf::from).collect();
-    let _loaded = load_fallback_font_dirs(&mut db, &dirs);
+    for data in extra {
+        db.load_font_data(data);
+    }
     db.set_monospace_family("JetBrains Mono");
     db.set_sans_serif_family("Vazirmatn");
     db.set_serif_family("Vazirmatn");
@@ -283,6 +326,20 @@ pub fn android_font_system() -> glyphon::FontSystem {
         db,
         fallback,
     )
+}
+
+/// Initial Android font database with only the APK-bundled faces so the first
+/// frame can render immediately; system fallbacks are merged in later.
+#[cfg(target_os = "android")]
+pub fn android_font_system() -> glyphon::FontSystem {
+    build_android_font_system(std::iter::empty())
+}
+
+/// Rebuild the Android font database with the background-loaded fallback
+/// faces included.
+#[cfg(target_os = "android")]
+pub fn android_font_system_with_extra(extra: Vec<Vec<u8>>) -> glyphon::FontSystem {
+    build_android_font_system(extra)
 }
 
 #[cfg(test)]
@@ -381,6 +438,22 @@ mod tests {
         assert!(fallback.common_fallback().is_empty());
         assert!(fallback.forbidden_fallback().is_empty());
         assert!(fallback.script_fallback(Script::Arabic, "fa-IR").is_empty());
+    }
+
+    #[test]
+    fn each_priority_is_capped_when_collecting_fallback_fonts() {
+        let dir = temp_dir("priority-cap");
+        for name in [
+            "NotoColorEmoji.ttf",
+            "NotoColorEmoji-2.ttf",
+            "NotoColorEmoji-3.ttf",
+            "NotoColorEmoji-4.ttf",
+        ] {
+            fs::write(dir.join(name), vec![0u8; 8]).expect("write font");
+        }
+        let collected = collect_font_files(&[dir.clone()], 1024, 16);
+        assert_eq!(collected.len(), MAX_FILES_PER_PRIORITY);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

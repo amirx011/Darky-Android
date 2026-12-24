@@ -1,0 +1,1060 @@
+use super::*;
+
+impl<'a> FrameBuilder<'a> {
+    pub(crate) fn draw_topbar(&mut self) {
+        let s = self.s();
+        let ox = self.layout.content_x();
+        let w = self.layout.content_w();
+        let title_h = self.layout.titlebar_h;
+        let top = self.layout.insets.top;
+        let tool_y = top + title_h;
+        let tool_h = self.layout.toolbar_h;
+        let h = self.layout.topbar_h;
+        let c = self.colors;
+        let rtl = self.layout.rtl;
+
+        let mobile = self.layout.mobile;
+        self.ui.topbar_rect = Some(Rect::new(ox, top, w, h));
+        // First bar: the window title bar shares the terminal page colour.
+        if !mobile {
+            self.quad(ox, top, w, title_h, col(c.bg, self.layout.bg_alpha));
+        }
+        // Second bar shares the terminal background; only the bottom border
+        // separates it from the viewport.
+        self.quad(ox, tool_y, w, tool_h, col(c.bg, self.layout.bg_alpha));
+        self.quad(ox, top + h - 1.0 * s, w, 1.0 * s, c.control_border);
+
+        let margin = 10.0 * s;
+
+        // ── Title bar: icon mark + window controls ──────
+        if !mobile {
+            let logo = titlebar_logo_rect(ox, w, top, title_h, margin, s, rtl);
+            self.scene.images.push(ImageDraw {
+                image_id: LOGO_SMALL_ID as u64,
+                x: logo.x,
+                y: logo.y,
+                w: logo.w,
+                h: logo.h,
+                uv: [0.0, 0.0, 1.0, 1.0],
+                alpha: 1.0,
+                clip: [0.0, 0.0, self.layout.width, self.layout.height],
+            });
+
+            // Window controls match the desktop: KDE decorations paint their
+            // own Breeze/Vinyl vector buttons (Aurorae assets load as images),
+            // while GTK/GNOME desktops use the active icon theme. The 20-unit
+            // button, 4-unit gap and 4-unit edge margin match the Breeze/Vinyl
+            // titlebar metrics; hover paints the themed circle (red for close)
+            // and swaps in the knocked-out glyph.
+            let ctrl_sz = 20.0 * s;
+            let ctrl_gap = 4.0 * s;
+            let controls_w = ctrl_sz * 3.0 + ctrl_gap * 2.0;
+            let controls_x = ox
+                + if rtl {
+                    4.0 * s
+                } else {
+                    w - 4.0 * s - controls_w
+                };
+            let ctrl_y = top + (title_h - ctrl_sz) * 0.5;
+            let unit = ctrl_sz / 20.0;
+            let stroke = 1.01 * unit;
+            let maximized = self.ui.maximized;
+            let icon_flags = self.ui.window_icons;
+            let msg = self.msg();
+            let actions = [HitAction::WinMin, HitAction::WinMax, HitAction::WinClose];
+            for (i, action) in actions.iter().enumerate() {
+                let bx = controls_x + i as f32 * (ctrl_sz + ctrl_gap);
+                let rect = Rect::new(bx, ctrl_y, ctrl_sz, ctrl_sz);
+                let is_close = i == 2;
+                let hovered = self.hovered(&rect);
+                let label = match i {
+                    0 => msg.minimize,
+                    1 if maximized => msg.restore,
+                    1 => msg.maximize,
+                    _ => msg.close,
+                };
+                if hovered {
+                    self.tooltip_under(rect, label);
+                }
+                let (img_id, hover_id, has_icon) = match (i, maximized) {
+                    (0, _) => (
+                        WIN_MIN_ID,
+                        WIN_MIN_HOVER_ID,
+                        icon_flags & ICON_FLAG_MIN != 0,
+                    ),
+                    (1, true) => (
+                        WIN_RESTORE_ID,
+                        WIN_RESTORE_HOVER_ID,
+                        icon_flags & ICON_FLAG_RESTORE != 0,
+                    ),
+                    (1, false) => (
+                        WIN_MAX_ID,
+                        WIN_MAX_HOVER_ID,
+                        icon_flags & ICON_FLAG_MAX != 0,
+                    ),
+                    _ => (
+                        WIN_CLOSE_ID,
+                        WIN_CLOSE_HOVER_ID,
+                        icon_flags & ICON_FLAG_CLOSE != 0,
+                    ),
+                };
+                let (glyph, fill) = if hovered {
+                    let fill = if is_close {
+                        [218.0 / 255.0, 68.0 / 255.0, 83.0 / 255.0, 1.0]
+                    } else {
+                        col(self.colors.fg, 1.0)
+                    };
+                    (col(self.colors.bg, 1.0), Some(fill))
+                } else {
+                    (col(self.colors.fg, 0.9), None)
+                };
+                let cx = rect.center_x();
+                let cy = rect.center_y();
+                let radius = 9.0 * unit;
+                if let Some(fill) = fill {
+                    self.rounded(
+                        cx - radius,
+                        cy - radius,
+                        radius * 2.0,
+                        radius * 2.0,
+                        radius,
+                        fill,
+                    );
+                }
+                if has_icon {
+                    self.scene.images.push(ImageDraw {
+                        image_id: if hovered { hover_id } else { img_id } as u64,
+                        x: rect.x,
+                        y: rect.y,
+                        w: rect.w,
+                        h: rect.h,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        alpha: 1.0,
+                        clip: [0.0, 0.0, self.layout.width, self.layout.height],
+                    });
+                } else {
+                    // Breeze's 0..18 symbol coordinates map onto the centre.
+                    let pt = |px: f32, py: f32| (cx + (px - 9.0) * unit, cy + (py - 9.0) * unit);
+                    let mut seg = |a: (f32, f32), b: (f32, f32)| {
+                        let (x1, y1) = pt(a.0, a.1);
+                        let (x2, y2) = pt(b.0, b.1);
+                        self.line(x1, y1, x2, y2, stroke, glyph);
+                    };
+                    match i {
+                        0 => {
+                            seg((4.0, 7.0), (9.0, 12.0));
+                            seg((9.0, 12.0), (14.0, 7.0));
+                        }
+                        1 if maximized => {
+                            for (a, b) in [
+                                ((4.0, 9.0), (9.0, 4.0)),
+                                ((9.0, 4.0), (14.0, 9.0)),
+                                ((14.0, 9.0), (9.0, 14.0)),
+                                ((9.0, 14.0), (4.0, 9.0)),
+                            ] {
+                                seg(a, b);
+                            }
+                        }
+                        1 => {
+                            seg((4.0, 11.0), (9.0, 6.0));
+                            seg((9.0, 6.0), (14.0, 11.0));
+                        }
+                        _ => {
+                            seg((5.0, 5.0), (13.0, 13.0));
+                            seg((13.0, 5.0), (5.0, 13.0));
+                        }
+                    }
+                }
+                self.register(rect, action.clone(), None);
+            }
+        }
+
+        // ── Toolbar: settings, new tab and tabs ─────
+        let icon_btn = (tool_h - 6.0 * s).clamp(22.0 * s, 30.0 * s);
+        let btn_y = tool_y + (tool_h - icon_btn) * 0.5;
+
+        // Settings toggle.
+        let settings_x = ox + if rtl { margin } else { w - margin - icon_btn };
+        let settings_rect = Rect::new(settings_x, btn_y, icon_btn, icon_btn);
+        let settings_hover = self.hovered(&settings_rect);
+        if self.ui.settings_open {
+            self.rounded(
+                settings_rect.x,
+                settings_rect.y,
+                settings_rect.w,
+                settings_rect.h,
+                8.0 * s,
+                self.colors.accent_bg,
+            );
+        } else if settings_hover {
+            self.rounded(
+                settings_rect.x,
+                settings_rect.y,
+                settings_rect.w,
+                settings_rect.h,
+                8.0 * s,
+                self.colors.control_bg_hover,
+            );
+        }
+        let icon_color = if self.ui.settings_open {
+            col(self.colors.accent, 1.0)
+        } else if settings_hover {
+            col(self.colors.fg, 1.0)
+        } else {
+            self.colors.muted
+        };
+        // Sliders icon: three lines with knobs.
+        let cx = settings_rect.center_x();
+        let cy = settings_rect.center_y();
+        let line_w = 13.0 * s;
+        let knobs = [-3.0f32, 2.0, -1.0];
+        for (i, k) in knobs.iter().enumerate() {
+            let ly = cy - 4.5 * s + i as f32 * 4.5 * s;
+            self.rounded(
+                cx - line_w * 0.5,
+                ly - 0.75 * s,
+                line_w,
+                1.5 * s,
+                0.75 * s,
+                icon_color,
+            );
+            let kx = cx + *k * s;
+            self.rounded(
+                kx - 2.0 * s,
+                ly - 2.0 * s,
+                4.0 * s,
+                4.0 * s,
+                2.0 * s,
+                icon_color,
+            );
+        }
+        if settings_hover {
+            let label = self.msg().settings;
+            self.tooltip_under(settings_rect, label);
+        }
+        self.register(settings_rect, HitAction::SettingsToggle, None);
+
+        // New tab button.
+        let new_x = if rtl {
+            settings_x + icon_btn + 4.0 * s
+        } else {
+            settings_x - 4.0 * s - icon_btn
+        };
+        let new_rect = Rect::new(new_x, btn_y, icon_btn, icon_btn);
+        let new_hover = self.hovered(&new_rect);
+        if new_hover {
+            self.rounded(
+                new_rect.x,
+                new_rect.y,
+                new_rect.w,
+                new_rect.h,
+                8.0 * s,
+                self.colors.control_bg_hover,
+            );
+        }
+        let plus_color = if new_hover {
+            col(self.colors.fg, 1.0)
+        } else {
+            self.colors.muted
+        };
+        let pcx = new_rect.center_x();
+        let pcy = new_rect.center_y();
+        self.rounded(
+            pcx - 6.0 * s,
+            pcy - 0.9 * s,
+            12.0 * s,
+            1.8 * s,
+            0.9 * s,
+            plus_color,
+        );
+        self.rounded(
+            pcx - 0.9 * s,
+            pcy - 6.0 * s,
+            1.8 * s,
+            12.0 * s,
+            0.9 * s,
+            plus_color,
+        );
+        if new_hover {
+            let label = self.msg().new_tab;
+            self.tooltip_under(new_rect, label);
+        }
+        self.register(new_rect, HitAction::NewTab, None);
+
+        // Android has no hardware shortcuts, so give touch users direct access
+        // to scrollback search and the command palette in the toolbar.
+        let mut last_icon_x = new_x;
+        if mobile {
+            let btn_gap = 4.0 * s;
+            let search_x = if rtl {
+                last_icon_x + icon_btn + btn_gap
+            } else {
+                last_icon_x - btn_gap - icon_btn
+            };
+            let search_rect = Rect::new(search_x, btn_y, icon_btn, icon_btn);
+            let search_hover = self.hovered(&search_rect);
+            if self.overlays.search.is_some() {
+                self.rounded(
+                    search_rect.x,
+                    search_rect.y,
+                    search_rect.w,
+                    search_rect.h,
+                    8.0 * s,
+                    self.colors.accent_bg,
+                );
+            } else if search_hover {
+                self.rounded(
+                    search_rect.x,
+                    search_rect.y,
+                    search_rect.w,
+                    search_rect.h,
+                    8.0 * s,
+                    self.colors.control_bg_hover,
+                );
+            }
+            let color = if self.overlays.search.is_some() {
+                col(self.colors.accent, 1.0)
+            } else if search_hover {
+                col(self.colors.fg, 1.0)
+            } else {
+                self.colors.muted
+            };
+            let cx = search_rect.center_x() - 1.5 * s;
+            let cy = search_rect.center_y() - 1.5 * s;
+            let radius = 4.6 * s;
+            self.bordered(
+                cx - radius,
+                cy - radius,
+                radius * 2.0,
+                radius * 2.0,
+                radius,
+                [0.0, 0.0, 0.0, 0.0],
+                1.7 * s,
+                color,
+            );
+            self.line(
+                cx + radius * 0.72,
+                cy + radius * 0.72,
+                cx + radius * 1.75 + 1.6 * s,
+                cy + radius * 1.75 + 1.6 * s,
+                1.7 * s,
+                color,
+            );
+            self.register(search_rect, HitAction::SearchToggle, None);
+            last_icon_x = search_x;
+
+            let palette_x = if rtl {
+                last_icon_x + icon_btn + btn_gap
+            } else {
+                last_icon_x - btn_gap - icon_btn
+            };
+            let palette_rect = Rect::new(palette_x, btn_y, icon_btn, icon_btn);
+            let palette_hover = self.hovered(&palette_rect);
+            if self.overlays.palette.is_some() {
+                self.rounded(
+                    palette_rect.x,
+                    palette_rect.y,
+                    palette_rect.w,
+                    palette_rect.h,
+                    8.0 * s,
+                    self.colors.accent_bg,
+                );
+            } else if palette_hover {
+                self.rounded(
+                    palette_rect.x,
+                    palette_rect.y,
+                    palette_rect.w,
+                    palette_rect.h,
+                    8.0 * s,
+                    self.colors.control_bg_hover,
+                );
+            }
+            let color = if self.overlays.palette.is_some() {
+                col(self.colors.accent, 1.0)
+            } else if palette_hover {
+                col(self.colors.fg, 1.0)
+            } else {
+                self.colors.muted
+            };
+            let lw = 13.0 * s;
+            let lx = palette_rect.center_x() - lw * 0.5;
+            for i in 0..3 {
+                let ly = palette_rect.center_y() - 4.5 * s + i as f32 * 4.5 * s;
+                self.rounded(lx, ly - 1.0 * s, lw, 2.0 * s, 1.0 * s, color);
+            }
+            self.register(palette_rect, HitAction::PaletteToggle, None);
+            last_icon_x = palette_x;
+        }
+
+        // Broadcast / zoom status pills sit beside the tab strip and shrink
+        // the strip so long tab titles do not collide with them.
+        let mut tabs_left = if rtl {
+            last_icon_x + icon_btn + 8.0 * s
+        } else {
+            ox + margin
+        };
+        let mut tabs_right = if rtl {
+            ox + w - margin
+        } else {
+            last_icon_x - 8.0 * s
+        };
+        {
+            let mut pills: Vec<(String, [u8; 3], HitAction)> = Vec::new();
+            if self.overlays.broadcast {
+                pills.push((
+                    self.msg().broadcast_label.to_string(),
+                    [245, 158, 11],
+                    HitAction::BroadcastToggle,
+                ));
+            }
+            if self.overlays.zoomed {
+                pills.push((
+                    "ZOOM".to_string(),
+                    self.colors.accent,
+                    HitAction::ZoomToggle,
+                ));
+            }
+            let pill_h = 24.0 * s;
+            let pill_y = tool_y + (tool_h - pill_h) * 0.5;
+            let pill_font = 10.5 * s;
+            let pill_gap = 6.0 * s;
+            for (label, rgb, action) in pills {
+                let tw = self.measure_w(&label, FontFamily::Ui, pill_font);
+                let pw = tw + 16.0 * s;
+                let px = if rtl {
+                    tabs_right - pw
+                } else {
+                    tabs_left
+                };
+                self.bordered(
+                    px,
+                    pill_y,
+                    pw,
+                    pill_h,
+                    6.0 * s,
+                    col(rgb, 0.18),
+                    1.0 * s,
+                    col(rgb, 0.85),
+                );
+                self.text(
+                    px + 8.0 * s,
+                    pill_y + (pill_h - pill_font * 1.35) * 0.5,
+                    pill_font,
+                    col(rgb, 1.0),
+                    FontFamily::Ui,
+                    &label,
+                    true,
+                    Some((px, pill_y, px + pw, pill_y + pill_h)),
+                );
+                self.register(Rect::new(px, pill_y, pw, pill_h), action, None);
+                if rtl {
+                    tabs_right -= pw + pill_gap;
+                } else {
+                    tabs_left += pw + pill_gap;
+                }
+            }
+        }
+        let tabs_region = Rect::new(tabs_left, tool_y, (tabs_right - tabs_left).max(0.0), tool_h);
+        self.draw_tabs(tabs_region);
+    }
+
+    pub(crate) fn draw_tabs(&mut self, region: Rect) {
+        let s = self.s();
+        let n = self.tabs.len();
+        if n == 0 || region.w <= 0.0 {
+            self.ui.hover_tab = None;
+            return;
+        }
+        let gap = 4.0 * s;
+        let title_size = 12.0 * s;
+        let close_w = 17.0 * s;
+        let pad_l = 9.0 * s;
+        let pad_r = 6.0 * s;
+        let icon_w = 14.0 * s;
+        let icon_gap = 6.0 * s;
+        let max_w = 190.0 * s;
+        let mut natural: Vec<f32> = Vec::with_capacity(n);
+        for tab in self.tabs {
+            let tw = self.measure_w(tab.title, FontFamily::Ui, title_size);
+            let mut status_w = 0.0;
+            if tab.has_bell_badge {
+                status_w += 9.0 * s;
+            }
+            if tab.has_unread_activity {
+                status_w += 9.0 * s;
+            }
+            if tab.silence_alert {
+                status_w += 9.0 * s;
+            }
+            if tab.read_only {
+                status_w += 13.0 * s;
+            }
+            let w = (pad_l
+                + icon_w
+                + icon_gap
+                + tw
+                + status_w
+                + 4.0 * s
+                + close_w
+                + pad_r)
+                .clamp(84.0 * s, max_w);
+            natural.push(w);
+        }
+        let total_gap = gap * (n.saturating_sub(1)) as f32;
+        let avail = (region.w - total_gap).max(0.0);
+        let natural_sum: f32 = natural.iter().sum();
+        let tab_w = if natural_sum <= avail {
+            None
+        } else {
+            Some((avail / n as f32).max(56.0 * s))
+        };
+
+        let tab_h = 30.0 * s;
+        let ty = region.y + (region.h - tab_h) * 0.5;
+        let mut x = region.x;
+        let mut hover_tab = None;
+        for i in 0..n {
+            let w = tab_w.unwrap_or(natural[i]).min(max_w);
+            if x + w > region.right() + 0.5 {
+                break;
+            }
+            let rect = Rect::new(x, ty, w, tab_h);
+            let active = i == self.active;
+            let hovered = self.hovered(&rect);
+            if hovered {
+                hover_tab = Some(i);
+            }
+            let c = self.colors;
+            if active {
+                let bg = c.accent_bg;
+                let border = col(c.accent, 0.27);
+                self.bordered(rect.x, rect.y, rect.w, rect.h, 9.0 * s, bg, 1.0 * s, border);
+            } else if hovered {
+                let bg = c.control_bg_hover;
+                self.rounded(rect.x, rect.y, rect.w, rect.h, 9.0 * s, bg);
+            }
+            let fg = if active {
+                col(self.colors.fg, 1.0)
+            } else if hovered {
+                col(self.colors.fg, 0.9)
+            } else {
+                self.colors.muted
+            };
+            if let Some(rgb) = self.tabs[i].tab_color {
+                self.rounded(
+                    rect.x + 3.0 * s,
+                    rect.y + 6.0 * s,
+                    3.0 * s,
+                    (rect.h - 12.0 * s).max(4.0 * s),
+                    1.5 * s,
+                    col(rgb, 0.95),
+                );
+            }
+            let mut status_w = 0.0;
+            if self.tabs[i].has_bell_badge {
+                status_w += 9.0 * s;
+            }
+            if self.tabs[i].has_unread_activity {
+                status_w += 9.0 * s;
+            }
+            if self.tabs[i].silence_alert {
+                status_w += 9.0 * s;
+            }
+            if self.tabs[i].read_only {
+                status_w += 13.0 * s;
+            }
+            // Folder icon.
+            let fx = rect.x + pad_l;
+            let fy = rect.center_y() - 5.0 * s;
+            let folder = if active {
+                col(self.colors.accent, 0.95)
+            } else {
+                col(self.colors.fg, 0.62)
+            };
+            self.rounded(fx + 5.0 * s, fy, 6.0 * s, 3.0 * s, 1.0 * s, folder);
+            self.rounded(fx, fy + 2.0 * s, 13.0 * s, 8.0 * s, 2.0 * s, folder);
+            // Title.
+            let tx = fx + icon_w + icon_gap;
+            let title_avail =
+                (rect.right() - close_w - pad_r - 2.0 * s - status_w - tx).max(0.0);
+            let clip = Rect::new(tx - 1.0, rect.y, title_avail + 2.0, rect.h);
+            let _ = title_avail;
+            let fallback = self.msg().default_tab;
+            let title = if self.tabs[i].title.is_empty() {
+                fallback
+            } else {
+                self.tabs[i].title
+            };
+            let text_y = rect.y + (tab_h - title_size * 1.35) * 0.5;
+            self.text(
+                tx,
+                text_y,
+                title_size,
+                fg,
+                FontFamily::Ui,
+                title,
+                active,
+                Some(clip.tuple()),
+            );
+            // Status dots sit between the title and the close button.
+            let mut dot_x = rect.right() - pad_r - close_w - 4.0 * s;
+            let dot_cy = rect.center_y();
+            let dot_r = 3.0 * s;
+            let status = [
+                (self.tabs[i].has_bell_badge, [245, 158, 11]),
+                (self.tabs[i].has_unread_activity, [96, 165, 250]),
+                (self.tabs[i].silence_alert, [192, 132, 252]),
+            ];
+            for (shown, rgb) in status {
+                if !shown {
+                    continue;
+                }
+                dot_x -= dot_r;
+                self.rounded(
+                    dot_x - dot_r,
+                    dot_cy - dot_r,
+                    dot_r * 2.0,
+                    dot_r * 2.0,
+                    dot_r,
+                    col(rgb, 0.98),
+                );
+                dot_x -= dot_r + 2.0 * s;
+            }
+            if self.tabs[i].read_only {
+                let lw = 8.0 * s;
+                let lx = dot_x - lw;
+                let ly = rect.center_y() - 5.0 * s;
+                let lock_col = col(self.colors.fg, 0.8);
+                self.bordered(
+                    lx + 1.5 * s,
+                    ly,
+                    lw - 3.0 * s,
+                    5.0 * s,
+                    2.0 * s,
+                    [0.0, 0.0, 0.0, 0.0],
+                    1.3 * s,
+                    lock_col,
+                );
+                self.rounded(lx, ly + 3.5 * s, lw, 5.5 * s, 1.3 * s, lock_col);
+            }
+            // Close button.
+            let close_rect = Rect::new(
+                rect.right() - pad_r - close_w,
+                rect.center_y() - close_w * 0.5,
+                close_w,
+                close_w,
+            );
+            let close_hover = self.hovered(&close_rect);
+            if close_hover {
+                self.rounded(
+                    close_rect.x,
+                    close_rect.y,
+                    close_rect.w,
+                    close_rect.h,
+                    5.0 * s,
+                    col(self.colors.accent, 0.2),
+                );
+            }
+            let close_color = if close_hover || active || hovered {
+                col(self.colors.fg, 0.9)
+            } else {
+                col(self.colors.fg, 0.5)
+            };
+            self.text_aligned(
+                close_rect,
+                "×",
+                12.0 * s,
+                close_color,
+                FontFamily::Ui,
+                false,
+                Align::Center,
+                None,
+            );
+            if close_hover {
+                let label = self.msg().close_tab;
+                self.tooltip_under(close_rect, label);
+            }
+            self.register(rect, HitAction::SelectTab(i), Some(region));
+            self.register(close_rect, HitAction::CloseTab(i), Some(region));
+            x += w + gap;
+        }
+        self.ui.hover_tab = hover_tab;
+        if let Some(i) = hover_tab {
+            if let Some(tab) = self.tabs.get(i) {
+                let path = tab.cwd;
+                let close_under = self
+                    .ui
+                    .tooltip_text
+                    .as_ref()
+                    .is_some_and(|(label, _)| *label == self.msg().close_tab);
+                if !path.is_empty() && !close_under {
+                    // Compute rect position again.
+                    let mut tx = region.x;
+                    for natural_w in natural.iter().take(i) {
+                        let w = tab_w.unwrap_or(*natural_w).min(max_w);
+                        tx += w + gap;
+                    }
+                    let tw = self.measure_w(path, FontFamily::Ui, 11.0 * s);
+                    let max_tw = 420.0 * s;
+                    let label = if tw > max_tw {
+                        let mut clipped = path.to_string();
+                        while !clipped.is_empty()
+                            && self.measure_w(&clipped, FontFamily::Ui, 11.0 * s) > max_tw
+                        {
+                            clipped.remove(0);
+                        }
+                        format!("…{}", clipped)
+                    } else {
+                        path.to_string()
+                    };
+                    let lw = self.measure_w(&label, FontFamily::Ui, 11.0 * s);
+                    let tip_w = lw + 18.0 * s;
+                    let tip_h = 24.0 * s;
+                    let mut tip_x = tx;
+                    if tip_x + tip_w > self.layout.width - 6.0 * s {
+                        tip_x = (self.layout.width - 6.0 * s - tip_w).max(6.0 * s);
+                    }
+                    let tip = Rect::new(
+                        tip_x,
+                        self.layout.insets.top + self.layout.topbar_h + 6.0 * s,
+                        tip_w,
+                        tip_h,
+                    );
+                    self.ui.tooltip_rect = Some(tip);
+                    self.ui.tooltip_above = false;
+                    self.ui.tooltip_text = Some((label, tip));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn tooltip_under(&mut self, anchor: Rect, label: &str) {
+        self.ui.tooltip_above = false;
+        self.show_tooltip(anchor, label);
+    }
+
+    pub(crate) fn show_tooltip(&mut self, anchor: Rect, label: &str) {
+        let s = self.s();
+        let size = 11.0 * s;
+        let max_w = 420.0 * s;
+        let w = self.measure_w(label, FontFamily::Ui, size);
+        let shown = if w > max_w {
+            let mut clipped = label.to_string();
+            while !clipped.is_empty() && self.measure_w(&clipped, FontFamily::Ui, size) > max_w {
+                let mut chars = clipped.chars();
+                chars.next();
+                clipped = chars.as_str().to_string();
+            }
+            format!("…{}", clipped)
+        } else {
+            label.to_string()
+        };
+        let lw = self.measure_w(&shown, FontFamily::Ui, size);
+        let tip_w = lw + 18.0 * s;
+        let tip_h = 24.0 * s;
+        let tip_x = (anchor.x + anchor.w * 0.5 - tip_w * 0.5)
+            .clamp(6.0 * s, (self.layout.width - 6.0 * s - tip_w).max(6.0 * s));
+        let tip_y = if self.ui.tooltip_above {
+            (anchor.y - tip_h - 6.0 * s).max(6.0 * s)
+        } else {
+            anchor.bottom() + 6.0 * s
+        };
+        let tip = Rect::new(tip_x, tip_y, tip_w, tip_h);
+        self.ui.tooltip_rect = Some(tip);
+        self.ui.tooltip_text = Some((shown, tip));
+    }
+
+    pub(crate) fn draw_tooltip(&mut self) {
+        let Some((label, rect)) = self.ui.tooltip_text.take() else {
+            return;
+        };
+        let s = self.s();
+        let tip_bg = if self.colors.light {
+            [238.0 / 255.0, 242.0 / 255.0, 248.0 / 255.0, 1.0]
+        } else {
+            [18.0 / 255.0, 26.0 / 255.0, 36.0 / 255.0, 0.98]
+        };
+        self.bordered(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            7.0 * s,
+            tip_bg,
+            1.0 * s,
+            self.colors.control_border,
+        );
+        let size = 11.0 * s;
+        let text_y = rect.y + (rect.h - size * 1.35) * 0.5;
+        let clip = rect.inset(4.0 * s, 0.0);
+        self.text(
+            rect.x + 9.0 * s,
+            text_y,
+            size,
+            col(self.colors.fg, 0.92),
+            FontFamily::Ui,
+            &label,
+            false,
+            Some(clip.tuple()),
+        );
+    }
+
+    /// Android bottom accessory row: sticky modifiers, arrows and clipboard.
+    pub(crate) fn draw_keybar(&mut self) {
+        let s = self.s();
+        let bar = self.layout.keybar;
+        if bar.h <= 0.0 {
+            return;
+        }
+        let c = self.colors;
+        let tool_bg = if c.light {
+            mix_rgb(c.bg, [255, 255, 255], 0.35)
+        } else {
+            mix_rgb(c.bg, [255, 255, 255], 0.06)
+        };
+        self.quad(bar.x, bar.y, bar.w, bar.h, col(tool_bg, 1.0));
+        self.quad(bar.x, bar.y, bar.w, 1.0 * s, c.control_border);
+
+        let msg = self.msg();
+        let page = self.ui.mobile_keybar_page % 3;
+        let keys: Vec<(MobileKey, &str)> = match page {
+            0 => vec![
+                (MobileKey::Esc, "Esc"),
+                (MobileKey::Ctrl, "Ctrl"),
+                (MobileKey::Alt, "Alt"),
+                (MobileKey::Tab, "Tab"),
+                (MobileKey::Left, "\u{2190}"),
+                (MobileKey::Up, "\u{2191}"),
+                (MobileKey::Down, "\u{2193}"),
+                (MobileKey::Right, "\u{2192}"),
+                (MobileKey::Copy, msg.copy_action),
+                (MobileKey::Paste, msg.paste_action),
+                (MobileKey::Keyboard, "Kbd"),
+            ],
+            1 => vec![
+                (MobileKey::Home, "Home"),
+                (MobileKey::End, "End"),
+                (MobileKey::PgUp, "PgUp"),
+                (MobileKey::PgDn, "PgDn"),
+                (MobileKey::Delete, "Del"),
+                (MobileKey::Insert, "Ins"),
+                (MobileKey::Pipe, "|"),
+                (MobileKey::Slash, "/"),
+                (MobileKey::Tilde, "~"),
+                (MobileKey::Minus, "-"),
+                (MobileKey::More, "\u{2022}\u{2022}\u{2022}"),
+            ],
+            _ => vec![
+                (MobileKey::F1, "F1"),
+                (MobileKey::F2, "F2"),
+                (MobileKey::F3, "F3"),
+                (MobileKey::F4, "F4"),
+                (MobileKey::F5, "F5"),
+                (MobileKey::F6, "F6"),
+                (MobileKey::Super, "Super"),
+                (MobileKey::Hints, "Hints"),
+                (MobileKey::Zoom, "Zoom"),
+                (MobileKey::Broadcast, "Bcast"),
+                (MobileKey::ReadOnly, "RO"),
+            ],
+        };
+        let margin = 5.0 * s;
+        let gap = 3.0 * s;
+        let slot_count = keys.len() + 1;
+        let n = slot_count as f32;
+        let bw = ((bar.w - 2.0 * margin - gap * (n - 1.0)) / n).max(1.0);
+        let bh = (bar.h - 10.0 * s).max(1.0);
+        let by = bar.y + 5.0 * s;
+        let font = 11.0 * s;
+        let rtl = self.layout.rtl;
+        let slot_x = |index: usize| {
+            bar.x
+                + if rtl {
+                    bar.w - margin - bw - index as f32 * (bw + gap)
+                } else {
+                    margin + index as f32 * (bw + gap)
+                }
+        };
+        for (i, (key, label)) in keys.iter().enumerate() {
+            let bx = slot_x(i);
+            let rect = Rect::new(bx, by, bw, bh);
+            let active = match key {
+                MobileKey::Ctrl => self.ui.mobile_ctrl,
+                MobileKey::Alt => self.ui.mobile_alt,
+                MobileKey::Super => self.ui.mobile_super,
+                MobileKey::Keyboard => self.ui.mobile_keyboard,
+                _ => false,
+            };
+            let sticky = match key {
+                MobileKey::Ctrl => self.ui.mobile_ctrl_sticky,
+                MobileKey::Alt => self.ui.mobile_alt_sticky,
+                _ => false,
+            };
+            let hovered = self.hovered(&rect);
+            let fill = if active {
+                self.colors.accent_bg
+            } else if hovered {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            };
+            self.rounded(rect.x, rect.y, rect.w, rect.h, 7.0 * s, fill);
+            if sticky {
+                self.quad(
+                    rect.x + 4.0 * s,
+                    rect.bottom() - 3.0 * s,
+                    rect.w - 8.0 * s,
+                    1.5 * s,
+                    col(c.accent, 1.0),
+                );
+            }
+            let text_color = if active {
+                col(c.accent, 1.0)
+            } else {
+                col(c.fg, 0.92)
+            };
+            let family = match key {
+                MobileKey::Left
+                | MobileKey::Up
+                | MobileKey::Down
+                | MobileKey::Right
+                | MobileKey::Pipe
+                | MobileKey::Slash
+                | MobileKey::Tilde
+                | MobileKey::Minus => FontFamily::Mono,
+                _ => FontFamily::Ui,
+            };
+            let max_text_w = (rect.w - 4.0 * s).max(1.0);
+            let mut label_font = font;
+            let mut tw = self.measure_w(label, family, label_font);
+            while tw > max_text_w && label_font > 7.0 * s {
+                label_font = (label_font - 0.5 * s).max(7.0 * s);
+                tw = self.measure_w(label, family, label_font);
+            }
+            let clip = rect.inset(2.0 * s, 0.0);
+            let line_h = label_font * 1.35;
+            self.text(
+                rect.x + (rect.w - tw) * 0.5,
+                rect.y + (rect.h - line_h) * 0.5,
+                label_font,
+                text_color,
+                family,
+                label,
+                active,
+                Some(clip.tuple()),
+            );
+            self.register(rect, HitAction::MobileKey(*key), None);
+        }
+        // Small page switcher: cycles through the three keybar pages.
+        let px = slot_x(keys.len());
+        let page_rect = Rect::new(px, by, bw, bh);
+        let hovered = self.hovered(&page_rect);
+        self.rounded(
+            page_rect.x,
+            page_rect.y,
+            page_rect.w,
+            page_rect.h,
+            7.0 * s,
+            if hovered {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            },
+        );
+        let page_label = format!("{}/3", page + 1);
+        let tw = self.measure_w(&page_label, FontFamily::Ui, font);
+        let line_h = font * 1.35;
+        self.text(
+            page_rect.x + (page_rect.w - tw) * 0.5,
+            page_rect.y + (page_rect.h - line_h) * 0.5,
+            font,
+            col(c.fg, 0.78),
+            FontFamily::Ui,
+            &page_label,
+            false,
+            None,
+        );
+        self.register(
+            page_rect,
+            HitAction::KeybarPage((page + 1) % 3),
+            None,
+        );
+    }
+
+    pub(crate) fn draw_pane_chromes(&mut self) {
+        let s = self.s();
+        let panes = self.panes;
+        let msg = self.msg();
+        let amber = col([245, 158, 11], 1.0);
+        for pane in panes {
+            let r = pane.rect;
+            if pane.bell_flash {
+                self.quad(r.x, r.y, r.w, r.h, col(self.colors.accent, 0.12));
+            }
+            if pane.broadcast {
+                let t = (2.0 * s).max(1.0);
+                self.quad(r.x, r.y, r.w, t, amber);
+                self.quad(r.x, r.bottom() - t, r.w, t, amber);
+                self.quad(r.x, r.y, t, r.h, amber);
+                self.quad(r.right() - t, r.y, t, r.h, amber);
+            }
+            if pane.flow_paused {
+                let bar_h = 26.0 * s;
+                let bar_w = (r.w - 16.0 * s).max(40.0 * s);
+                let bx = r.x + 8.0 * s;
+                let by = r.y + 8.0 * s;
+                let border = col([245, 158, 11], 0.85);
+                self.bordered(
+                    bx,
+                    by,
+                    bar_w,
+                    bar_h,
+                    7.0 * s,
+                    col(self.colors.panel_bg, 0.96),
+                    1.0 * s,
+                    border,
+                );
+                let font = 11.5 * s;
+                let clip = Some((bx + 8.0 * s, by, bx + bar_w - 8.0 * s, by + bar_h));
+                self.text(
+                    bx + 8.0 * s,
+                    by + (bar_h - font * 1.35) * 0.5,
+                    font,
+                    col([245, 158, 11], 1.0),
+                    FontFamily::Ui,
+                    msg.flow_paused_banner,
+                    false,
+                    clip,
+                );
+                self.register(
+                    Rect::new(bx, by, bar_w, bar_h),
+                    HitAction::FlowResume,
+                    None,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn draw_split_handles(&mut self) {
+        let handles = self.overlays.split_handles.to_vec();
+        for handle in handles {
+            let thickness = (2.0 * self.s()).max(1.0);
+            let (x, y, w, h) = if handle.columns {
+                (
+                    handle.rect.x - thickness,
+                    handle.rect.y,
+                    thickness * 2.0,
+                    handle.rect.h,
+                )
+            } else {
+                (
+                    handle.rect.x,
+                    handle.rect.y - thickness,
+                    handle.rect.w,
+                    thickness * 2.0,
+                )
+            };
+            self.quad(x, y, w, h, self.colors.border);
+        }
+    }
+}
