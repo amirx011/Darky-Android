@@ -164,8 +164,8 @@ bracketed wrapping and the unsafe-paste guard.
 ## Debian guest, updates and proot launch
 
 The APK bundles an official Debian 13 (trixie) minimal root filesystem with a
-useful base set (apt/dpkg, bash, zsh, coreutils, editors, network/archive
-tools, tmux, git, starship and dependencies) plus a pinned host runtime:
+small base set (apt/dpkg, bash, ca-certificates, curl, openssh-client, git,
+lrzsz and their required/essential dependencies) plus a pinned host runtime:
 
 - `packaging/android-runtime/patches/proot-android-seccomp.patch` adds Android
   application-seccomp compatibility: legacy syscalls trapped by Android's
@@ -188,12 +188,14 @@ tools, tmux, git, starship and dependencies) plus a pinned host runtime:
   digests and produces a separate `native/` directory for the build script;
   `scripts/build-android-runtime.sh` builds proot/talloc from verified sources
   and `scripts/build-android-helper.sh` builds the static C helper. Current
-  revisions are `ROOTFS_FORMAT_REVISION=5`, `RUNTIME_REVISION=12` and
+  revisions are `ROOTFS_FORMAT_REVISION=5`, `RUNTIME_REVISION=13` and
   `HELPER_REVISION=2` in the staging/build scripts. The base package set stays
-  small; an optional development pack (`packaging/packs/dev.txt`) is installed
-  inside the guest with `darky install-pack dev` (apt update/install plus
-  fastfetch configuration), and additional packs are files parsed by
-  `helper_proto::pack_packages`.
+  small (cached base trees are re-synced when `BASE_PACKAGES` changes and
+  `EXCLUDED_BASE_PACKAGES` such as bat, starship, zsh and fastfetch are
+  removed); an optional development pack (`packaging/packs/dev.txt`) is
+  installed inside the guest with `darky install-pack dev` (apt
+  update/install plus fastfetch configuration), and additional packs are
+  files parsed by `helper_proto::pack_packages`.
 
 Guest setup runs on a background thread and reports progress to a first-launch
 modal with an error and **Retry** action; PTYs wait on the launch wrapper for

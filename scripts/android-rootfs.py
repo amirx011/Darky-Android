@@ -75,6 +75,19 @@ BASE_PACKAGES = (
     "git",
     "lrzsz",
 )
+# Packages that older cached base trees may still carry; they are removed when
+# a cache is re-synced. zsh-common is pulled out automatically by apt as the
+# orphaned dependency of zsh.
+EXCLUDED_BASE_PACKAGES = (
+    "bat",
+    "starship",
+    "zsh",
+    "fastfetch",
+)
+# Bump whenever BASE_PACKAGES/EXCLUDED_BASE_PACKAGES changes so cached base
+# trees are re-synced instead of being reused as-is.
+BASE_PACKAGES_REVISION = 2
+BASE_PACKAGES_MARKER = "packages.txt"
 
 
 def load_pack(name: str) -> tuple[str, ...]:
@@ -519,6 +532,29 @@ def base_source_marker(cache: pathlib.Path, debian_arch: str) -> str:
         return ""
 
 
+def expected_base_packages_marker() -> str:
+    lines = [
+        f"revision={BASE_PACKAGES_REVISION}",
+        *BASE_PACKAGES,
+        "--excluded--",
+        *EXCLUDED_BASE_PACKAGES,
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def base_packages_marker_matches(cache: pathlib.Path, debian_arch: str) -> bool:
+    marker = base_cache_dir(cache, debian_arch) / BASE_PACKAGES_MARKER
+    try:
+        return marker.read_text(encoding="utf-8") == expected_base_packages_marker()
+    except OSError:
+        return False
+
+
+def write_base_packages_marker(cache: pathlib.Path, debian_arch: str) -> None:
+    marker = base_cache_dir(cache, debian_arch) / BASE_PACKAGES_MARKER
+    write_file(marker, expected_base_packages_marker())
+
+
 def installed_dpkg_packages(tree: pathlib.Path) -> set[str]:
     status = tree / "var/lib/dpkg/status"
     try:
@@ -754,6 +790,35 @@ def run_rootfs_command(
     subprocess.run(command, env=env, check=True)
 
 
+def prune_base_packages(
+    tree: pathlib.Path, debian_arch: str, cache: pathlib.Path, offline: bool
+) -> None:
+    """Drop the explicitly excluded packages from a cached base tree.
+
+    Older base caches may still contain optional extras (bat, starship, zsh
+    and fastfetch). Only those packages and their now-orphaned dependencies
+    (for example zsh-common) are removed; everything else in the cached tree,
+    including git and its Perl dependency chain, is left untouched. This needs
+    no network access: dpkg status is local.
+    """
+    installed = installed_dpkg_packages(tree)
+    unwanted = [name for name in EXCLUDED_BASE_PACKAGES if name in installed]
+    if not unwanted:
+        return
+    proot = host_proot(cache, offline)
+    qemu = host_qemu_for(debian_arch)
+    run_rootfs_command(
+        proot,
+        tree,
+        qemu,
+        ["/usr/bin/apt-get", "purge", "--auto-remove", "-y", *unwanted],
+    )
+    for rel in ("var/lib/apt/lists", "var/cache/apt", "tmp", "var/tmp"):
+        clear_directory(tree / rel)
+    (tree / "var/cache/apt/archives/partial").mkdir(parents=True, exist_ok=True)
+    (tree / "var/lib/apt/lists/partial").mkdir(parents=True, exist_ok=True)
+
+
 def prepare_base_packages(
     tree: pathlib.Path, debian_arch: str, cache: pathlib.Path, offline: bool
 ) -> None:
@@ -862,7 +927,11 @@ def prepare_base_packages(
 def ensure_base_tree(cache: pathlib.Path, debian_arch: str, offline: bool) -> pathlib.Path:
     base_dir = base_cache_dir(cache, debian_arch)
     tree = base_dir / "rootfs"
-    if base_tree_ready(tree) and base_source_marker(cache, debian_arch) == BASE_IMAGE:
+    if (
+        base_tree_ready(tree)
+        and base_source_marker(cache, debian_arch) == BASE_IMAGE
+        and base_packages_marker_matches(cache, debian_arch)
+    ):
         return tree
     if (
         tree.is_dir()
@@ -872,13 +941,21 @@ def ensure_base_tree(cache: pathlib.Path, debian_arch: str, offline: bool) -> pa
         and (tree / "usr/bin/dpkg").is_file()
         and (tree / "bin/bash").exists()
     ):
-        if offline:
-            missing = " ".join(base_packages_missing(tree))
+        missing = base_packages_missing(tree)
+        if missing and offline:
             raise SystemExit(
                 f"android-rootfs: cached Debian base for {debian_arch} is missing "
-                f"packages ({missing}); cannot install them in --offline mode"
+                f"packages ({' '.join(missing)}); cannot install them in --offline mode"
             )
-        prepare_base_packages(tree, debian_arch, cache, offline)
+        if missing:
+            prepare_base_packages(tree, debian_arch, cache, offline)
+        prune_base_packages(tree, debian_arch, cache, offline)
+        if not base_tree_ready(tree):
+            raise SystemExit(
+                f"android-rootfs: cached Debian base for {debian_arch} is incomplete "
+                "after package sync"
+            )
+        write_base_packages_marker(cache, debian_arch)
         return tree
     if offline:
         raise SystemExit(
@@ -938,6 +1015,9 @@ def ensure_base_tree(cache: pathlib.Path, debian_arch: str, offline: bool) -> pa
         prepare_base_packages(tmp, debian_arch, cache, offline)
     if not base_tree_ready(tmp):
         raise SystemExit("android-rootfs: exported Debian base is incomplete")
+    prune_base_packages(tmp, debian_arch, cache, offline)
+    if not base_tree_ready(tmp):
+        raise SystemExit("android-rootfs: exported Debian base is incomplete after package pruning")
     old = base_dir / ".rootfs.old"
     remove_path(old)
     if tree.exists() or tree.is_symlink():
@@ -945,6 +1025,7 @@ def ensure_base_tree(cache: pathlib.Path, debian_arch: str, offline: bool) -> pa
     tmp.rename(tree)
     remove_path(old)
     (base_dir / "source.txt").write_text(BASE_IMAGE + "\n", encoding="utf-8")
+    write_base_packages_marker(cache, debian_arch)
     return tree
 
 
