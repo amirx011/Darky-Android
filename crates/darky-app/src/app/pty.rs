@@ -146,17 +146,12 @@ impl App {
     }
 
     pub(crate) fn on_tab_bell(&mut self, index: usize) {
-        let now = Instant::now();
         let (active, mode, title) = {
             let Some(tab) = self.tabs.get_mut(index) else {
                 return;
             };
             let active = index == self.active;
-            let (badge, flash) = bell_visual_state(active, tab.bell_mode);
-            tab.has_bell_badge = badge;
-            if flash {
-                tab.bell_flash_until = Some(now + Duration::from_millis(120));
-            }
+            tab.has_bell_badge = bell_badge_state(active);
             (active, tab.bell_mode, tab_display_title(tab))
         };
         if matches!(mode, BellMode::Haptic | BellMode::Audible) {

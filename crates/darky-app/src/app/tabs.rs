@@ -253,7 +253,6 @@ impl App {
             silence_notified: false,
             has_unread_activity: false,
             has_bell_badge: false,
-            bell_flash_until: None,
             read_only: false,
             custom_title: None,
             tab_color: profile

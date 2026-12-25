@@ -108,9 +108,9 @@ pub(crate) fn new_finish_mark(marks: &[ShellMark], seen: usize) -> Option<Option
         .map(|mark| mark.exit_code)
 }
 
-/// Visual bell state `(badge, flash)` for a tab that just rang.
-pub(crate) fn bell_visual_state(active: bool, mode: BellMode) -> (bool, bool) {
-    (!active, active && mode == BellMode::Visual)
+/// Whether a bell on a tab should mark it with an unread badge.
+pub(crate) fn bell_badge_state(active: bool) -> bool {
+    !active
 }
 
 /// Whether a bell should also post a system notification.

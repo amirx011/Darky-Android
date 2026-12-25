@@ -339,7 +339,6 @@ impl App {
                     focused: index == self.active,
                     broadcast: broadcast_ids.contains(&tab_id),
                     flow_paused: tab.flow_paused,
-                    bell_flash: tab.bell_flash_until.is_some_and(|until| until > now),
                 })
             })
             .collect();

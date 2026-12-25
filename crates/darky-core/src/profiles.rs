@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "lowercase")]
 pub enum BellMode {
     Haptic,
-    #[default]
     Visual,
     Audible,
+    #[default]
     Silent,
 }
 
@@ -57,7 +57,7 @@ impl Profile {
             font_size: None,
             cursor_style: None,
             scrollback_limit: default_scrollback(),
-            bell_mode: BellMode::Visual,
+            bell_mode: BellMode::Silent,
             tab_color: None,
         }
     }
@@ -169,7 +169,7 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "ok");
         assert_eq!(loaded[0].scrollback_limit, 7);
-        assert_eq!(loaded[0].bell_mode, BellMode::Visual);
+        assert_eq!(loaded[0].bell_mode, BellMode::Silent);
         let _ = fs::remove_file(&path);
 
         // Missing or corrupt files load as an empty list.

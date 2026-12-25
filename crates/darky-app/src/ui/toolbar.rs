@@ -1348,9 +1348,6 @@ impl<'a> FrameBuilder<'a> {
         let amber = col([245, 158, 11], 1.0);
         for pane in panes {
             let r = pane.rect;
-            if pane.bell_flash {
-                self.quad(r.x, r.y, r.w, r.h, col(self.colors.accent, 0.12));
-            }
             if pane.broadcast {
                 let t = (2.0 * s).max(1.0);
                 self.quad(r.x, r.y, r.w, t, amber);

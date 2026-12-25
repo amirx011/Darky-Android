@@ -548,14 +548,6 @@ impl ApplicationHandler for App {
             if let Some((deadline, ..)) = tab.pending_resize {
                 wake = wake.min(deadline);
             }
-            if let Some(until) = tab.bell_flash_until {
-                if now >= until {
-                    tab.bell_flash_until = None;
-                    animation_changed = true;
-                } else {
-                    wake = wake.min(until);
-                }
-            }
             if tab.terminal.graphics.advance_animations(now) {
                 animation_changed = true;
             }

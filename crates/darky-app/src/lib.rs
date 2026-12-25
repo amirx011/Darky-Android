@@ -256,7 +256,6 @@ struct Tab {
     silence_notified: bool,
     has_unread_activity: bool,
     has_bell_badge: bool,
-    bell_flash_until: Option<Instant>,
     read_only: bool,
     custom_title: Option<String>,
     tab_color: Option<Rgb>,
@@ -2205,9 +2204,8 @@ mod tests {
         // A cleared/trimmed history restarts from the first remaining mark.
         assert_eq!(new_finish_mark(&marks[1..], 5), Some(Some(127)));
 
-        assert_eq!(bell_visual_state(false, BellMode::Visual), (true, false));
-        assert_eq!(bell_visual_state(true, BellMode::Visual), (false, true));
-        assert_eq!(bell_visual_state(true, BellMode::Audible), (false, false));
+        assert!(bell_badge_state(false));
+        assert!(!bell_badge_state(true));
         assert!(bell_notifies(false));
         assert!(!bell_notifies(true));
     }

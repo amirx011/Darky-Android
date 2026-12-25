@@ -1157,7 +1157,6 @@ pub struct PaneView<'a> {
     pub focused: bool,
     pub broadcast: bool,
     pub flow_paused: bool,
-    pub bell_flash: bool,
 }
 
 #[derive(Clone, Debug)]
