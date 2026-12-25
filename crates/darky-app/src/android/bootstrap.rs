@@ -688,7 +688,9 @@ where
         std::io::copy(&mut entry, &mut out)
             .map_err(|err| format!("could not extract {}: {err}", target.display()))?;
         let permissions = if preserve_modes {
-            fs::Permissions::from_mode(mode & 0o777)
+            // Always keep owner r/w on restored files so the non-root
+            // Android app UID can overwrite or delete them on future resets.
+            fs::Permissions::from_mode((mode & 0o777) | 0o600)
         } else {
             let executable = mode & 0o111 != 0
                 || clean_name.starts_with("bin/")
@@ -707,8 +709,13 @@ where
     if preserve_modes {
         directory_modes.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
         for (path, mode) in directory_modes {
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))
-                .map_err(|err| format!("could not chmod {}: {err}", path.display()))?;
+            // Keep owner rwx on restored directories so non-root Android
+            // updates and `Reset Linux rootfs` never stall on 0555 dirs.
+            fs::set_permissions(
+                &path,
+                fs::Permissions::from_mode((mode & 0o777) | 0o700),
+            )
+            .map_err(|err| format!("could not chmod {}: {err}", path.display()))?;
         }
     }
     Ok(())
@@ -1068,6 +1075,27 @@ pub(crate) fn extract_android_assets(
         let backup = paths.base.join(ROOTFS_BACKUP_FILE);
         if backup.is_file() {
             log::info!("restoring Android guest rootfs from {}", backup.display());
+            // If the app was updated (or host_runtime is missing) alongside a
+            // queued restore, refresh runtime.zip first so apply_runtime_overrides
+            // installs the current guest helper.
+            if !runtime_ready || !version_matches {
+                let runtime_tmp = paths.base.join(".darky-guest-runtime.zip");
+                let runtime_result = (|| -> Result<(), String> {
+                    let _ = fs::remove_dir_all(&paths.runtime_staging);
+                    fs::create_dir_all(&paths.runtime_staging).map_err(|err| {
+                        format!("could not create runtime staging directory: {err}")
+                    })?;
+                    open_asset_bytes(manager, &format!("android/{abi}/runtime.zip"), &runtime_tmp)?;
+                    extract_zip(&runtime_tmp, &paths.runtime_staging, |_| {})?;
+                    swap_runtime_tree(paths)?;
+                    Ok(())
+                })();
+                let _ = fs::remove_file(&runtime_tmp);
+                let _ = fs::remove_dir_all(&paths.runtime_staging);
+                if let Err(err) = runtime_result {
+                    log::warn!("could not refresh Android runtime before restore: {err}");
+                }
+            }
             match restore_guest_rootfs(paths, &backup, &version) {
                 Ok(()) => {
                     let _ = fs::remove_file(&restore_marker);

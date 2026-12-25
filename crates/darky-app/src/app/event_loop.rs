@@ -6,6 +6,9 @@ impl ApplicationHandler for App {
         {
             self.suspended_background = false;
             crate::android::start_session_service();
+            if self.window.is_some() && self.tabs.is_empty() {
+                self.add_tab();
+            }
         }
     }
 
@@ -15,6 +18,9 @@ impl ApplicationHandler for App {
             self.suspended_background = true;
             self.focused = false;
             self.cancel_touch_gesture();
+            self.ui.preedit.clear();
+            self.ui.mobile_keyboard = false;
+            crate::android::hide_soft_keyboard();
             if let Some(window) = &self.window {
                 let _ = window.request_ime_update(winit::window::ImeRequest::Disable);
             }
@@ -276,7 +282,6 @@ impl ApplicationHandler for App {
                 self.flush_save();
                 self.save_session();
                 self.pty.close_all();
-                crate::android::set_wake_lock(false);
                 crate::android::stop_session_service();
                 event_loop.exit();
                 return;

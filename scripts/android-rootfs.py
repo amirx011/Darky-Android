@@ -50,7 +50,7 @@ BASE_IMAGE = (
     "sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747"
 )
 ROOTFS_FORMAT_REVISION = 5
-RUNTIME_REVISION = 12
+RUNTIME_REVISION = 13
 HELPER_REVISION = 2
 # The host-side proot used to prepare a freshly exported Debian base is built
 # from the same pinned sources as the Android runtime. Ubuntu 24.04's proot
@@ -335,7 +335,7 @@ HELPER_SYMLINKS = (
 RUNTIME_CACHE_FILES = (
     "bin/proot",
     "libexec/proot/loader",
-    "lib/libtalloc.so.2",
+    "lib/libtalloc.so",
     "share/doc/darky-android/THIRD_PARTY_NOTICES.txt",
     "share/doc/darky-android/artifacts.txt",
 )
@@ -346,7 +346,7 @@ RUNTIME_ZIP_FILES = (
 NATIVE_RUNTIME_LIBS = (
     ("bin/proot", "libdarky_proot.so", 0o755),
     ("libexec/proot/loader", "libdarky_proot_loader.so", 0o755),
-    ("lib/libtalloc.so.2", "libtalloc.so.2", 0o644),
+    ("lib/libtalloc.so", "libtalloc.so", 0o644),
 )
 
 

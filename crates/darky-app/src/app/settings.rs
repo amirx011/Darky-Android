@@ -35,6 +35,8 @@ impl App {
             {
                 self.refresh_android_rc_state();
                 self.refresh_android_boot_state();
+                self.ui.preedit.clear();
+                self.set_soft_keyboard(false);
             }
         }
         self.ui.theme_menu_open = false;
@@ -235,7 +237,12 @@ impl App {
                 self.apply_config();
                 self.schedule_save();
             }
-            HitAction::SearchBar => {}
+            HitAction::SearchBar => {
+                #[cfg(target_os = "android")]
+                if self.search_open && !self.ui.mobile_keyboard {
+                    self.set_soft_keyboard(true);
+                }
+            }
             HitAction::SearchCase => {
                 self.search_case = !self.search_case;
                 self.recompute_search();

@@ -8,6 +8,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 /** Notification channels and builders shared by the activity and service. */
 final class DarkyNotifications {
     static final String CHANNEL_SESSION = "darky_session";
@@ -19,7 +21,7 @@ final class DarkyNotifications {
     private static final int NOTIFICATION_MESSAGE_BASE = 2000;
     private static final int NOTIFICATION_MESSAGE_SPAN = 64;
     private static final int NOTIFICATION_CUSTOM_BASE = 10000;
-    private static int nextMessageId = NOTIFICATION_MESSAGE_BASE;
+    private static final AtomicInteger nextMessageId = new AtomicInteger(0);
 
     private DarkyNotifications() {}
 
@@ -171,10 +173,8 @@ final class DarkyNotifications {
             id = customNotificationId(notificationId);
         } else {
             builder.setContentIntent(openActivity(context, requestCode));
-            id = nextMessageId++;
-            if (nextMessageId >= NOTIFICATION_MESSAGE_BASE + NOTIFICATION_MESSAGE_SPAN) {
-                nextMessageId = NOTIFICATION_MESSAGE_BASE;
-            }
+            int seq = nextMessageId.getAndIncrement() & 0x7fffffff;
+            id = NOTIFICATION_MESSAGE_BASE + (seq % NOTIFICATION_MESSAGE_SPAN);
         }
         try {
             manager.notify(id, builder.build());

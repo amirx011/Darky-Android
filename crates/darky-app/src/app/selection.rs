@@ -18,21 +18,45 @@ pub(crate) fn word_selection_in_line(line: &Line, abs: usize, col: usize, word_c
         };
     }
     let mut start = col;
-    while start > 0
-        && line
-            .cells
-            .get(start - 1)
-            .is_some_and(|c| !c.is_spacer() && is_word_char_in(c.ch, word_chars))
-    {
-        start -= 1;
+    while start > 0 {
+        let Some(prev) = line.cells.get(start - 1) else {
+            break;
+        };
+        if prev.is_spacer() {
+            if start >= 2
+                && line
+                    .cells
+                    .get(start - 2)
+                    .is_some_and(|c| !c.is_spacer() && is_word_char_in(c.ch, word_chars))
+            {
+                start -= 2;
+                continue;
+            }
+            break;
+        }
+        if is_word_char_in(prev.ch, word_chars) {
+            start -= 1;
+        } else {
+            break;
+        }
     }
     let mut end = col;
+    if line.cells.get(end).is_some_and(|c| c.width >= 2)
+        && line.cells.get(end + 1).is_some_and(darky_term::Cell::is_spacer)
+    {
+        end += 1;
+    }
     while line
         .cells
         .get(end + 1)
         .is_some_and(|c| !c.is_spacer() && is_word_char_in(c.ch, word_chars))
     {
         end += 1;
+        if line.cells.get(end).is_some_and(|c| c.width >= 2)
+            && line.cells.get(end + 1).is_some_and(darky_term::Cell::is_spacer)
+        {
+            end += 1;
+        }
     }
     Selection {
         anchor: (abs, start),

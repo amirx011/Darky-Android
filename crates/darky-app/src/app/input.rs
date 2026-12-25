@@ -155,6 +155,10 @@ impl App {
             None => return,
         };
         let mods = self.mobile_key_mods();
+        if self.handle_overlay_ime_key(code, mods) {
+            self.ui.preedit.clear();
+            return;
+        }
         let bytes = {
             let Some(tab) = self.tabs.get(self.active) else {
                 return;
@@ -173,6 +177,11 @@ impl App {
 
     pub(crate) fn emit_mobile_key(&mut self, code: u32, text: Option<String>) {
         let mods = self.mobile_key_mods();
+        if self.handle_overlay_ime_key(code, mods) {
+            self.ui.preedit.clear();
+            self.clear_mobile_key_mods();
+            return;
+        }
         let bytes = {
             let Some(tab) = self.tabs.get(self.active) else {
                 return;
@@ -217,10 +226,9 @@ impl App {
         self.submit_terminal_input(&bytes);
     }
 
-    /// Route IME special keys (Backspace, Enter, Escape, arrows) to whichever
+    /// Route IME / keybar special keys (Backspace, Enter, Escape, arrows) to whichever
     /// modal/overlay is currently open so soft-keyboard edits never leak into
     /// the background shell.
-    #[cfg(target_os = "android")]
     fn handle_overlay_ime_key(&mut self, code: u32, mods: u8) -> bool {
         let shift = (mods & KITTY_MOD_SHIFT) != 0;
         if self.ui.android_help {
@@ -235,6 +243,12 @@ impl App {
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
                 self.request_redraw();
+            }
+            return true;
+        }
+        if self.ui.settings_open {
+            if code == KITTY_KEY_ESCAPE {
+                self.close_settings();
             }
             return true;
         }
@@ -421,6 +435,7 @@ impl App {
         let mods = self.mobile_key_mods() | meta_mods;
         if self.handle_overlay_ime_key(code, mods) {
             self.ui.preedit.clear();
+            self.clear_mobile_key_mods();
             return;
         }
         self.emit_ime_key(code, text, meta_mods);
@@ -437,6 +452,7 @@ impl App {
         if self.ui.android_help
             || self.ui.theme_menu_open
             || self.ui.starship_menu_open
+            || self.ui.settings_open
             || self.pending_paste.is_some()
             || self.pending_clipboard_read.is_some()
             || self.ui.tab_list_open
@@ -485,6 +501,7 @@ impl App {
         let mods = self.mobile_key_mods();
         if self.handle_overlay_ime_key(KITTY_KEY_ENTER, mods) {
             self.ui.preedit.clear();
+            self.clear_mobile_key_mods();
             return;
         }
         self.emit_ime_key(KITTY_KEY_ENTER, Some("\r".to_string()), 0);
@@ -1027,7 +1044,9 @@ impl App {
 
     pub(crate) fn handle_ime_commit(&mut self, text: &str) {
         self.ui.preedit.clear();
-        if self.ui.theme_menu_open
+        if self.ui.android_help
+            || self.ui.settings_open
+            || self.ui.theme_menu_open
             || self.ui.starship_menu_open
             || self.pending_paste.is_some()
             || self.pending_clipboard_read.is_some()
@@ -1365,10 +1384,26 @@ impl App {
                 }
                 if self.palette_open {
                     if let Some(hit) = self.ui.hit_at(x, y).cloned() {
-                        if matches!(hit.action, HitAction::PaletteItem(_)) {
-                            self.handle_hit(hit, x, y, event_loop);
-                        } else {
-                            self.close_palette();
+                        match hit.action {
+                            HitAction::PaletteItem(_) | HitAction::PaletteClose => {
+                                self.handle_hit(hit, x, y, event_loop);
+                            }
+                            HitAction::MobileKey(key) => {
+                                self.handle_mobile_key(key, event_loop);
+                            }
+                            HitAction::KeybarPage(page) => {
+                                self.ui.mobile_keybar_page =
+                                    self.keybar.page_index(page) as u8;
+                                self.ui.keybar_scroll = 0.0;
+                                self.request_redraw();
+                            }
+                            HitAction::Noop => {
+                                #[cfg(target_os = "android")]
+                                if !self.ui.mobile_keyboard {
+                                    self.set_soft_keyboard(true);
+                                }
+                            }
+                            _ => self.close_palette(),
                         }
                     } else {
                         self.close_palette();
@@ -1386,6 +1421,7 @@ impl App {
                             | HitAction::TabListScrollDown => {
                                 self.handle_hit(hit, x, y, event_loop);
                             }
+                            HitAction::Noop => {}
                             HitAction::MobileKey(key) => {
                                 self.handle_mobile_key(key, event_loop);
                             }
@@ -1417,6 +1453,7 @@ impl App {
                             | HitAction::KeybarPage(_) => {
                                 self.handle_hit(hit, x, y, event_loop);
                             }
+                            HitAction::Noop => {}
                             _ => self.close_hints(),
                         }
                     } else {
@@ -1429,6 +1466,12 @@ impl App {
                         match hit.action {
                             HitAction::OverlayItem(_) | HitAction::OverlayClose => {
                                 self.handle_hit(hit, x, y, event_loop);
+                            }
+                            HitAction::Noop => {
+                                #[cfg(target_os = "android")]
+                                if !self.ui.mobile_keyboard {
+                                    self.set_soft_keyboard(true);
+                                }
                             }
                             HitAction::MobileKey(key) => {
                                 self.handle_mobile_key(key, event_loop);
@@ -1682,6 +1725,7 @@ impl App {
             || self.palette_open
             || self.hints_open
             || self.list_mode.is_some()
+            || self.ui.tab_list_open
         {
             return false;
         }

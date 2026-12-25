@@ -345,7 +345,7 @@ with zipfile.ZipFile(apk, "a") as zf:
         for name in (
             "libdarky_proot.so",
             "libdarky_proot_loader.so",
-            "libtalloc.so.2",
+            "libtalloc.so",
         ):
             library = native_dir / name
             if not library.is_file():

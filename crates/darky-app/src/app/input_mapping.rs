@@ -744,6 +744,18 @@ pub(crate) fn ime_key_event(key_code: i32, meta_state: i32) -> Option<(u32, Opti
         // Printable keys delivered through sendKeyEvent with Ctrl/Alt/Meta
         // (for example Hacker's Keyboard or Unexpected Keyboard).
         62 => (' ' as u32, Some(" ")),
+        55 => (',' as u32, Some(",")),
+        56 => ('.' as u32, Some(".")),
+        68 => ('`' as u32, Some("`")),
+        69 => ('-' as u32, Some("-")),
+        70 => ('=' as u32, Some("=")),
+        71 => ('[' as u32, Some("[")),
+        72 => (']' as u32, Some("]")),
+        73 => ('\\' as u32, Some("\\")),
+        74 => (';' as u32, Some(";")),
+        75 => ('\'' as u32, Some("'")),
+        76 => ('/' as u32, Some("/")),
+        77 => ('@' as u32, Some("@")),
         29..=54 => {
             let ch = (b'a' + (key_code - 29) as u8) as char;
             return Some((ch as u32, Some(ch.to_string()), ime_meta_mods(meta_state)));

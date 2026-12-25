@@ -524,13 +524,26 @@ impl<'a> FrameBuilder<'a> {
 
         let tab_h = 30.0 * s;
         let ty = region.y + (region.h - tab_h) * 0.5;
+        let start = if overflow {
+            let unit_w = tab_w.unwrap_or(min_tab_w).min(max_w);
+            let fit = (((strip_w + gap) / (unit_w + gap)).floor() as usize).clamp(1, n);
+            let active = self.active.min(n.saturating_sub(1));
+            if active < fit {
+                0
+            } else {
+                (active + 1 - fit).min(n.saturating_sub(fit))
+            }
+        } else {
+            0
+        };
         let mut x = region.x;
         let mut hover_tab = None;
-        for i in 0..n {
-            let w = tab_w.unwrap_or(natural[i]).min(max_w);
-            if x + w > region.x + strip_w + 0.5 {
+        for i in start..n {
+            let mut w = tab_w.unwrap_or(natural[i]).min(max_w);
+            if i > start && x + w > region.x + strip_w + 0.5 {
                 break;
             }
+            w = w.min(strip_w.max(1.0));
             let rect = Rect::new(x, ty, w, tab_h);
             let active = i == self.active;
             let hovered = self.hovered(&rect);
@@ -749,7 +762,7 @@ impl<'a> FrameBuilder<'a> {
                 if !path.is_empty() && !close_under {
                     // Compute rect position again.
                     let mut tx = region.x;
-                    for natural_w in natural.iter().take(i) {
+                    for natural_w in natural.iter().take(i).skip(start) {
                         let w = tab_w.unwrap_or(*natural_w).min(max_w);
                         tx += w + gap;
                     }
@@ -795,7 +808,12 @@ impl<'a> FrameBuilder<'a> {
             return;
         }
         let s = self.s();
-        let area = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
+        let backdrop_h = if self.layout.mobile && self.layout.keybar.h > 0.0 {
+            self.layout.keybar.y.max(0.0)
+        } else {
+            self.layout.height
+        };
+        let area = Rect::new(0.0, 0.0, self.layout.width, backdrop_h);
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.38]);
         self.register(area, HitAction::TabListDismiss, None);
         let avail = self.overlay_area();
@@ -825,6 +843,7 @@ impl<'a> FrameBuilder<'a> {
             1.0 * s,
             self.colors.control_border,
         );
+        self.register(Rect::new(x, y, w, h), HitAction::Noop, None);
         let title = self.msg().tab_list_title;
         self.text(
             x + 16.0 * s,

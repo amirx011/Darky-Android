@@ -16,12 +16,18 @@ public class DarkyService extends Service {
     static final String ACTION_EXIT = "dev.darky.darky.action.EXIT";
     static final String EXTRA_ENABLE = "enable";
 
+    private static volatile boolean running;
     private PowerManager.WakeLock wakeLock;
     private boolean wakeLockRequested;
+
+    static boolean isRunning() {
+        return running;
+    }
 
     @Override
     public void onCreate() {
         super.onCreate();
+        running = true;
         DarkyNotifications.ensureChannels(this);
     }
 
@@ -91,6 +97,7 @@ public class DarkyService extends Service {
 
     @Override
     public void onDestroy() {
+        running = false;
         setWakeLock(false);
         stopForeground(true);
         super.onDestroy();

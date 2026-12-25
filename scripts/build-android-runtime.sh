@@ -20,7 +20,7 @@ TALLOC_SHA256="dc46c40b9f46bb34dd97fe41f548b0e8b247b77a918576733c528e83abd854dd"
 
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1797465600}"
 MIN_SDK=26
-RUNTIME_REVISION=12
+RUNTIME_REVISION=13
 
 CACHE="${DARKY_ANDROID_CACHE:-$HOME/.cache/darky/android}"
 OUT="$ROOT/target/android/runtime"
@@ -189,6 +189,20 @@ build_abi() {
     local proot_src="$work/proot-${PROOT_VERSION}"
     local talloc_src="$work/talloc-${TALLOC_VERSION}"
 
+    # Android's native-library extractor only unpacks files ending in ".so",
+    # so build talloc with an unversioned SONAME that can ship as libtalloc.so.
+    python3 - "$talloc_src/wscript" <<'PATCH_TALLOC'
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+old = "vnum=VERSION,"
+if old not in text:
+    raise SystemExit("expected talloc library version rule not found in wscript")
+path.write_text(text.replace(old, "soname='libtalloc.so',", 1), encoding="utf-8")
+PATCH_TALLOC
+
     echo "==> [$abi] applying proot Android seccomp compatibility patch"
     local proot_patch="$ROOT/packaging/android-runtime/patches/proot-android-seccomp.patch"
     if [ ! -f "$proot_patch" ]; then
@@ -246,13 +260,13 @@ EOF
         exit 1
     }
     local talloc_bin="$talloc_src/bin/default"
-    local talloc_so="$talloc_bin/libtalloc.so.${TALLOC_VERSION}"
+    local talloc_so="$talloc_bin/libtalloc.so"
     if [ ! -f "$talloc_so" ]; then
         echo "build-android-runtime: talloc shared library was not built for $abi" >&2
         exit 1
     fi
-    cp "$talloc_so" "$dest/lib/libtalloc.so.2"
-    "$strip" --strip-unneeded "$dest/lib/libtalloc.so.2"
+    cp "$talloc_so" "$dest/lib/libtalloc.so"
+    "$strip" --strip-unneeded "$dest/lib/libtalloc.so"
 
     echo "==> [$abi] building proot ${PROOT_VERSION}"
     (

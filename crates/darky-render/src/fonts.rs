@@ -53,20 +53,21 @@ pub fn font_priority(path: &Path) -> u8 {
     if name.contains("emoji") {
         0
     } else if name.contains("cjk")
-        || name.contains("droid")
         || name.contains("fallback")
         || name.contains("sourcehan")
     {
         1
+    } else if name.starts_with("droid") {
+        2
     } else if name.contains("nerd")
         || name.contains("symbol")
         || name.contains("powerline")
     {
-        2
-    } else if name.contains("arabic") || name.contains("naskh") || name.contains("vazir") {
         3
-    } else {
+    } else if name.contains("arabic") || name.contains("naskh") || name.contains("vazir") {
         4
+    } else {
+        5
     }
 }
 
@@ -113,9 +114,9 @@ pub fn collect_font_files(
     candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let mut files = Vec::new();
     let mut total = 0u64;
-    let mut per_priority = [0usize; 5];
+    let mut per_priority = [0usize; 6];
     for (priority, _, path, size) in candidates {
-        let slot = usize::from(priority.min(4));
+        let slot = usize::from(priority.min(5));
         if files.len() >= max_files
             || per_priority[slot] >= MAX_FILES_PER_PRIORITY
             || total.saturating_add(size) > max_total
@@ -169,21 +170,22 @@ fn family_priority(name: &str) -> u8 {
     } else if lower.contains("emoji") {
         1
     } else if lower.contains("cjk")
-        || lower.contains("droid")
         || lower.contains("source han")
         || lower.contains("sourcehan")
         || lower.contains("fallback")
     {
         2
+    } else if lower.starts_with("droid") {
+        3
     } else if lower.contains("nerd")
         || lower.contains("symbol")
         || lower.contains("powerline")
     {
-        3
-    } else if lower.contains("arabic") || lower.contains("naskh") {
         4
-    } else {
+    } else if lower.contains("arabic") || lower.contains("naskh") {
         5
+    } else {
+        6
     }
 }
 
@@ -394,6 +396,25 @@ mod tests {
             limited[0].0.file_name().unwrap(),
             "NotoColorEmoji.ttf"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn android_clock_does_not_displace_cjk_fallback() {
+        let dir = temp_dir("android-clock");
+        for name in [
+            "AndroidClock.ttf",
+            "DroidSansMono.ttf",
+            "NotoSansCJK-Regular.ttc",
+        ] {
+            fs::write(dir.join(name), vec![0u8; 8]).expect("write test font");
+        }
+        let collected = collect_font_files(&[dir.clone()], 1024, 2);
+        let names: Vec<String> = collected
+            .iter()
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["NotoSansCJK-Regular.ttc", "DroidSansMono.ttf"]);
         let _ = fs::remove_dir_all(dir);
     }
 

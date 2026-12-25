@@ -51,7 +51,7 @@ The runtime archive contains:
   share/doc/darky-android/artifacts.txt
 
 proot, its loader and libtalloc are packaged separately as Android native
-libraries (libdarky_proot.so, libdarky_proot_loader.so and libtalloc.so.2)
+libraries (libdarky_proot.so, libdarky_proot_loader.so and libtalloc.so)
 under lib/<abi>/.
 
 artifacts.txt records the exact upstream source URLs, versions and SHA-256

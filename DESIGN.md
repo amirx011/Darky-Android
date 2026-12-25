@@ -176,7 +176,7 @@ tools, tmux, git, starship and dependencies) plus a pinned host runtime:
 - `proot` 5.4.0 (GPL-2.0-or-later), its loader and `libtalloc` 2.4.3
   (LGPL-3.0-or-later) are built against the NDK with 16 KB page alignment and
   ship as native libraries `libdarky_proot.so`,
-  `libdarky_proot_loader.so` and `libtalloc.so.2` under `lib/<abi>/`.
+  `libdarky_proot_loader.so` and `libtalloc.so` under `lib/<abi>/`.
   `extractNativeLibs="true"` makes Android unpack them into
   `nativeLibraryDir`, where targetSdk 30 permits execution (app-data execution
   is blocked on Android 10+).
@@ -456,7 +456,7 @@ Fastfetch config is generated for the phone terminal size.
 have the Debian runtime), builds each target with Cargo, checks every ELF's
 `PT_LOAD` alignment is at least `0x4000` (16 KB, including
 `libdarky_app.so`, `libdarky_proot.so`, `libdarky_proot_loader.so` and
-`libtalloc.so.2`), stages guest assets with `scripts/android-rootfs.py`
+`libtalloc.so`), stages guest assets with `scripts/android-rootfs.py`
 (`--offline` uses only verified cached artifacts), compiles the eight Java
 classes with `javac -source 8 -target 8` and `d8`, links resources with
 `aapt2` for `minSdk 26`/`targetSdk 30`, and writes the APK with native

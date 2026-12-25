@@ -31,6 +31,22 @@ const MAX_PAYLOAD_B64: usize = if cfg!(target_os = "android") {
 const MAX_PLACEMENTS: usize = 1024;
 const MAX_ANIMATION_FRAMES: usize = 1024;
 
+fn projected_total_with_frame(current_total: usize, evicted: usize, frame_len: usize) -> usize {
+    current_total
+        .saturating_sub(evicted)
+        .saturating_add(frame_len)
+}
+
+fn frame_quota_exceeded(current_total: usize, evicted: usize, frame_len: usize) -> bool {
+    frame_len > MAX_IMAGE_BYTES
+        || projected_total_with_frame(current_total, evicted, frame_len) > MAX_TOTAL_BYTES
+}
+
+fn frame_quota_error(current_total: usize, evicted: usize, frame_len: usize) -> Option<&'static str> {
+    frame_quota_exceeded(current_total, evicted, frame_len)
+        .then_some("ENOSPC:frame quota exceeded")
+}
+
 #[derive(Clone, Debug)]
 pub struct AnimationFrame {
     pub pixels: Vec<u8>,
@@ -116,6 +132,15 @@ impl Image {
         self.displayed_frame = idx;
         self.generation = self.generation.wrapping_add(1).max(1);
         true
+    }
+
+    fn total_bytes(&self) -> usize {
+        let root_extra = self.root_pixels.as_ref().map_or(0, Vec::len);
+        let frames_bytes: usize = self.frames.iter().map(|f| f.pixels.len()).sum();
+        self.pixels
+            .len()
+            .saturating_add(root_extra)
+            .saturating_add(frames_bytes)
     }
 }
 
@@ -220,6 +245,14 @@ impl KittyGraphics {
         self.number_to_id.clear();
         self.chunk = None;
         self.chunk_aborted = false;
+    }
+
+    fn total_image_bytes(&self, exclude_id: Option<u32>) -> usize {
+        self.images
+            .iter()
+            .filter(|(k, _)| exclude_id != Some(**k))
+            .map(|(_, img)| img.total_bytes())
+            .sum()
     }
 
     fn next_image_id(&mut self) -> u32 {
@@ -358,7 +391,7 @@ impl KittyGraphics {
         if expected > MAX_IMAGE_BYTES || pixels.len() != expected {
             return None;
         }
-        let used: usize = self.images.values().map(|img| img.pixels.len()).sum();
+        let used = self.total_image_bytes(None);
         if used.saturating_add(pixels.len()) > MAX_TOTAL_BYTES {
             return None;
         }
@@ -636,7 +669,7 @@ impl KittyGraphics {
                 created = Some((size, params.cursor_moved));
                 if placement_id != 0 {
                     self.reply(
-                        Some(image_id),
+                        None,
                         quiet,
                         true,
                         &format!("i={image_id},p={placement_id};OK"),
@@ -700,6 +733,7 @@ impl KittyGraphics {
                         return None;
                     }
                 }
+                let current_total_bytes = self.total_image_bytes(None);
                 let image = self.images.get_mut(&image_id).unwrap();
                 let pixel_bytes = (img_w as usize)
                     .saturating_mul(img_h as usize)
@@ -763,8 +797,15 @@ impl KittyGraphics {
                         }
                     }
                 } else {
-                    if canvas.len() > MAX_IMAGE_BYTES {
-                        self.reply(Some(image_id), quiet, false, "ENOSPC:frame quota exceeded");
+                    let evicted_bytes = if image.frames.len() >= MAX_ANIMATION_FRAMES {
+                        image.frames.first().map_or(0, |f| f.pixels.len())
+                    } else {
+                        0
+                    };
+                    if let Some(err) =
+                        frame_quota_error(current_total_bytes, evicted_bytes, canvas.len())
+                    {
+                        self.reply(Some(image_id), quiet, false, err);
                         return None;
                     }
                     if image.frames.len() >= MAX_ANIMATION_FRAMES {
@@ -1053,12 +1094,7 @@ impl KittyGraphics {
     }
 
     fn insert_image(&mut self, id: u32, width: u32, height: u32, pixels: Vec<u8>) -> bool {
-        let used: usize = self
-            .images
-            .iter()
-            .filter(|(k, _)| **k != id)
-            .map(|(_, img)| img.pixels.len())
-            .sum();
+        let used = self.total_image_bytes(Some(id));
         if used.saturating_add(pixels.len()) > MAX_TOTAL_BYTES {
             return false;
         }
@@ -1842,4 +1878,82 @@ fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     Some((info.width, info.height, rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(bytes: usize) -> AnimationFrame {
+        AnimationFrame {
+            pixels: vec![0; bytes],
+            gap_ms: 100,
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            compose_mode: 0,
+        }
+    }
+
+    fn image(id: u32, pixels: usize, root: Option<usize>, frames: &[usize]) -> Image {
+        Image {
+            id,
+            width: 1,
+            height: 1,
+            generation: 1,
+            pixels: vec![0; pixels],
+            frames: frames.iter().map(|&bytes| frame(bytes)).collect(),
+            anim_state: AnimState::Stopped,
+            root_pixels: root.map(|bytes| vec![0; bytes]),
+            root_gap_ms: 100,
+            displayed_frame: 0,
+            loading_next_tick: None,
+        }
+    }
+
+    #[test]
+    fn total_image_bytes_counts_pixels_root_and_animation_frames() {
+        let first = image(1, 10, Some(20), &[30, 40]);
+        assert_eq!(first.total_bytes(), 100);
+        let second = image(2, 5, None, &[7]);
+        assert_eq!(second.total_bytes(), 12);
+
+        let mut graphics = KittyGraphics::new();
+        graphics.images.insert(1, first);
+        graphics.images.insert(2, second);
+        assert_eq!(graphics.total_image_bytes(None), 112);
+        assert_eq!(graphics.total_image_bytes(Some(1)), 12);
+        assert_eq!(graphics.total_image_bytes(Some(2)), 100);
+    }
+
+    #[test]
+    fn animation_frame_quota_rejects_frames_over_the_total_cap() {
+        // Without eviction, a frame that pushes the store past MAX_TOTAL_BYTES
+        // must be rejected.
+        assert!(frame_quota_exceeded(MAX_TOTAL_BYTES - 10, 0, 11));
+        assert!(frame_quota_exceeded(0, 0, MAX_IMAGE_BYTES + 1));
+        assert!(!frame_quota_exceeded(MAX_TOTAL_BYTES - 10, 0, 10));
+        // When the animation ring is full, the evicted oldest frame is removed
+        // before the new frame is admitted.
+        assert!(!frame_quota_exceeded(MAX_TOTAL_BYTES, 64, 64));
+        assert!(frame_quota_exceeded(MAX_TOTAL_BYTES, 64, 65));
+        assert_eq!(
+            frame_quota_error(MAX_TOTAL_BYTES - 10, 0, 11),
+            Some("ENOSPC:frame quota exceeded")
+        );
+        assert_eq!(frame_quota_error(MAX_TOTAL_BYTES - 10, 0, 10), None);
+    }
+
+    #[test]
+    fn placement_reply_with_id_and_placement_does_not_duplicate_image_id() {
+        let mut graphics = KittyGraphics::new();
+        graphics.handle_apc(b"Ga=t,f=24,s=2,v=1,i=1;/wAAAP8A", (0, 0), 0, (10, 10), false);
+        graphics.responses.clear();
+        graphics.handle_apc(b"Ga=p,i=1,p=2;", (0, 0), 0, (10, 10), false);
+        assert_eq!(
+            graphics.responses.concat(),
+            b"\x1b_Gi=1,p=2;OK\x1b\\"
+        );
+    }
 }

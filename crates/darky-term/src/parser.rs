@@ -28,6 +28,7 @@ pub struct Parser {
     intermediates: Vec<u8>,
     string: Vec<u8>,
     string_overflow: bool,
+    string_utf8_need: u8,
     utf8_buf: [u8; 4],
     utf8_len: usize,
     utf8_need: usize,
@@ -42,6 +43,7 @@ impl Default for Parser {
             intermediates: Vec::new(),
             string: Vec::new(),
             string_overflow: false,
+            string_utf8_need: 0,
             utf8_buf: [0; 4],
             utf8_len: 0,
             utf8_need: 0,
@@ -55,6 +57,15 @@ const MAX_APC: usize = 8 * 1024 * 1024; // one kitty-graphics chunk
 const MAX_CSI_PARAMS: usize = 256;
 const MAX_CSI_PREFIX: usize = 8;
 const MAX_CSI_INTERMEDIATES: usize = 16;
+
+fn utf8_lead_need(byte: u8) -> u8 {
+    match byte {
+        0xc2..=0xdf => 1,
+        0xe0..=0xef => 2,
+        0xf0..=0xf4 => 3,
+        _ => 0,
+    }
+}
 
 impl Parser {
     pub fn advance(&mut self, term: &mut Terminal, bytes: &[u8]) {
@@ -85,6 +96,24 @@ impl Parser {
         self.intermediates.clear();
         self.string.clear();
         self.string_overflow = false;
+        self.string_utf8_need = 0;
+    }
+
+    fn advance_string_utf8(&mut self, byte: u8) {
+        if self.string_utf8_need > 0 && (byte & 0xc0) == 0x80 {
+            self.string_utf8_need -= 1;
+        } else {
+            self.string_utf8_need = utf8_lead_need(byte);
+        }
+    }
+
+    fn push_string_byte(&mut self, byte: u8, limit: usize) {
+        self.advance_string_utf8(byte);
+        if self.string.len() < limit {
+            self.string.push(byte);
+        } else {
+            self.string_overflow = true;
+        }
     }
 
     fn advance_byte(&mut self, term: &mut Terminal, byte: u8) {
@@ -236,25 +265,29 @@ impl Parser {
                 _ => {}
             },
             State::Osc => match byte {
-                0x07 | 0x9c => {
+                0x07 => {
                     if !self.string_overflow {
                         term.osc_dispatch(&self.string);
                     }
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
-                0x1b => self.state = State::OscEsc,
+                0x9c if self.string_utf8_need == 0 => {
+                    if !self.string_overflow {
+                        term.osc_dispatch(&self.string);
+                    }
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x1b => {
+                    self.string_utf8_need = 0;
+                    self.state = State::OscEsc;
+                }
                 0x18 | 0x1a => {
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
-                _ => {
-                    if self.string.len() < MAX_OSC {
-                        self.string.push(byte);
-                    } else {
-                        self.string_overflow = true;
-                    }
-                }
+                _ => self.push_string_byte(byte, MAX_OSC),
             },
             State::OscEsc => match byte {
                 b'\\' => {
@@ -272,25 +305,22 @@ impl Parser {
                 }
             },
             State::Apc => match byte {
-                0x9c => {
+                0x9c if self.string_utf8_need == 0 => {
                     if !self.string_overflow {
                         term.apc_dispatch(&self.string);
                     }
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
-                0x1b => self.state = State::ApcEsc,
+                0x1b => {
+                    self.string_utf8_need = 0;
+                    self.state = State::ApcEsc;
+                }
                 0x18 | 0x1a => {
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
-                _ => {
-                    if self.string.len() < MAX_APC {
-                        self.string.push(byte);
-                    } else {
-                        self.string_overflow = true;
-                    }
-                }
+                _ => self.push_string_byte(byte, MAX_APC),
             },
             State::ApcEsc => match byte {
                 b'\\' => {
@@ -307,25 +337,22 @@ impl Parser {
                 }
             },
             State::Dcs => match byte {
-                0x9c => {
+                0x9c if self.string_utf8_need == 0 => {
                     if !self.string_overflow {
                         term.dcs_dispatch(&self.string);
                     }
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
-                0x1b => self.state = State::DcsEsc,
+                0x1b => {
+                    self.string_utf8_need = 0;
+                    self.state = State::DcsEsc;
+                }
                 0x18 | 0x1a => {
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
-                _ => {
-                    if self.string.len() < MAX_DCS {
-                        self.string.push(byte);
-                    } else {
-                        self.string_overflow = true;
-                    }
-                }
+                _ => self.push_string_byte(byte, MAX_DCS),
             },
             State::DcsEsc => match byte {
                 b'\\' => {
@@ -342,8 +369,11 @@ impl Parser {
                 }
             },
             State::IgnoreString => match byte {
-                0x1b => self.state = State::IgnoreStringEsc,
-                0x9c => {
+                0x1b => {
+                    self.string_utf8_need = 0;
+                    self.state = State::IgnoreStringEsc;
+                }
+                0x9c if self.string_utf8_need == 0 => {
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
@@ -351,7 +381,7 @@ impl Parser {
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
-                _ => {}
+                _ => self.advance_string_utf8(byte),
             },
             State::IgnoreStringEsc => {
                 if byte == b'\\' {

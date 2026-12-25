@@ -106,7 +106,18 @@ pub fn set_event_proxy(proxy: winit::event_loop::EventLoopProxy) {
     let pending = NOTIFICATION_CLICKS
         .lock()
         .map(|queue| !queue.is_empty())
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || SHARED_FILES
+            .lock()
+            .map(|queue| !queue.is_empty())
+            .unwrap_or(false)
+        || IME_EVENTS
+            .lock()
+            .map(|queue| !queue.is_empty())
+            .unwrap_or(false)
+        || NETWORK_CHANGED.load(Ordering::SeqCst)
+        || RELOAD_SETTINGS.load(Ordering::SeqCst)
+        || EXIT_REQUESTED.load(Ordering::SeqCst);
     if let Ok(mut slot) = NOTIFICATION_PROXY.write() {
         *slot = Some(proxy.clone());
     }
@@ -632,8 +643,10 @@ pub fn android_main(app: AndroidApp) {
     EVENT_LOOP_ACTIVE.store(false, Ordering::SeqCst);
     stop_android_helper_server();
     cancel_guest_setup();
-    set_wake_lock(false);
     stop_session_service();
+    if let Ok(mut slot) = NOTIFICATION_PROXY.write() {
+        *slot = None;
+    }
     if let Ok(mut slot) = APP.write() {
         *slot = None;
     }

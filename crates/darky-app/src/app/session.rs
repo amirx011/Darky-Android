@@ -42,7 +42,13 @@ impl App {
             let tab_ids: Vec<usize> = pane_indices.iter().map(|&i| self.tabs[i].id).collect();
             let panes: Vec<serde_json::Value> = pane_indices
                 .iter()
-                .map(|&i| serde_json::json!({ "cwd": self.tabs[i].cwd, "title": self.tabs[i].title }))
+                .map(|&i| {
+                    serde_json::json!({
+                        "cwd": self.tabs[i].cwd,
+                        "title": self.tabs[i].title,
+                        "customTitle": self.tabs[i].custom_title,
+                    })
+                })
                 .collect();
             let active_id = self.group_focus.get(&group).copied().unwrap_or(tab_ids[0]);
             let active_pane = tab_ids.iter().position(|id| *id == active_id).unwrap_or(0);
@@ -101,6 +107,16 @@ impl App {
                         .map(str::to_string)
                 })
                 .collect();
+            let custom_titles: Vec<Option<String>> = panes
+                .iter()
+                .map(|pane| {
+                    pane.get("customTitle")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect();
             total_panes += cwds.len();
             if total_panes > 32 {
                 return false;
@@ -109,6 +125,7 @@ impl App {
             let split = saved.get("split").filter(|v| !v.is_null());
             specs.push(PendingGroup {
                 cwds,
+                custom_titles,
                 active,
                 split,
             });
@@ -124,13 +141,14 @@ impl App {
         for (group_pos, group_spec) in specs.into_iter().enumerate() {
             let PendingGroup {
                 cwds,
+                custom_titles,
                 active: saved_active,
                 split,
             } = group_spec;
             let group = self.next_group_id;
             self.next_group_id += 1;
             let mut tab_ids = Vec::new();
-            for cwd in &cwds {
+            for (cwd, custom_title) in cwds.iter().zip(custom_titles) {
                 self.add_tab_at(
                     cwd.as_deref(),
                     self.last_cols.max(2),
@@ -138,7 +156,10 @@ impl App {
                     group,
                     false,
                 );
-                if let Some(tab) = self.tabs.last() {
+                if let Some(tab) = self.tabs.last_mut() {
+                    if custom_title.is_some() {
+                        tab.custom_title = custom_title;
+                    }
                     tab_ids.push(tab.id);
                 }
             }

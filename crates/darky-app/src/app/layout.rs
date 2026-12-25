@@ -144,6 +144,13 @@ pub(crate) fn encode_mobile_key_bytes(
     mods: u8,
 ) -> Vec<u8> {
     let flags = terminal.kitty_keyboard_flags();
+    if flags == 0
+        && code == KITTY_KEY_TAB
+        && (mods & KITTY_MOD_SHIFT) != 0
+        && (mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT | KITTY_MOD_SUPER)) == 0
+    {
+        return vec![0x1b, b'[', b'Z'];
+    }
     let input = KeyInput {
         code,
         shifted: None,

@@ -36,7 +36,10 @@ impl HintMatch {
     /// Build a linear selection covering the hint's cell range.
     pub fn selection(&self) -> crate::Selection {
         use crate::SelectionMode;
-        let end_col = self.end_col.saturating_sub(1).max(self.start_col);
+        let mut end_col = self.end_col.saturating_sub(1);
+        if self.abs_start == self.abs_end {
+            end_col = end_col.max(self.start_col);
+        }
         crate::Selection {
             anchor: (self.abs_start, self.start_col),
             head: (self.abs_end, end_col),
@@ -212,15 +215,16 @@ pub fn scan_viewport(term: &Terminal) -> Vec<HintMatch> {
         };
         let mut col = 0usize;
         while col < line.cells.len() {
+            if line.cells[col].is_spacer() {
+                col += 1;
+                continue;
+            }
             let Some(id) = line.cells[col].hyperlink else {
                 col += 1;
                 continue;
             };
             let start = col;
-            while col < line.cells.len()
-                && line.cells[col].hyperlink == Some(id)
-                && !line.cells[col].is_spacer()
-            {
+            while col < line.cells.len() && line.cells[col].hyperlink == Some(id) {
                 col += 1;
             }
             if let Some(uri) = term.hyperlinks.get(&id) {
@@ -302,7 +306,7 @@ pub fn scan_viewport(term: &Terminal) -> Vec<HintMatch> {
         // Non-empty line fallback when the line has no actionable tokens.
         let has_special = found
             .iter()
-            .any(|hint| hint.start_row == logical.rows[0] && hint.kind != HintKind::Line);
+            .any(|hint| logical.rows.contains(&hint.start_row) && hint.kind != HintKind::Line);
         if !has_special {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
@@ -407,5 +411,58 @@ mod tests {
         assert_eq!(hints.len(), 1);
         assert_eq!(hints[0].kind, HintKind::Line);
         assert_eq!(hints[0].value, "plain output line");
+    }
+
+    #[test]
+    fn osc8_hyperlink_with_wide_cells_scans_without_stalling() {
+        let mut term = Terminal::new(20, 3, 100);
+        term.feed(
+            "\x1b]8;;https://kitty.dev\x1b\\📁中文\x1b]8;;\x1b\\"
+                .as_bytes(),
+        );
+        let hints = scan_viewport(&term);
+        let link = hints
+            .iter()
+            .find(|h| h.kind == HintKind::Hyperlink)
+            .expect("hyperlink hint");
+        assert_eq!(link.value, "https://kitty.dev");
+        assert_eq!(link.start_col, 0);
+        assert_eq!(link.end_col, 6);
+        let selection = link.selection();
+        assert_eq!(selection.anchor, (link.abs_start, 0));
+        assert_eq!(selection.head, (link.abs_end, 5));
+    }
+
+    #[test]
+    fn wrapped_hint_selection_keeps_end_column_on_its_own_row() {
+        let wrapped = HintMatch {
+            label: "a".to_string(),
+            kind: HintKind::Url,
+            start_row: 0,
+            start_col: 10,
+            end_row: 1,
+            end_col: 4,
+            abs_start: 5,
+            abs_end: 6,
+            value: "https://example.com/very/long".to_string(),
+        };
+        assert_eq!(
+            wrapped.selection(),
+            crate::Selection {
+                anchor: (5, 10),
+                head: (6, 3),
+                mode: crate::SelectionMode::Linear,
+            }
+        );
+        let single = HintMatch {
+            start_row: 0,
+            end_row: 0,
+            abs_start: 5,
+            abs_end: 5,
+            start_col: 10,
+            end_col: 4,
+            ..wrapped
+        };
+        assert_eq!(single.selection().head, (5, 10));
     }
 }

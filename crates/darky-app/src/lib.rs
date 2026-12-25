@@ -95,8 +95,8 @@ use darky_term::terminal::{
 };
 use darky_term::{
     ClipboardRequest, CursorShape, Image, KeyEventType, KeyInput, Line,
-    MimeClipboardRequest, MouseEncoding, MouseMode, NotificationEvent, NotificationOccasion,
-    PointerShape, Rgb, ShellMark, Terminal, WindowOp,
+    MimeClipboardRequest, MouseEncoding, MouseMode, NotificationAction, NotificationEvent,
+    NotificationOccasion, PointerShape, Rgb, ShellMark, Terminal, WindowOp,
 };
 use i18n::{detect_lang, fmt_arg, fmt_num, messages, Lang};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -344,8 +344,8 @@ struct App {
     /// Latest MIME clipboard payloads written via Kitty OSC 5522.
     mime_clipboard: BTreeMap<String, Vec<u8>>,
     pending_clipboard_read: Option<PendingClipboardRead>,
-    /// Kitty OSC 99 notification id -> originating tab id.
-    notification_tabs: BTreeMap<String, usize>,
+    /// Kitty OSC 99 notification id -> (originating tab id, report click via OSC 99).
+    notification_tabs: BTreeMap<String, (usize, bool)>,
     /// Whether the app window currently has focus (used for OSC 99 occasion).
     focused: bool,
     modifiers: ModifiersState,
@@ -1771,6 +1771,22 @@ mod tests {
     }
 
     #[test]
+    fn wide_word_selection_covers_both_cells_of_cjk_characters() {
+        let mut term = Terminal::new(20, 3, 100);
+        term.feed("中文 test".as_bytes());
+        for col in [0, 1, 2] {
+            let word = word_selection_at_with(&term, 0, col, "")
+                .expect("word selection on wide text");
+            assert_eq!(word.anchor, (0, 0));
+            assert_eq!(word.head, (0, 3));
+            assert_eq!(
+                selection_text_for(&term, Some(word)).as_deref(),
+                Some("中文")
+            );
+        }
+    }
+
+    #[test]
     fn long_press_drag_preserves_word_and_extends_both_directions() {
         let word = Selection {
             anchor: (5, 4),
@@ -2557,6 +2573,10 @@ mod tests {
         let plain = Terminal::new(20, 2, 10);
         let press = encode_mobile_key_bytes(&plain, KITTY_KEY_ESCAPE, Some("\x1b".into()), 0);
         assert_eq!(press, b"\x1b");
+        assert_eq!(
+            encode_mobile_key_bytes(&plain, KITTY_KEY_TAB, Some("\t".into()), KITTY_MOD_SHIFT),
+            b"\x1b[Z"
+        );
 
         let mut events = Terminal::new(20, 2, 10);
         events.feed(b"\x1b[>3u");
@@ -2622,6 +2642,18 @@ mod tests {
         assert_eq!(
             ime_key_event(62, 0x1000),
             Some((' ' as u32, Some(" ".to_string()), KITTY_MOD_CTRL))
+        );
+        assert_eq!(
+            ime_key_event(71, 0x1000),
+            Some(('[' as u32, Some("[".to_string()), KITTY_MOD_CTRL))
+        );
+        assert_eq!(
+            ime_key_event(73, 0x1000),
+            Some(('\\' as u32, Some("\\".to_string()), KITTY_MOD_CTRL))
+        );
+        assert_eq!(
+            ime_key_event(76, 0x1000),
+            Some(('/' as u32, Some("/".to_string()), KITTY_MOD_CTRL))
         );
     }
 

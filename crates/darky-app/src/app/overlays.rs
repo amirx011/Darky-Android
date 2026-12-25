@@ -64,6 +64,15 @@ impl App {
     pub(crate) fn toggle_search(&mut self) {
         self.search_open = !self.search_open;
         self.palette_open = false;
+        self.palette_rename = false;
+        self.hints_open = false;
+        self.hint_matches.clear();
+        self.hint_filter.clear();
+        self.hint_picked = None;
+        self.list_mode = None;
+        self.list_entries.clear();
+        self.ui.tab_list_open = false;
+        self.ui.preedit.clear();
         self.pending_paste = None;
         if !self.search_open {
             self.search_query.clear();

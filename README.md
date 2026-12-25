@@ -32,7 +32,7 @@ official Debian root filesystem from `assets/android/<abi>/rootfs.zip` and the
 guest helper/notices from `runtime.zip` into the app sandbox. The pinned proot
 binary, its loader and `libtalloc` ship as Android native libraries under
 `lib/<abi>/` (`libdarky_proot.so`, `libdarky_proot_loader.so`,
-`libtalloc.so.2`) and are unpacked into `nativeLibraryDir` because the APK uses
+`libtalloc.so`) and are unpacked into `nativeLibraryDir` because the APK uses
 `extractNativeLibs="true"`. A login shell then runs inside proot with
 `--root-id` (fake root; no root/chroot/su required), `--link2symlink` and
 `--kill-on-exit`. Guest paths follow the Debian FHS: `$HOME` is `/root`,
@@ -118,7 +118,7 @@ archives uncompressed (`ZIP_STORED`) and page-aligned, aligns with
 `zipalign -P 16 4` and signs the result. Every native ELF placed in `lib/<abi>/`
 is checked for 16 KB-compatible `PT_LOAD` alignment (at least `0x4000`),
 including `libdarky_app.so`, `libdarky_proot.so`, `libdarky_proot_loader.so`
-and `libtalloc.so.2`. The APK uses `extractNativeLibs="true"` so proot, its
+and `libtalloc.so`. The APK uses `extractNativeLibs="true"` so proot, its
 loader and `libtalloc` are unpacked into `nativeLibraryDir` and can be executed
 with targetSdk 30+ (Android 10+ blocks executing app-data files).
 `scripts/android-rootfs.py --offline` uses only verified cached artifacts and

@@ -23,6 +23,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
@@ -64,6 +65,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** Thin native-activity shell that hosts the Rust app and bridges to the service. */
 public class DarkyActivity extends NativeActivity {
@@ -94,6 +96,7 @@ public class DarkyActivity extends NativeActivity {
     private volatile String pickDestinationDir;
     private final AtomicBoolean pickerActive = new AtomicBoolean(false);
     private final ExecutorService pickExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicLong lastAudibleBellMs = new AtomicLong(0L);
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
     private DarkyImeView imeView;
@@ -641,11 +644,14 @@ public class DarkyActivity extends NativeActivity {
 
     /** Called from Rust through JNI. */
     public void setSessionWakeLock(boolean enable) {
+        if (!enable && !DarkyService.isRunning()) {
+            return;
+        }
         Intent intent = new Intent(this, DarkyService.class);
         intent.setAction(DarkyService.ACTION_SET_WAKELOCK);
         intent.putExtra(DarkyService.EXTRA_ENABLE, enable);
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(intent);
             } else {
                 startService(intent);
@@ -876,6 +882,11 @@ public class DarkyActivity extends NativeActivity {
                 // No vibrator or the system denied haptics.
             }
         } else if (mode == 2) {
+            long now = SystemClock.uptimeMillis();
+            long prev = lastAudibleBellMs.get();
+            if (now - prev < 150L || !lastAudibleBellMs.compareAndSet(prev, now)) {
+                return;
+            }
             try {
                 final android.media.ToneGenerator tone = new android.media.ToneGenerator(
                         android.media.AudioManager.STREAM_NOTIFICATION, 60);

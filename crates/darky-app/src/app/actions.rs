@@ -92,6 +92,7 @@ impl App {
             layout.cell_h.round().max(1.0) as u32,
         );
         let mut active_geom = None;
+        let mut active_dims_changed = false;
         for &(tab_id, rect) in panes {
             let cols = (((rect.w - 2.0 * pad).max(cell_w)) / cell_w)
                 .floor()
@@ -112,6 +113,10 @@ impl App {
             tab.terminal.screen_px = screen_px;
             if dims_changed {
                 tab.terminal.resize(cols, rows);
+                tab.selection = None;
+                if index == self.active {
+                    active_dims_changed = true;
+                }
             }
             let desired = (
                 cols as u16,
@@ -147,6 +152,14 @@ impl App {
             }
             if index == self.active {
                 active_geom = Some((rect, cols, rows));
+            }
+        }
+        if active_dims_changed {
+            self.selection_drag = false;
+            self.selection_drag_keep = false;
+            self.selection_handle_drag = None;
+            if self.search_open {
+                self.recompute_search();
             }
         }
         active_geom

@@ -629,6 +629,15 @@ fn kitty_graphics_rejects_oversized_images() {
 }
 
 #[test]
+fn kitty_placement_reply_does_not_duplicate_image_id() {
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(b"\x1b_Ga=t,f=24,s=2,v=1,i=1;/wAAAP8A\x1b\\");
+    let _ = t.take_responses();
+    t.feed(b"\x1b_Ga=p,i=1,p=2;\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1b_Gi=1,p=2;OK\x1b\\");
+}
+
+#[test]
 fn ctrl_symbol_keys_map_to_control_bytes() {
     let t = Terminal::new(10, 2, 10);
     // Legacy encoding of Ctrl+<symbol> follows the C0 mapping, not xterm's
@@ -1560,6 +1569,32 @@ fn kitty_crop_and_offset_parameters_follow_spec() {
     assert_eq!((p.src_x, p.src_y, p.src_w, p.src_h), (10, 20, 30, 40));
     assert_eq!((p.x_offset, p.y_offset), (3, 5));
     assert_eq!((p.cols, p.rows), (2, 2));
+}
+
+#[test]
+fn osc_utf8_with_0x9c_byte_does_not_end_strings_early() {
+    let mut t = Terminal::new(40, 4, 10);
+    let title = "build ✅ done ✓ Ü";
+    let mut osc = b"\x1b]0;".to_vec();
+    osc.extend_from_slice(title.as_bytes());
+    osc.extend_from_slice(b"\x1b\\");
+    t.feed(&osc);
+    assert_eq!(t.title, title);
+    assert_eq!(row_text(&t, 0), "");
+
+    t.feed("\x1b]9;✨ ready\x07".as_bytes());
+    assert_eq!(
+        t.take_notifications(),
+        vec![Notification {
+            title: String::new(),
+            body: "✨ ready".into(),
+        }]
+    );
+    assert_eq!(row_text(&t, 0), "");
+
+    // A standalone C1 ST still terminates OSC.
+    t.feed(b"\x9d0;legacy\x9c");
+    assert_eq!(t.title, "legacy");
 }
 
 #[test]

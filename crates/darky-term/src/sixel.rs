@@ -1,7 +1,11 @@
 //! Sixel (DCS `q`) raster decoder.
 
 const MAX_SIXEL_DIM: usize = 4096;
-const MAX_SIXEL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SIXEL_BYTES: usize = if cfg!(target_os = "android") {
+    24 * 1024 * 1024
+} else {
+    64 * 1024 * 1024
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SixelImage {
@@ -13,6 +17,8 @@ pub struct SixelImage {
 struct Canvas {
     width: usize,
     height: usize,
+    cap_w: usize,
+    cap_h: usize,
     data: Vec<u8>,
     bg: [u8; 4],
 }
@@ -22,6 +28,8 @@ impl Canvas {
         Self {
             width: 0,
             height: 0,
+            cap_w: 0,
+            cap_h: 0,
             data: Vec::new(),
             bg,
         }
@@ -33,26 +41,50 @@ impl Canvas {
         if width.saturating_mul(height).saturating_mul(4) > MAX_SIXEL_BYTES {
             return false;
         }
-        if width <= self.width && height <= self.height {
+        let req_w = self.width.max(width);
+        let req_h = self.height.max(height);
+        if req_w.saturating_mul(req_h).saturating_mul(4) > MAX_SIXEL_BYTES {
+            return false;
+        }
+        if req_w <= self.cap_w && req_h <= self.cap_h {
+            self.width = req_w;
+            self.height = req_h;
             return true;
         }
-        let new_w = self.width.max(width);
-        let new_h = self.height.max(height);
-        let mut next = vec![0u8; new_w * new_h * 4];
-        for y in 0..new_h {
-            for x in 0..new_w {
-                let dst = (y * new_w + x) * 4;
-                next[dst..dst + 4].copy_from_slice(&self.bg);
-            }
+        let mut new_cap_w = if req_w > self.cap_w {
+            self.cap_w
+                .saturating_mul(2)
+                .max(req_w)
+                .clamp(64, MAX_SIXEL_DIM)
+        } else {
+            self.cap_w
+        };
+        let mut new_cap_h = if req_h > self.cap_h {
+            self.cap_h
+                .saturating_mul(2)
+                .max(req_h)
+                .clamp(64, MAX_SIXEL_DIM)
+        } else {
+            self.cap_h
+        };
+        if new_cap_w.saturating_mul(new_cap_h).saturating_mul(4) > MAX_SIXEL_BYTES {
+            new_cap_w = req_w;
+            new_cap_h = req_h;
+        }
+        let mut next = vec![0u8; new_cap_w * new_cap_h * 4];
+        for px in next.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&self.bg);
         }
         for y in 0..self.height {
-            let src = y * self.width * 4;
-            let dst = y * new_w * 4;
+            let src = y * self.cap_w * 4;
+            let dst = y * new_cap_w * 4;
             next[dst..dst + self.width * 4]
                 .copy_from_slice(&self.data[src..src + self.width * 4]);
         }
-        self.width = new_w;
-        self.height = new_h;
+        self.width = req_w;
+        self.height = req_h;
+        self.cap_w = new_cap_w;
+        self.cap_h = new_cap_h;
         self.data = next;
         true
     }
@@ -64,7 +96,7 @@ impl Canvas {
         if !self.ensure(x + 1, y + 1) || x >= self.width || y >= self.height {
             return;
         }
-        let idx = (y * self.width + x) * 4;
+        let idx = (y * self.cap_w + x) * 4;
         self.data[idx..idx + 4].copy_from_slice(&color);
     }
 
@@ -79,10 +111,22 @@ impl Canvas {
                 return None;
             }
         }
+        let rgba = if self.cap_w == self.width && self.cap_h == self.height {
+            self.data
+        } else {
+            let mut compact = vec![0u8; self.width * self.height * 4];
+            for y in 0..self.height {
+                let src = y * self.cap_w * 4;
+                let dst = y * self.width * 4;
+                compact[dst..dst + self.width * 4]
+                    .copy_from_slice(&self.data[src..src + self.width * 4]);
+            }
+            compact
+        };
         Some(SixelImage {
             width: self.width as u32,
             height: self.height as u32,
-            rgba: self.data,
+            rgba,
         })
     }
 }
@@ -309,6 +353,9 @@ pub fn decode_sixel(dcs_body: &[u8], default_bg: [u8; 3]) -> Option<SixelImage> 
                 }
                 if params.len() >= 4 {
                     raster_h = raster_h.max(params[3] as usize);
+                }
+                if raster_w > 0 && raster_h > 0 {
+                    let _ = canvas.ensure(raster_w, raster_h);
                 }
             }
             0x3f..=0x7e => {

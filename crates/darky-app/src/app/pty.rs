@@ -179,7 +179,11 @@ impl App {
                 continue;
             }
             if let Some(id) = &event.id {
-                self.notification_tabs.insert(id.clone(), tab_id);
+                if self.notification_tabs.len() >= 128 && !self.notification_tabs.contains_key(id) {
+                    self.notification_tabs.pop_first();
+                }
+                let report = event.action == NotificationAction::Report;
+                self.notification_tabs.insert(id.clone(), (tab_id, report));
             }
             #[cfg(target_os = "android")]
             {
@@ -205,17 +209,19 @@ impl App {
     /// Handle a clicked Android notification (also used by unit tests).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn notification_clicked(&mut self, id: &str) {
-        let Some(tab_id) = self.notification_tabs.remove(id) else {
+        let Some((tab_id, report)) = self.notification_tabs.remove(id) else {
             return;
         };
         let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
         self.select_tab(index);
-        let pty_id = self.tabs.get(index).and_then(|tab| tab.pty);
-        if let Some(pid) = pty_id {
-            let reply = format!("\x1b]99;i={id};\x1b\\");
-            let _ = self.pty.write_bytes(pid, reply.as_bytes());
+        if report {
+            let pty_id = self.tabs.get(index).and_then(|tab| tab.pty);
+            if let Some(pid) = pty_id {
+                let reply = format!("\x1b]99;i={id};\x1b\\");
+                let _ = self.pty.write_bytes(pid, reply.as_bytes());
+            }
         }
         self.request_redraw();
     }
@@ -437,7 +443,12 @@ impl App {
         match poll {
             PickPoll::Empty => {}
             PickPoll::Disconnected => {
-                self.zmodem_pick = None;
+                if let Some(pending) = self.zmodem_pick.take() {
+                    // Send standard ZModem cancel (5x CAN + 5x BS + CR) so remote rz exits.
+                    let _ = self
+                        .pty
+                        .write_bytes(pending.pty_id, b"\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r");
+                }
                 self.show_toast("ZModem: file picker failed", true);
             }
             PickPoll::Result(result) => {
@@ -445,6 +456,9 @@ impl App {
                     return;
                 };
                 let Some(guest_path) = result else {
+                    let _ = self
+                        .pty
+                        .write_bytes(pending.pty_id, b"\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r");
                     self.show_toast("ZModem: no file picked", true);
                     return;
                 };
@@ -696,7 +710,6 @@ impl App {
             }
             if closed {
                 self.request_redraw();
-                return;
             }
         }
         self.last_input = now;

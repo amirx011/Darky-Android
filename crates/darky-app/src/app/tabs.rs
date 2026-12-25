@@ -562,6 +562,7 @@ impl App {
             tab.group = new_group;
         }
         self.group_focus.insert(new_group, tab_id);
+        self.save_session();
         self.request_redraw();
     }
 }

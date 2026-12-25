@@ -399,7 +399,12 @@ impl<'a> FrameBuilder<'a> {
             .iter()
             .map(|item| (item.label.clone(), item.sub.clone()))
             .collect();
-        let area = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
+        let backdrop_h = if self.layout.mobile && self.layout.keybar.h > 0.0 {
+            self.layout.keybar.y.max(0.0)
+        } else {
+            self.layout.height
+        };
+        let area = Rect::new(0.0, 0.0, self.layout.width, backdrop_h);
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.35]);
         self.register(area, HitAction::OverlayClose, None);
         let avail = self.overlay_area();
@@ -422,6 +427,7 @@ impl<'a> FrameBuilder<'a> {
             1.0 * s,
             self.colors.control_border,
         );
+        self.register(Rect::new(x, y, w, h), HitAction::Noop, None);
         let pad = 16.0 * s;
         let font = 13.0 * s;
         let clip = Some((x + pad, y, x + w - pad, y + h));
@@ -747,7 +753,12 @@ impl<'a> FrameBuilder<'a> {
         let items = palette.items.clone();
         let selected = palette.selected;
         let rename = palette.rename;
-        let area = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
+        let backdrop_h = if self.layout.mobile && self.layout.keybar.h > 0.0 {
+            self.layout.keybar.y.max(0.0)
+        } else {
+            self.layout.height
+        };
+        let area = Rect::new(0.0, 0.0, self.layout.width, backdrop_h);
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.35]);
         let avail = self.overlay_area();
         let w = (560.0 * s).min(avail.w);
@@ -783,6 +794,7 @@ impl<'a> FrameBuilder<'a> {
             1.0 * s,
             self.colors.control_border,
         );
+        self.register(Rect::new(x, y, w, h), HitAction::Noop, None);
         let pad = 16.0 * s;
         let font = 14.0 * s;
         let msg = self.msg();
