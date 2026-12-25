@@ -20,7 +20,7 @@ TALLOC_SHA256="dc46c40b9f46bb34dd97fe41f548b0e8b247b77a918576733c528e83abd854dd"
 
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1797465600}"
 MIN_SDK=26
-RUNTIME_REVISION=13
+RUNTIME_REVISION=14
 
 CACHE="${DARKY_ANDROID_CACHE:-$HOME/.cache/darky/android}"
 OUT="$ROOT/target/android/runtime"
@@ -281,7 +281,10 @@ import sys
 path = pathlib.Path(sys.argv[1])
 text = path.read_text(encoding="utf-8")
 old = "-Wl$(BUILD_ID_NONE),-Ttext=$(LOADER_ADDRESS$1),-z,noexecstack"
-new = "-Wl$(BUILD_ID_NONE),--image-base=$(LOADER_ADDRESS$1),-z,noexecstack"
+new = (
+    "-Wl$(BUILD_ID_NONE),--image-base=$(LOADER_ADDRESS$1),"
+    "-z,noexecstack,-z,max-page-size=16384"
+)
 if old not in text:
     raise SystemExit("expected loader link rule not found in GNUmakefile")
 path.write_text(text.replace(old, new), encoding="utf-8")

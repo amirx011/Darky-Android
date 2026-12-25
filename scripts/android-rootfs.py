@@ -50,7 +50,7 @@ BASE_IMAGE = (
     "sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747"
 )
 ROOTFS_FORMAT_REVISION = 5
-RUNTIME_REVISION = 13
+RUNTIME_REVISION = 14
 HELPER_REVISION = 2
 # The host-side proot used to prepare a freshly exported Debian base is built
 # from the same pinned sources as the Android runtime. Ubuntu 24.04's proot
@@ -847,8 +847,9 @@ def prepare_base_packages(
         try:
             # CI builders can have their clock far enough ahead of the mirror
             # that Debian's short-lived InRelease Valid-Until looks expired.
-            # The archive signature is still verified against the keyring;
-            # only the freshness check is skipped for staging.
+            # Force by-hash index paths too so a mid-sync mirror cannot serve
+            # a mismatched Packages file. The archive signature is still
+            # verified against the keyring; only freshness is skipped.
             run_rootfs_command(
                 proot,
                 tree,
@@ -857,6 +858,8 @@ def prepare_base_packages(
                     "/usr/bin/apt-get",
                     "-o",
                     "Acquire::Check-Valid-Until=false",
+                    "-o",
+                    "Acquire::By-Hash=force",
                     "update",
                 ],
             )
