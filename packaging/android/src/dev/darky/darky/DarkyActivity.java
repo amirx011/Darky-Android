@@ -647,18 +647,24 @@ public class DarkyActivity extends NativeActivity {
         if (!enable && !DarkyService.isRunning()) {
             return;
         }
+        if (DarkyService.updateWakeLock(enable)) {
+            return;
+        }
+        if (!enable) {
+            return;
+        }
         Intent intent = new Intent(this, DarkyService.class);
         intent.setAction(DarkyService.ACTION_SET_WAKELOCK);
         intent.putExtra(DarkyService.EXTRA_ENABLE, enable);
         try {
-            if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(intent);
             } else {
                 startService(intent);
             }
         } catch (RuntimeException ignored) {
-            // The service is already alive in the foreground whenever the
-            // native wake-lock helper is reachable.
+            // Android 12+ may reject a background foreground-service start;
+            // the live service path above handles the normal running case.
         }
     }
 
@@ -703,8 +709,13 @@ public class DarkyActivity extends NativeActivity {
     /** Called from Rust through JNI for helper `battery-status`. */
     public String batteryStatus() {
         try {
-            Intent intent = registerReceiver(
-                    null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+            Intent intent;
+            if (Build.VERSION.SDK_INT >= 33) {
+                intent = registerReceiver(null, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                intent = registerReceiver(null, filter);
+            }
             if (intent == null) {
                 return null;
             }

@@ -100,10 +100,13 @@ bash scripts/install-android.sh
 Installing an APK from the phone's file manager/browser may still show Google
 Play Protect's unknown-developer / sideload trust prompt for locally signed
 builds; that is a sideloading trust prompt, not a packaging defect. The
-Android 16 "built for an older version of Android" warning is avoided because
-the APK targets API 30 (`minSdk 26`, `targetSdk 30`). Use
-`scripts/install-android.sh` (or `adb install -r`) for local/hobby builds, and
-remove an older debug-signed install first if adb reports a signature mismatch
+Android 16/17 "built for an older version of Android" install warning is
+avoided because the APK targets API 36 (`minSdk 26`, `targetSdk 36`), which
+also satisfies Google Play's 2026 target-API requirement; predictive back is
+explicitly disabled in the manifest so the Activity keeps receiving the
+legacy Back key events used by Darky. Use `scripts/install-android.sh` (or
+`adb install -r`) for local/hobby builds, and remove an older debug-signed
+install first if adb reports a signature mismatch
 (`adb uninstall dev.darky.darky`). Public sideload distribution on Android
 devices with Play Protect may additionally require Google's developer/package
 verification or Play Store distribution.
@@ -120,7 +123,7 @@ is checked for 16 KB-compatible `PT_LOAD` alignment (at least `0x4000`),
 including `libdarky_app.so`, `libdarky_proot.so`, `libdarky_proot_loader.so`
 and `libtalloc.so`. The APK uses `extractNativeLibs="true"` so proot, its
 loader and `libtalloc` are unpacked into `nativeLibraryDir` and can be executed
-with targetSdk 30+ (Android 10+ blocks executing app-data files).
+with targetSdk 29+ (Android 10+ blocks executing app-data files).
 `scripts/android-rootfs.py --offline` uses only verified cached artifacts and
 never touches the network.
 

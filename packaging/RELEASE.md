@@ -12,7 +12,7 @@ evaluation of the AVF and desktop-display options and the store policy details.
 | GitHub Releases + direct APK | **Primary** | `android-release.yml` builds signed APKs for `arm64-v8a` and `x86_64`, publishes `SHA256SUMS` and refuses to overwrite an existing release. |
 | F-Droid | Metadata template ready (`packaging/fdroid/metadata/dev.darky.darky.yml`); upstream buildserver work pending | The APK is not Gradle-built and the guest rootfs is staged by `scripts/android-rootfs.py`; reproducible network-free builds must be solved before official inclusion. |
 | Self-hosted F-Droid repository | Optional mirror | Same signed APKs and metadata can be placed in an `fdroidserver` repo later; no such repository is configured in this tree. |
-| Google Play | **Deferred** | Current `targetSdk = 30` is below Play's 2026 target API requirement (API 35/36), and `MANAGE_EXTERNAL_STORAGE` / `specialUse` foreground service need policy review. |
+| Google Play | **Deferred** | `targetSdk = 36` now meets Play's 2026 target API requirement and avoids the deprecated-target install warning; `MANAGE_EXTERNAL_STORAGE` / `specialUse` foreground service still need policy review. |
 
 ## GitHub Releases (primary)
 
@@ -74,12 +74,14 @@ current `fdroidserver` schema.
 
 Do **not** publish to Google Play until all of the following are addressed:
 
-1. **Target API level.** Play requires a modern target API (API 35/36 in the
-   2026 cycle) for new apps and updates; Darky intentionally targets API 30.
-   Raising `targetSdk` needs a fresh pass over foreground-service start rules,
-   storage permissions, notification permission and `extractNativeLibs` /
-   native-library execution behaviour on Android 15/16+, plus an Android 16+
-   emulator/device test run.
+1. **Target API level.** Addressed: the APK now targets API 36
+   (`minSdk 26`, `targetSdk 36`), satisfying Play's 2026 target API
+   requirement and avoiding Android 16/17's deprecated-target install
+   warning. The migration covers edge-to-edge insets, API 34+ foreground
+   service types, API 33+ receiver flags, the wake-lock path without a
+   background foreground-service start, and explicit legacy Back-key handling
+   (`enableOnBackInvokedCallback="false"`). An Android 15+ (API 37 device)
+   install/launch smoke run is required after changing the target.
 2. **Storage policy.** `MANAGE_EXTERNAL_STORAGE` is a restricted permission.
    A Play submission would need either a declared file-manager/terminal use
    case accepted by Google or a migration to SAF / scoped storage. The SAF

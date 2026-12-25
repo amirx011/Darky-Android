@@ -5,7 +5,9 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 
 /** Persistent foreground service that keeps the Debian/proot session alive. */
@@ -17,6 +19,7 @@ public class DarkyService extends Service {
     static final String EXTRA_ENABLE = "enable";
 
     private static volatile boolean running;
+    private static volatile DarkyService activeInstance;
     private PowerManager.WakeLock wakeLock;
     private boolean wakeLockRequested;
 
@@ -24,10 +27,39 @@ public class DarkyService extends Service {
         return running;
     }
 
+    /**
+     * Apply a wake-lock change directly to the live foreground service. This
+     * avoids a background startForegroundService() call on Android 12+, where
+     * apps targeting API 31+ can be rejected while backgrounded.
+     */
+    static boolean updateWakeLock(final boolean enable) {
+        final DarkyService service = activeInstance;
+        if (service == null) {
+            return false;
+        }
+        Runnable update = new Runnable() {
+            @Override
+            public void run() {
+                if (activeInstance != service) {
+                    return;
+                }
+                service.setWakeLock(enable);
+                service.enterForeground();
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            update.run();
+        } else {
+            new Handler(Looper.getMainLooper()).post(update);
+        }
+        return true;
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         running = true;
+        activeInstance = this;
         DarkyNotifications.ensureChannels(this);
     }
 
@@ -98,6 +130,9 @@ public class DarkyService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
         setWakeLock(false);
         stopForeground(true);
         super.onDestroy();

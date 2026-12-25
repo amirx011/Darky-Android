@@ -41,8 +41,10 @@ is no Gradle project and no Kotlin:
   `dev.darky.darky.fileprovider`, the exported `MANAGE_DOCUMENTS`
   `dev.darky.darky.documents` provider, and receives `RUN_COMMAND`,
   `BOOT_COMPLETED` (`RECEIVE_BOOT_COMPLETED`) and `APPWIDGET_UPDATE` with
-  widget metadata under `res/xml/darky_widget_info.xml`; it targets API 30
-  with minimum API 26.
+  widget metadata under `res/xml/darky_widget_info.xml`; it targets API 36
+  with minimum API 26 and disables predictive back
+  (`enableOnBackInvokedCallback="false"`) so the custom Back-key handling
+  still receives legacy key events.
 
 At startup `android_main` registers the `AndroidApp`, prepares the app-private
 guest directories and launch wrapper, builds the single winit `EventLoop`,
@@ -180,8 +182,8 @@ runtime:
   ship as native libraries `libdarky_proot.so`,
   `libdarky_proot_loader.so` and `libtalloc.so` under `lib/<abi>/`.
   `extractNativeLibs="true"` makes Android unpack them into
-  `nativeLibraryDir`, where targetSdk 30 permits execution (app-data execution
-  is blocked on Android 10+).
+  `nativeLibraryDir`, where Android permits execution (app-data execution
+  is blocked on Android 10+ for targetSdk 29+).
 - `assets/android/<abi>/rootfs.zip` carries the root filesystem,
   `runtime.zip` carries only the static guest helper `bin/darky-helper` and
   `share/doc/darky-android/{THIRD_PARTY_NOTICES.txt,artifacts.txt}`, and
@@ -465,7 +467,7 @@ have the Debian runtime), builds each target with Cargo, checks every ELF's
 `libtalloc.so`), stages guest assets with `scripts/android-rootfs.py`
 (`--offline` uses only verified cached artifacts), compiles the eight Java
 classes with `javac -source 8 -target 8` and `d8`, links resources with
-`aapt2` for `minSdk 26`/`targetSdk 30`, and writes the APK with native
+`aapt2` for `minSdk 26`/`targetSdk 36`, and writes the APK with native
 libraries and guest assets stored uncompressed before `zipalign -P 16 4` and
 `apksigner`. Release builds require an explicit keystore unless
 `--allow-debug-sign` is passed; tagged releases fail if the keystore secret is

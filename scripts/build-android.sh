@@ -83,10 +83,11 @@ if [ ! -d "$TOOLCHAIN" ]; then
 fi
 
 MIN_SDK=26
-# targetSdk 30 is the minimum that avoids Android 16's deprecated-target-SDK
-# install warning. The proot runtime binaries are packaged as native libraries
-# because Android 10+ blocks executing files from writable app data.
-TARGET_SDK=30
+# targetSdk 36 satisfies the 2026 Google Play target-API requirement and
+# avoids Android 16/17's deprecated-target-SDK install warning. The proot
+# runtime binaries are packaged as native libraries because Android 10+
+# blocks executing files from writable app data.
+TARGET_SDK=36
 RELEASE=0
 ALLOW_DEBUG_SIGN=0
 OUT=""
