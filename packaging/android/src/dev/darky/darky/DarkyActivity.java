@@ -1007,7 +1007,10 @@ public class DarkyActivity extends NativeActivity {
             if (outAttrs == null) {
                 return null;
             }
-            outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+            // Match Termux: hide suggestions and force character-based input so
+            // Gboard commits every key immediately instead of drawing a
+            // composing/preedit overlay over the terminal cursor.
+            outAttrs.inputType = InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
                     | EditorInfo.IME_FLAG_NO_EXTRACT_UI
