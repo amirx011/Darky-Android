@@ -481,10 +481,15 @@ impl App {
             if self.zmodem.as_ref().is_some_and(|bridge| bridge.is_done()) {
                 self.finish_zmodem_bridge();
             } else {
-                if let Some(bridge) = self.zmodem.as_mut() {
-                    bridge.send(&data);
+                let sent = self
+                    .zmodem
+                    .as_mut()
+                    .is_some_and(|bridge| bridge.send(&data));
+                if sent {
+                    return Vec::new();
                 }
-                return Vec::new();
+                // Bridge exited mid-chunk; clean up and let trailing shell output pass.
+                self.finish_zmodem_bridge();
             }
         }
         if self.zmodem.is_some() || self.zmodem_pick.is_some() {
@@ -503,7 +508,11 @@ impl App {
                         let (host_dir, guest_cwd) =
                             if cfg!(target_os = "android") && darky_core::pty::android_guest_active()
                             {
-                                let guest_dir = "/sdcard/Download";
+                                let guest_dir = if darky_core::pty::android_storage_access() {
+                                    "/sdcard/Download"
+                                } else {
+                                    "/root/Downloads"
+                                };
                                 let host = darky_core::pty::guest_to_host(guest_dir);
                                 let _ = std::fs::create_dir_all(&host);
                                 (host, Some(guest_dir))

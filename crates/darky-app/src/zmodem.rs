@@ -184,6 +184,7 @@ impl ZmodemBridge {
                     }
                 }
                 done_thread.store(true, Ordering::SeqCst);
+                crate::wake_event_loop();
             })
             .map_err(|err| {
                 let _ = child.kill();

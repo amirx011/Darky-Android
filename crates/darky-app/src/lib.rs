@@ -2615,6 +2615,14 @@ mod tests {
         assert_eq!(ime_key_event(131, 0), Some((KITTY_KEY_F1, None, 0)));
         assert_eq!(ime_key_event(142, 0), Some((KITTY_KEY_F1 + 11, None, 0)));
         assert_eq!(ime_key_event(999, 0), None);
+        assert_eq!(
+            ime_key_event(31, 0x1000),
+            Some(('c' as u32, Some("c".to_string()), KITTY_MOD_CTRL))
+        );
+        assert_eq!(
+            ime_key_event(62, 0x1000),
+            Some((' ' as u32, Some(" ".to_string()), KITTY_MOD_CTRL))
+        );
     }
 
     #[test]

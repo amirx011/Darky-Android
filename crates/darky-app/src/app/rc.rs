@@ -309,6 +309,12 @@ impl App {
                 let index = self.rc_tab_index(tab_id, match_spec.as_deref())?;
                 let id = self.tabs[index].id;
                 self.close_tab(index);
+                #[cfg(target_os = "android")]
+                if self.tabs.is_empty() {
+                    self.add_tab();
+                    self.save_session();
+                    self.request_redraw();
+                }
                 Ok(serde_json::json!({"closed": id}))
             }
             RcCommand::SetTabTitle {

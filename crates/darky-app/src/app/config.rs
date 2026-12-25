@@ -54,13 +54,20 @@ impl App {
     /// `reload-settings` command where periodic desktop polling is disabled).
     #[cfg(target_os = "android")]
     pub(crate) fn reload_config_from_disk(&mut self) -> bool {
-        let Some(raw) = app_config::load_config() else {
-            return false;
-        };
-        self.config = Config::from_json(&raw, &self.presets);
-        self.config_stamp = config_stamp();
-        self.apply_config();
-        true
+        let mut reloaded = false;
+        if let Some(raw) = app_config::load_config() {
+            self.config = Config::from_json(&raw, &self.presets);
+            self.config_stamp = config_stamp();
+            self.apply_config();
+            reloaded = true;
+        }
+        let keybar_exists = keybar_config_path().is_file();
+        self.keybar = load_keybar_layout();
+        self.ui.mobile_keybar_page = self.keybar.page_index(self.ui.mobile_keybar_page) as u8;
+        self.ui.keybar_scroll = 0.0;
+        self.reload_profiles();
+        self.request_redraw();
+        reloaded || keybar_exists || !self.profiles.is_empty()
     }
 
     pub(crate) fn blink_on(&self, now: Instant) -> bool {

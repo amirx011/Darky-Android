@@ -190,26 +190,44 @@ fn take_option(args: &[String]) -> (Vec<String>, Vec<String>) {
     let mut options = Vec::new();
     let mut positional = Vec::new();
     let mut iter = args.iter().peekable();
+    let mut end_of_options = false;
     while let Some(arg) = iter.next() {
+        if end_of_options {
+            positional.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            end_of_options = true;
+            continue;
+        }
         if let Some(rest) = arg.strip_prefix("--") {
-            if rest.contains('=') {
-                options.push(arg.clone());
-            } else if rest == "title"
-                || rest == "body"
-                || rest == "cwd"
-                || rest == "profile"
-                || rest == "match"
-                || rest == "tab"
-                || rest == "urgency"
-                || rest == "extent"
-                || rest == "latch"
-            {
-                let value = iter.next().cloned().unwrap_or_default();
-                options.push(format!("--{rest}={value}"));
-            } else if rest == "block" || rest == "wait" || rest == "hold" || rest == "yolo" {
+            let key = rest.split_once('=').map(|(k, _)| k).unwrap_or(rest);
+            let is_known_value_opt = matches!(
+                key,
+                "type"
+                    | "kind"
+                    | "title"
+                    | "body"
+                    | "cwd"
+                    | "profile"
+                    | "match"
+                    | "tab"
+                    | "urgency"
+                    | "extent"
+                    | "latch"
+            );
+            if is_known_value_opt {
+                if rest.contains('=') {
+                    options.push(arg.clone());
+                } else {
+                    let value = iter.next().cloned().unwrap_or_default();
+                    options.push(format!("--{rest}={value}"));
+                }
+            } else if matches!(rest, "block" | "wait" | "hold" | "yolo") {
                 options.push(arg.clone());
             } else {
-                options.push(arg.clone());
+                // Preserve `--flags` belonging to the launched argv or sent text.
+                positional.push(arg.clone());
             }
         } else {
             positional.push(arg.clone());
@@ -452,6 +470,33 @@ mod tests {
         );
         assert!(command_from_args(&words("nope")).is_err());
         assert!(command_from_args(&[]).is_err());
+    }
+
+    #[test]
+    fn cli_arguments_preserve_subcommand_flags_and_spaced_type() {
+        let launch = command_from_args(&words(
+            "launch --type split-right git log --oneline",
+        ))
+        .unwrap();
+        assert_eq!(
+            launch,
+            RcCommand::Launch {
+                kind: "split-right".into(),
+                cwd: None,
+                title: None,
+                profile: None,
+                argv: vec!["git".into(), "log".into(), "--oneline".into()],
+            }
+        );
+        let send = command_from_args(&words("send-text -- cargo test --workspace")).unwrap();
+        assert_eq!(
+            send,
+            RcCommand::SendText {
+                tab_id: None,
+                match_spec: None,
+                text: "cargo test --workspace".into(),
+            }
+        );
     }
 
     #[test]

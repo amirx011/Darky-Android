@@ -28,6 +28,7 @@ import android.provider.Settings;
 import android.text.InputType;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.PointerIcon;
 import android.view.View;
@@ -494,17 +495,22 @@ public class DarkyActivity extends NativeActivity {
 
     /** Called from Rust through JNI to open battery optimization settings. */
     public void openBatteryOptimizationSettings() {
-        try {
-            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-        } catch (RuntimeException err) {
-            try {
-                startActivity(new Intent(
-                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:" + getPackageName())));
-            } catch (RuntimeException ignored) {
-                // No settings activity available on this device.
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                } catch (RuntimeException err) {
+                    try {
+                        startActivity(new Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + getPackageName())));
+                    } catch (RuntimeException ignored) {
+                        // No settings activity available on this device.
+                    }
+                }
             }
-        }
+        });
     }
 
     private static String exitReasonName(int reason) {
@@ -1300,10 +1306,55 @@ public class DarkyActivity extends NativeActivity {
             return true;
         }
 
+        private static boolean isSpecialImeKey(int keyCode) {
+            return keyCode == KeyEvent.KEYCODE_ENTER
+                    || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+                    || keyCode == KeyEvent.KEYCODE_DEL
+                    || keyCode == KeyEvent.KEYCODE_FORWARD_DEL
+                    || keyCode == KeyEvent.KEYCODE_ESCAPE
+                    || keyCode == KeyEvent.KEYCODE_TAB
+                    || keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                    || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                    || keyCode == KeyEvent.KEYCODE_DPAD_UP
+                    || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                    || keyCode == KeyEvent.KEYCODE_MOVE_HOME
+                    || keyCode == KeyEvent.KEYCODE_MOVE_END
+                    || keyCode == KeyEvent.KEYCODE_PAGE_UP
+                    || keyCode == KeyEvent.KEYCODE_PAGE_DOWN
+                    || keyCode == KeyEvent.KEYCODE_INSERT
+                    || (keyCode >= KeyEvent.KEYCODE_F1 && keyCode <= KeyEvent.KEYCODE_F12);
+        }
+
         @Override
         public boolean sendKeyEvent(KeyEvent event) {
-            if (event != null && event.getAction() == KeyEvent.ACTION_DOWN) {
-                activity.notifyImeKey(event.getKeyCode(), event.getMetaState());
+            if (event == null) {
+                return true;
+            }
+            int action = event.getAction();
+            if (action == KeyEvent.ACTION_MULTIPLE) {
+                String chars = event.getCharacters();
+                if (chars != null && !chars.isEmpty()) {
+                    activity.notifyImePreedit("");
+                    activity.notifyImeCommit(chars);
+                }
+                return true;
+            }
+            if (action == KeyEvent.ACTION_DOWN) {
+                int keyCode = event.getKeyCode();
+                if (!isSpecialImeKey(keyCode)
+                        && !event.isCtrlPressed()
+                        && !event.isAltPressed()
+                        && !event.isMetaPressed()) {
+                    int codePoint = event.getUnicodeChar();
+                    if (codePoint > 0
+                            && (codePoint & KeyCharacterMap.COMBINING_ACCENT) == 0
+                            && !Character.isISOControl(codePoint)) {
+                        activity.notifyImePreedit("");
+                        activity.notifyImeCommit(new String(Character.toChars(codePoint)));
+                        return true;
+                    }
+                }
+                activity.notifyImeKey(keyCode, event.getMetaState());
             }
             return true;
         }

@@ -4,6 +4,7 @@ static HELPER_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static HELPER_RUNNING: AtomicBool = AtomicBool::new(false);
 static HELPER_THREADS: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 static HELPER_SOCKET_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static PACK_INSTALL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn url_allowed(url: &str) -> bool {
     if url.is_empty() || url.chars().any(|c| c.is_control()) {
@@ -378,6 +379,23 @@ pub(crate) fn dispatch_android_helper(args: &[String]) -> (i32, String, String) 
 }
 
 fn dispatch_install_pack(pack: &str, packages: &[&str]) -> (i32, String, String) {
+    if PACK_INSTALL_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return (
+            1,
+            String::new(),
+            "Darky helper: another package pack installation is already running\n".to_string(),
+        );
+    }
+    struct PackInstallGuard;
+    impl Drop for PackInstallGuard {
+        fn drop(&mut self) {
+            PACK_INSTALL_ACTIVE.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = PackInstallGuard;
     let fmt_output = |output: std::process::Output| -> (i32, String, String) {
         (
             output.status.code().unwrap_or(1),

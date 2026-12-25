@@ -267,7 +267,7 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
             throws FileNotFoundException {
         File root = guestHome(getContext());
         File file = resolveDocument(root, documentId);
-        if (!file.exists()) {
+        if (!pathExists(file)) {
             throw new FileNotFoundException("document does not exist");
         }
         String[] columns = projectionOr(projection, DEFAULT_DOCUMENT_PROJECTION);
@@ -497,7 +497,7 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
         }
         File root = guestHome(getContext());
         File file = resolveDocument(root, documentId);
-        if (!file.exists()) {
+        if (!pathExists(file)) {
             throw new FileNotFoundException("document does not exist");
         }
         File parent = file.getParentFile();

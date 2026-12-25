@@ -729,7 +729,12 @@ impl App {
             .unwrap_or(0);
         let name = format!("darky-export-{stamp}.{ext}");
         let path = if cfg!(target_os = "android") {
-            darky_core::pty::guest_to_host(&format!("/sdcard/Download/{name}"))
+            let dir = if darky_core::pty::android_storage_access() {
+                "/sdcard/Download"
+            } else {
+                "/root/Downloads"
+            };
+            darky_core::pty::guest_to_host(&format!("{dir}/{name}"))
         } else {
             let dir = std::env::var_os("HOME")
                 .map(std::path::PathBuf::from)

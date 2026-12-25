@@ -217,6 +217,192 @@ impl App {
         self.submit_terminal_input(&bytes);
     }
 
+    /// Route IME special keys (Backspace, Enter, Escape, arrows) to whichever
+    /// modal/overlay is currently open so soft-keyboard edits never leak into
+    /// the background shell.
+    #[cfg(target_os = "android")]
+    fn handle_overlay_ime_key(&mut self, code: u32, mods: u8) -> bool {
+        let shift = (mods & KITTY_MOD_SHIFT) != 0;
+        if self.ui.android_help {
+            if code == KITTY_KEY_ESCAPE {
+                self.ui.android_help = false;
+                self.request_redraw();
+            }
+            return true;
+        }
+        if self.ui.theme_menu_open || self.ui.starship_menu_open {
+            if code == KITTY_KEY_ESCAPE {
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                self.request_redraw();
+            }
+            return true;
+        }
+        if self.pending_paste.is_some() {
+            match code {
+                KITTY_KEY_ENTER => self.confirm_paste(),
+                KITTY_KEY_ESCAPE => self.cancel_paste(),
+                _ => {}
+            }
+            return true;
+        }
+        if self.pending_clipboard_read.is_some() {
+            match code {
+                KITTY_KEY_ENTER => self.confirm_clipboard_read(),
+                KITTY_KEY_ESCAPE => self.cancel_clipboard_read(),
+                _ => {}
+            }
+            return true;
+        }
+        if self.ui.tab_list_open {
+            match code {
+                KITTY_KEY_ESCAPE => {
+                    self.ui.tab_list_open = false;
+                    self.request_redraw();
+                }
+                KITTY_KEY_UP => {
+                    self.ui.tab_list_scroll = self.ui.tab_list_scroll.saturating_sub(1);
+                    self.request_redraw();
+                }
+                KITTY_KEY_DOWN => {
+                    let visible = self.ui.tab_list_visible.max(1);
+                    let max_scroll = self.tabs.len().saturating_sub(visible);
+                    self.ui.tab_list_scroll = (self.ui.tab_list_scroll + 1).min(max_scroll);
+                    self.request_redraw();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.hints_open {
+            match code {
+                KITTY_KEY_ESCAPE => self.close_hints(),
+                KITTY_KEY_ENTER => {
+                    if let Some(index) = self.hint_target_index() {
+                        if shift {
+                            self.copy_hint(index);
+                        } else {
+                            self.open_hint(index);
+                        }
+                    }
+                }
+                KITTY_KEY_BACKSPACE => {
+                    if self.hint_filter.pop().is_some() {
+                        self.refresh_hint_pick();
+                    }
+                    self.request_redraw();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.list_mode.is_some() {
+            match code {
+                KITTY_KEY_ESCAPE => self.close_list(),
+                KITTY_KEY_ENTER => {
+                    let index = self.list_selected;
+                    let copy = shift && self.list_mode == Some(ListMode::Unicode);
+                    self.activate_list_item_with(index, copy);
+                }
+                KITTY_KEY_BACKSPACE => {
+                    if self.list_query.pop().is_some() {
+                        self.list_selected = 0;
+                        self.refresh_list_entries();
+                    }
+                    self.request_redraw();
+                }
+                KITTY_KEY_UP => {
+                    let n = self.list_entries.len();
+                    self.list_selected = list_selection_step(self.list_selected, n, -1);
+                    self.request_redraw();
+                }
+                KITTY_KEY_DOWN => {
+                    let n = self.list_entries.len();
+                    self.list_selected = list_selection_step(self.list_selected, n, 1);
+                    self.request_redraw();
+                }
+                KITTY_KEY_PAGE_UP => {
+                    if !self.list_entries.is_empty() {
+                        self.list_selected = self.list_selected.saturating_sub(8);
+                    }
+                    self.request_redraw();
+                }
+                KITTY_KEY_PAGE_DOWN => {
+                    let n = self.list_entries.len();
+                    if n > 0 {
+                        self.list_selected = (self.list_selected + 8).min(n - 1);
+                    }
+                    self.request_redraw();
+                }
+                KITTY_KEY_HOME => {
+                    self.list_selected = 0;
+                    self.request_redraw();
+                }
+                KITTY_KEY_END => {
+                    self.list_selected = self.list_entries.len().saturating_sub(1);
+                    self.request_redraw();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.palette_open {
+            match code {
+                KITTY_KEY_ESCAPE => self.close_palette(),
+                KITTY_KEY_ENTER => {
+                    if self.palette_rename {
+                        let name = std::mem::take(&mut self.palette_query);
+                        self.close_palette();
+                        self.rename_active_tab(Some(&name));
+                    } else if let Some(cmd) =
+                        self.palette_filtered.get(self.palette_selected).copied()
+                    {
+                        self.close_palette();
+                        self.execute_palette(cmd.id);
+                    }
+                }
+                KITTY_KEY_BACKSPACE => {
+                    if self.palette_query.pop().is_some() {
+                        self.palette_selected = 0;
+                        self.refresh_palette();
+                    }
+                    self.request_redraw();
+                }
+                KITTY_KEY_UP => {
+                    let n = self.palette_filtered.len();
+                    if n > 0 {
+                        self.palette_selected = (self.palette_selected + n - 1) % n;
+                    }
+                    self.request_redraw();
+                }
+                KITTY_KEY_DOWN => {
+                    let n = self.palette_filtered.len();
+                    if n > 0 {
+                        self.palette_selected = (self.palette_selected + 1) % n;
+                    }
+                    self.request_redraw();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.search_open {
+            match code {
+                KITTY_KEY_ESCAPE => self.toggle_search(),
+                KITTY_KEY_ENTER => self.step_search(!shift),
+                KITTY_KEY_BACKSPACE => {
+                    if self.search_query.pop().is_some() {
+                        self.recompute_search();
+                    }
+                    self.request_redraw();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        false
+    }
+
     /// Queue-driven IME preedit (composing text) shown without sending it.
     #[cfg(target_os = "android")]
     pub(crate) fn handle_ime_preedit(&mut self, text: &str) {
@@ -232,6 +418,11 @@ impl App {
         let Some((code, text, meta_mods)) = ime_key_event(key_code, meta_state) else {
             return;
         };
+        let mods = self.mobile_key_mods() | meta_mods;
+        if self.handle_overlay_ime_key(code, mods) {
+            self.ui.preedit.clear();
+            return;
+        }
         self.emit_ime_key(code, text, meta_mods);
     }
 
@@ -241,6 +432,23 @@ impl App {
         let before = before.clamp(0, 128) as usize;
         let after = after.clamp(0, 128) as usize;
         if before == 0 && after == 0 {
+            return;
+        }
+        if self.ui.android_help
+            || self.ui.theme_menu_open
+            || self.ui.starship_menu_open
+            || self.pending_paste.is_some()
+            || self.pending_clipboard_read.is_some()
+            || self.ui.tab_list_open
+            || self.hints_open
+            || self.list_mode.is_some()
+            || self.palette_open
+            || self.search_open
+        {
+            self.ui.preedit.clear();
+            for _ in 0..before {
+                let _ = self.handle_overlay_ime_key(KITTY_KEY_BACKSPACE, 0);
+            }
             return;
         }
         let mods = self.mobile_key_mods();
@@ -274,6 +482,11 @@ impl App {
     /// IME action button (Done/Send/Go/Search) behaves like Enter in a shell.
     #[cfg(target_os = "android")]
     pub(crate) fn handle_ime_action(&mut self, _action_id: i32) {
+        let mods = self.mobile_key_mods();
+        if self.handle_overlay_ime_key(KITTY_KEY_ENTER, mods) {
+            self.ui.preedit.clear();
+            return;
+        }
         self.emit_ime_key(KITTY_KEY_ENTER, Some("\r".to_string()), 0);
     }
 
@@ -774,6 +987,12 @@ impl App {
         if self.ui.mobile_alt {
             effective_mods |= ModifiersState::ALT;
         }
+        if self.ui.mobile_shift {
+            effective_mods |= ModifiersState::SHIFT;
+        }
+        if self.ui.mobile_super {
+            effective_mods |= ModifiersState::META;
+        }
         let input = build_key_input(&event, effective_mods, kitty_active);
         let bytes = {
             let Some(tab) = self.tabs.get(self.active) else {
@@ -796,10 +1015,7 @@ impl App {
         if event.state.is_pressed() {
             self.last_input = Instant::now();
             if !modifier_only {
-                if self.ui.mobile_ctrl || self.ui.mobile_alt {
-                    self.ui.mobile_ctrl = false;
-                    self.ui.mobile_alt = false;
-                }
+                self.clear_mobile_key_mods();
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.selection = None;
                 }
@@ -874,39 +1090,45 @@ impl App {
         }
         // Soft keyboards usually deliver characters as key events, but some
         // (gesture typing, clipboard suggestions) send an IME commit instead.
-        // Honor the mobile Ctrl/Alt latches either way.
-        if self.ui.mobile_ctrl || self.ui.mobile_alt {
-            let mut mods = self.modifiers;
-            if self.ui.mobile_ctrl {
-                mods |= ModifiersState::CONTROL;
+        // Honor all mobile keybar latches (Ctrl/Alt/Shift/Super) and preserve
+        // sticky modifiers via `clear_mobile_key_mods`.
+        let mobile_mods = self.mobile_key_mods();
+        if mobile_mods != 0 {
+            let mut kitty_mods = mobile_mods;
+            if self.modifiers.shift_key() {
+                kitty_mods |= KITTY_MOD_SHIFT;
             }
-            if self.ui.mobile_alt {
-                mods |= ModifiersState::ALT;
+            if self.modifiers.alt_key() {
+                kitty_mods |= KITTY_MOD_ALT;
             }
-            self.ui.mobile_ctrl = false;
-            self.ui.mobile_alt = false;
+            if self.modifiers.control_key() {
+                kitty_mods |= KITTY_MOD_CTRL;
+            }
+            if self.modifiers.meta_key() {
+                kitty_mods |= KITTY_MOD_SUPER;
+            }
+            self.clear_mobile_key_mods();
             let mut chars = text.chars();
             let mut bytes = Vec::new();
             if let Some(first) = chars.next() {
-                let mut kitty_mods = 0u8;
-                if mods.shift_key() {
-                    kitty_mods |= KITTY_MOD_SHIFT;
-                }
-                if mods.alt_key() {
-                    kitty_mods |= KITTY_MOD_ALT;
-                }
-                if mods.control_key() {
-                    kitty_mods |= KITTY_MOD_CTRL;
-                }
-                if mods.meta_key() {
-                    kitty_mods |= KITTY_MOD_SUPER;
-                }
                 let lower = first.to_lowercase().next().unwrap_or(first);
+                let shift_only = (kitty_mods & KITTY_MOD_SHIFT) != 0
+                    && (kitty_mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT | KITTY_MOD_SUPER)) == 0;
+                let shifted_char = if (kitty_mods & KITTY_MOD_SHIFT) != 0 {
+                    first.to_uppercase().next().filter(|&up| up != lower)
+                } else {
+                    None
+                };
+                let emitted_text = if shift_only {
+                    first.to_uppercase().to_string()
+                } else {
+                    first.to_string()
+                };
                 let input = KeyInput {
                     code: lower as u32,
-                    shifted: None,
+                    shifted: shifted_char.map(|ch| ch as u32),
                     base_layout: None,
-                    text: Some(first.to_string()),
+                    text: Some(emitted_text),
                     mods: kitty_mods,
                     event_type: KeyEventType::Press,
                     keypad: false,
@@ -918,7 +1140,7 @@ impl App {
                     .unwrap_or_default();
                 if !encoded.is_empty() {
                     bytes.extend_from_slice(&encoded);
-                } else if mods.alt_key() {
+                } else if (kitty_mods & KITTY_MOD_ALT) != 0 {
                     bytes.push(0x1b);
                 }
             }
