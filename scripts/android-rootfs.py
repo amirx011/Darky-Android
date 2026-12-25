@@ -110,12 +110,14 @@ DEV_PACK = load_pack("dev")
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 _DEFAULT_CACHE = pathlib.Path.home() / ".cache" / "darky" / "android"
 
-APT_SOURCES = f"""Types: deb
+APT_SOURCES_MAIN = f"""Types: deb
 URIs: {DEBIAN_ARCHIVE}
 Suites: {DEBIAN_CODENAME} {DEBIAN_CODENAME}-updates
 Components: main
 Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
+"""
 
+APT_SOURCES = APT_SOURCES_MAIN + f"""
 Types: deb
 URIs: {DEBIAN_SECURITY_ARCHIVE}
 Suites: {DEBIAN_CODENAME}-security
@@ -842,37 +844,47 @@ def prepare_base_packages(
         (tree / rel).mkdir(parents=True, exist_ok=True)
     os.chmod(tree / "tmp", 0o1777)
     os.chmod(tree / "var/tmp", 0o1777)
-    update_attempts = 6
-    for attempt in range(1, update_attempts + 1):
-        try:
-            # CI builders can have their clock far enough ahead of the mirror
-            # that Debian's short-lived InRelease Valid-Until looks expired.
-            # Force by-hash index paths too so a mid-sync mirror cannot serve
-            # a mismatched Packages file. The archive signature is still
-            # verified against the keyring; only freshness is skipped.
-            run_rootfs_command(
-                proot,
-                tree,
-                qemu,
-                [
-                    "/usr/bin/apt-get",
-                    "-o",
-                    "Acquire::Check-Valid-Until=false",
-                    "-o",
-                    "Acquire::By-Hash=force",
-                    "update",
-                ],
-            )
-            break
-        except subprocess.CalledProcessError:
-            if attempt == update_attempts:
-                raise
-            delay = min(5 * attempt, 25)
-            log(
-                "retrying apt-get update after transient failure in "
-                f"{delay}s (attempt {attempt}/{update_attempts})"
-            )
-            time.sleep(delay)
+    def apt_update(attempts: int) -> None:
+        last_error: subprocess.CalledProcessError | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                # CI builders can have their clock far enough ahead of the
+                # mirror that Debian's short-lived InRelease Valid-Until looks
+                # expired. The archive signature is still verified against
+                # the keyring; only the freshness check is skipped.
+                run_rootfs_command(
+                    proot,
+                    tree,
+                    qemu,
+                    [
+                        "/usr/bin/apt-get",
+                        "-o",
+                        "Acquire::Check-Valid-Until=false",
+                        "update",
+                    ],
+                )
+                return
+            except subprocess.CalledProcessError as err:
+                last_error = err
+                if attempt < attempts:
+                    delay = min(5 * attempt, 25)
+                    log(
+                        "retrying apt-get update after transient failure in "
+                        f"{delay}s (attempt {attempt}/{attempts})"
+                    )
+                    time.sleep(delay)
+        assert last_error is not None
+        raise last_error
+
+    try:
+        apt_update(6)
+    except subprocess.CalledProcessError:
+        # A security mirror can briefly publish a new InRelease before its
+        # Packages index finishes syncing. Fall back to the main suites so
+        # staging remains reliable; the guest keeps the full sources list.
+        log("security mirror index is out of sync; retrying with main suites only")
+        write_file(tree / "etc/apt/sources.list.d/debian.sources", APT_SOURCES_MAIN)
+        apt_update(4)
     attempts = 8
     for attempt in range(1, attempts + 1):
         try:
@@ -928,6 +940,7 @@ def prepare_base_packages(
                         "done; dpkg --configure -a >/dev/null 2>&1 || true",
                     ],
                 )
+    write_file(tree / "etc/apt/sources.list.d/debian.sources", APT_SOURCES)
     for rel in ("var/lib/apt/lists", "var/cache/apt", "tmp"):
         clear_directory(tree / rel)
     (tree / "var/cache/apt/archives/partial").mkdir(parents=True, exist_ok=True)
