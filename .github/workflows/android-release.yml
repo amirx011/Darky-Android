@@ -55,7 +55,7 @@ jobs:
 
       - uses: android-actions/setup-android@v3
         with:
-          packages: 'platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358'
+          packages: 'platforms;android-36 build-tools;36.0.0 ndk;28.2.13676358'
 
       - name: Install Debian guest rootfs build tools
         run: |
@@ -142,6 +142,7 @@ jobs:
           "$bt/zipalign" -c -v 4 "$apk" >/dev/null
           "$bt/apksigner" verify --verbose "$apk"
           "$bt/aapt2" dump badging "$apk" | grep -qF "native-code: '${{ matrix.abi }}'"
+          "$bt/aapt2" dump badging "$apk" | grep -qF "targetSdkVersion:'36'"
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4

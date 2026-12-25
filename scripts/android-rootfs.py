@@ -845,7 +845,21 @@ def prepare_base_packages(
     update_attempts = 6
     for attempt in range(1, update_attempts + 1):
         try:
-            run_rootfs_command(proot, tree, qemu, ["/usr/bin/apt-get", "update"])
+            # CI builders can have their clock far enough ahead of the mirror
+            # that Debian's short-lived InRelease Valid-Until looks expired.
+            # The archive signature is still verified against the keyring;
+            # only the freshness check is skipped for staging.
+            run_rootfs_command(
+                proot,
+                tree,
+                qemu,
+                [
+                    "/usr/bin/apt-get",
+                    "-o",
+                    "Acquire::Check-Valid-Until=false",
+                    "update",
+                ],
+            )
             break
         except subprocess.CalledProcessError:
             if attempt == update_attempts:
