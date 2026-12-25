@@ -158,33 +158,69 @@ jobs:
             --device pixel_5 \
             --force
           "$emulator" -avd darky-smoke \
-            -no-window -no-audio -no-boot-anim -no-snapshot \
-            -gpu swiftshader_indirect \
+            -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
+            -gpu swangle \
             -camera-back none -camera-front none \
             -memory 2048 > emulator.log 2>&1 &
           emulator_pid=$!
+          dump_diagnostics() {
+            echo "----- adb devices -----"
+            "$adb" devices || true
+            echo "----- emulator.log (tail) -----"
+            tail -n 120 emulator.log || true
+          }
           cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              dump_diagnostics
+            fi
             "$adb" emu kill >/dev/null 2>&1 || true
             kill "$emulator_pid" >/dev/null 2>&1 || true
+            for _ in 1 2 3 4 5; do
+              kill -0 "$emulator_pid" 2>/dev/null || break
+              sleep 1
+            done
+            kill -9 "$emulator_pid" >/dev/null 2>&1 || true
+            wait "$emulator_pid" 2>/dev/null || true
+            exit "$status"
           }
           trap cleanup EXIT
-          "$adb" wait-for-device
-          boot_deadline=$((SECONDS + 300))
-          until [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
-            if [ "$SECONDS" -ge "$boot_deadline" ]; then
-              echo "emulator did not finish booting" >&2
-              tail -n 100 emulator.log >&2 || true
+          echo "waiting for emulator to appear in adb"
+          device_deadline=$((SECONDS + 180))
+          until "$adb" devices | grep -qE '^emulator-[0-9]+[[:space:]]+device'; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo "emulator exited before registering with adb" >&2
+              exit 1
+            fi
+            if [ "$SECONDS" -ge "$device_deadline" ]; then
+              echo "timed out waiting for emulator in adb" >&2
               exit 1
             fi
             sleep 2
           done
+          echo "emulator registered with adb"
+          boot_deadline=$((SECONDS + 420))
+          until [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo "emulator exited while booting" >&2
+              exit 1
+            fi
+            if [ "$SECONDS" -ge "$boot_deadline" ]; then
+              echo "emulator did not finish booting" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "emulator boot completed"
           "$adb" shell input keyevent 82
           "$adb" shell settings put global window_animation_scale 0
           "$adb" shell settings put global transition_animation_scale 0
           "$adb" shell settings put global animator_duration_scale 0
-          "$adb" install -r build/darky-x86_64-debug.apk
+          echo "installing APK"
+          timeout 300 "$adb" install -r build/darky-x86_64-debug.apk
           "$adb" logcat -c
-          "$adb" shell am start -W -n dev.darky.darky/.DarkyActivity
+          echo "starting DarkyActivity"
+          timeout 120 "$adb" shell am start -W -n dev.darky.darky/.DarkyActivity
           # Wait for GPU initialization (Vulkan or GLES fallback) and for the
           # bundled Debian guest extraction to reach the ready state.
           deadline=$((SECONDS + 360))
