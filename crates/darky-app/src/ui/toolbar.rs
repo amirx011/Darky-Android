@@ -319,9 +319,10 @@ impl<'a> FrameBuilder<'a> {
             } else {
                 self.colors.muted
             };
-            let cx = search_rect.center_x() - 1.5 * s;
-            let cy = search_rect.center_y() - 1.5 * s;
-            let radius = 4.6 * s;
+            let cx = search_rect.center_x() - 1.4 * s;
+            let cy = search_rect.center_y() - 1.4 * s;
+            let radius = 4.7 * s;
+            let stroke = 2.2 * s;
             self.bordered(
                 cx - radius,
                 cy - radius,
@@ -329,15 +330,24 @@ impl<'a> FrameBuilder<'a> {
                 radius * 2.0,
                 radius,
                 [0.0, 0.0, 0.0, 0.0],
-                1.7 * s,
+                stroke,
+                color,
+            );
+            // Small glint inside the lens for a bolder, rounded magnifier.
+            self.line(
+                cx - radius * 0.42,
+                cy - radius * 0.05,
+                cx - radius * 0.05,
+                cy - radius * 0.42,
+                1.5 * s,
                 color,
             );
             self.line(
-                cx + radius * 0.72,
-                cy + radius * 0.72,
-                cx + radius * 1.75 + 1.6 * s,
-                cy + radius * 1.75 + 1.6 * s,
-                1.7 * s,
+                cx + radius * 0.74,
+                cy + radius * 0.74,
+                cx + radius * 1.62 + 1.0 * s,
+                cy + radius * 1.62 + 1.0 * s,
+                2.6 * s,
                 color,
             );
             self.register(search_rect, HitAction::SearchToggle, None);
