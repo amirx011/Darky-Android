@@ -141,6 +141,8 @@ jobs:
           sdk="${ANDROID_HOME:-$HOME/Android/Sdk}"
           export ANDROID_HOME="$sdk"
           export ANDROID_SDK_ROOT="$sdk"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           adb="$sdk/platform-tools/adb"
           emulator="$sdk/emulator/emulator"
           avdmanager="$(find "$sdk/cmdline-tools" -path '*/bin/avdmanager' -type f | sort -V | tail -n1)"
@@ -157,6 +159,7 @@ jobs:
             -k "system-images;android-35;google_apis;x86_64" \
             --device pixel_5 \
             --force
+          ls -la "$ANDROID_AVD_HOME"
           "$emulator" -avd darky-smoke \
             -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
             -gpu swangle \
