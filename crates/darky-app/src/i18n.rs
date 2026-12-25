@@ -149,6 +149,22 @@ pub struct Msg {
     pub font_size: &'static str,
     pub line_height: &'static str,
     pub padding: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub shell: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub shell_hint: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub shell_bash: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub shell_zsh: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub shell_fish: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub shell_set: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub shell_installing: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub shell_install_failed: &'static str,
     pub starship: &'static str,
     pub starship_hint: &'static str,
     pub starship_saved: &'static str,
@@ -282,6 +298,14 @@ static EN: Msg = Msg {
     font_size: "Font size",
     line_height: "Line height",
     padding: "Padding",
+    shell: "Shell",
+    shell_hint: "New tabs use the selected shell; Zsh/Fish install on demand inside Linux",
+    shell_bash: "Bash",
+    shell_zsh: "Zsh",
+    shell_fish: "Fish",
+    shell_set: "Shell set to {}. Open a new tab to use it.",
+    shell_installing: "Installing shell inside Linux…",
+    shell_install_failed: "Could not install shell: ",
     starship: "Starship theme",
     starship_hint: "Applies the palette and enables Starship in your shell",
     starship_saved: "Starship theme set to {}. Open a new tab to see it.",
@@ -415,6 +439,14 @@ static FA: Msg = Msg {
     font_size: "اندازهٔ فونت",
     line_height: "ارتفاع خط",
     padding: "حاشیهٔ داخلی",
+    shell: "شل",
+    shell_hint: "تب‌های جدید با شل انتخاب‌شده باز می‌شوند؛ Zsh/Fish هنگام انتخاب داخل لینوکس نصب می‌شوند",
+    shell_bash: "Bash",
+    shell_zsh: "Zsh",
+    shell_fish: "Fish",
+    shell_set: "شل روی {} تنظیم شد. برای استفاده، تب جدید باز کنید.",
+    shell_installing: "در حال نصب شل داخل لینوکس…",
+    shell_install_failed: "نصب شل ممکن نشد: ",
     starship: "تم Starship",
     starship_hint: "پالت اعمال و Starship در شل فعال می‌شود",
     starship_saved: "تم Starship روی {} تنظیم شد. برای دیدن آن تب جدید باز کنید.",

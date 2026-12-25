@@ -579,6 +579,73 @@ impl<'a> FrameBuilder<'a> {
         );
         *y += card_h + gap;
 
+        // ── Shell (Android guest) ────────────────────
+        #[cfg(target_os = "android")]
+        {
+            let shell_notice = if self.ui.shell_installing {
+                Some((msg.shell_installing.to_string(), false))
+            } else {
+                self.ui.shell_notice.clone()
+            };
+            let notice_h = if shell_notice.is_some() {
+                6.0 * s + hint_h
+            } else {
+                0.0
+            };
+            let card_h =
+                pad_y * 2.0 + title_h + 10.0 * s + select_h + 8.0 * s + hint_h + notice_h;
+            let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
+            let tx = if rtl { card.x + card.w } else { card.x };
+            let mut cy = card.y;
+            self.card_heading(tx, cy, rtl, msg.shell, title_size, clip);
+            cy += title_h + 10.0 * s;
+            let current_shell =
+                crate::integrations::shell_id_from_path(&self.config.shell).unwrap_or("bash");
+            let shell_options = [
+                (
+                    msg.shell_bash,
+                    current_shell == "bash",
+                    HitAction::ShellPick("bash".to_string()),
+                ),
+                (
+                    msg.shell_zsh,
+                    current_shell == "zsh",
+                    HitAction::ShellPick("zsh".to_string()),
+                ),
+                (
+                    msg.shell_fish,
+                    current_shell == "fish",
+                    HitAction::ShellPick("fish".to_string()),
+                ),
+            ];
+            self.segmented(card.x, cy, card.w, select_h, rtl, &shell_options, clip);
+            cy += select_h + 8.0 * s;
+            self.card_hint(tx, cy, card.w, rtl, msg.shell_hint, small_size, clip);
+            cy += hint_h;
+            if let Some((text, is_error)) = shell_notice {
+                cy += 6.0 * s;
+                let color = if is_error {
+                    [0.95, 0.5, 0.5, 1.0]
+                } else {
+                    col(accent, 1.0)
+                };
+                let shown = self.elide(&text, FontFamily::Ui, small_size, card.w);
+                let tw = self.measure_w(&shown, FontFamily::Ui, small_size);
+                let nx = if rtl { card.x + card.w - tw } else { card.x };
+                self.text(
+                    nx,
+                    cy,
+                    small_size,
+                    color,
+                    FontFamily::Ui,
+                    &shown,
+                    false,
+                    Some(clip.tuple()),
+                );
+            }
+            *y += card_h + gap;
+        }
+
         // ── Starship theme ───────────────────────────
         let notice = self.ui.settings_notice.clone();
         let notice_h = if notice.is_some() {

@@ -295,6 +295,7 @@ impl ApplicationHandler for App {
             self.notification_clicked(&id);
         }
         self.poll_starship_install();
+        self.poll_shell_install();
         #[cfg(target_os = "android")]
         {
             self.poll_android_shared_files();
@@ -532,6 +533,7 @@ impl ApplicationHandler for App {
         self.poll_zmodem_pick();
         self.finish_zmodem_if_done();
         self.poll_starship_install();
+        self.poll_shell_install();
         #[cfg(target_os = "android")]
         {
             self.poll_android_shared_files();

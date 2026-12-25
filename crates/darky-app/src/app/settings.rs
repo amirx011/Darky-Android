@@ -44,6 +44,7 @@ impl App {
         self.ui.android_help = false;
         self.ui.settings_scroll = 0.0;
         self.ui.settings_notice = None;
+        self.ui.shell_notice = None;
         self.ui.drag_slider = None;
         self.request_redraw();
     }
@@ -55,6 +56,7 @@ impl App {
         self.ui.android_help = false;
         self.ui.settings_scroll = 0.0;
         self.ui.settings_notice = None;
+        self.ui.shell_notice = None;
         self.ui.drag_slider = None;
         self.request_redraw();
     }
@@ -138,6 +140,87 @@ impl App {
             Err(err) => {
                 self.ui.settings_notice =
                     Some((format!("{}{err}", msg.starship_install_failed), true));
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn shell_label(msg: &i18n::Msg, id: &str) -> &'static str {
+        match id {
+            "zsh" => msg.shell_zsh,
+            "fish" => msg.shell_fish,
+            _ => msg.shell_bash,
+        }
+    }
+
+    fn apply_guest_shell_choice(&mut self, id: &str) {
+        let msg = messages(self.lang);
+        let label = Self::shell_label(&msg, id);
+        self.config.shell = id.to_string();
+        let mut notice = (fmt_arg(msg.shell_set, label), false);
+        #[cfg(target_os = "android")]
+        {
+            darky_core::pty::set_android_guest_shell(Some(id));
+            if integrations::find_starship().is_some() {
+                if let Err(err) = integrations::enable_starship_prompt(&self.config.shell) {
+                    notice = (format!("{}{err}", msg.starship_init_failed), true);
+                }
+            }
+        }
+        self.ui.shell_notice = Some(notice);
+        self.apply_config();
+        self.schedule_save();
+        self.request_redraw();
+    }
+
+    pub(crate) fn select_shell(&mut self, id: &str) {
+        #[cfg(target_os = "android")]
+        {
+            let msg = messages(self.lang);
+            if !integrations::SHELL_IDS.contains(&id) {
+                return;
+            }
+            if darky_core::pty::android_guest_shell(id).is_some() {
+                self.apply_guest_shell_choice(id);
+                return;
+            }
+            if self.ui.shell_installing {
+                return;
+            }
+            self.ui.shell_installing = true;
+            self.ui.shell_notice = Some((msg.shell_installing.to_string(), false));
+            let slot = Arc::clone(&self.shell_install_slot);
+            let proxy = self.proxy.clone();
+            let target = id.to_string();
+            std::thread::spawn(move || {
+                let outcome = integrations::install_guest_shell(&target).map(|_| ());
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some((target, outcome));
+                }
+                proxy.wake_up();
+            });
+            self.request_redraw();
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = id;
+    }
+
+    pub(crate) fn poll_shell_install(&mut self) {
+        let result = self
+            .shell_install_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let Some((id, outcome)) = result else {
+            return;
+        };
+        self.ui.shell_installing = false;
+        let msg = messages(self.lang);
+        match outcome {
+            Ok(_) => self.apply_guest_shell_choice(&id),
+            Err(err) => {
+                self.ui.shell_notice =
+                    Some((format!("{}{err}", msg.shell_install_failed), true));
             }
         }
         self.request_redraw();
@@ -529,6 +612,7 @@ impl App {
                     self.schedule_save();
                 }
             }
+            HitAction::ShellPick(id) => self.select_shell(&id),
             HitAction::StarshipPick(palette) => {
                 self.ui.starship_menu_open = false;
                 self.pick_starship_theme(&palette);

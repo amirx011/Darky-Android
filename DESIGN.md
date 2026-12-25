@@ -427,20 +427,22 @@ avoiding process exit on EventLoop build failure, and clears the global
 The settings card is an edge panel over the terminal with two compact tabs
 that apply live and persist atomically: Appearance (Light, Dark, Follow system
 modes, twelve colour tables from six families, and reset defaults) and
-Terminal (typography sliders, Starship palette, and on Android essential rootfs
-actions: grant storage access, backup/restore and two-step reset). Other
+Terminal (typography sliders, Starship palette, and on Android a Bash/Zsh/Fish
+shell selector plus essential rootfs actions: grant storage access,
+backup/restore and two-step reset). Other
 terminal options remain in `config.json` and the guest helper commands. On
 Android the font-family selector is hidden (bundled faces are used) and the
 command palette contains 49 actions on desktop; Android filters out only the
 desktop `font_next` (next font family) action.
 
-Supported shell IDs are `bash` and `zsh`; shell lookup checks `/usr/bin` and
-`/bin` inside the guest and stores the chosen path in
+Supported shell IDs are `bash`, `zsh` and `fish`; shell lookup checks `/usr/bin`
+and `/bin` inside the guest and stores the chosen path in
 `~/.config/darky/shell` (the guest integration symlink/config). Shell package
 installs run inside the guest with `apt-get update` once per app process and
 `DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends`
-(no host `pkexec`/`sudo`). Starship init lines support both bash
-(`.bashrc`) and zsh (`.zshrc`), with PATH setup and idempotent insertion. Zsh
+(no host `pkexec`/`sudo`). Starship init lines support bash (`.bashrc`), zsh
+(`.zshrc`) and fish (`~/.config/fish/config.fish`), with shell-appropriate
+PATH setup and idempotent insertion. Zsh
 integration uses `autoload -Uz add-zsh-hook` for `precmd`/`preexec` OSC 7/133
 markers and the generated `/etc/zsh/zshrc` loop is `(N)` nullglob-safe, so
 apt/dpkg-installed hooks and user zshrc content are preserved.

@@ -217,6 +217,7 @@ struct PtyQueue {
 
 type PtyQueueRef = Arc<PtyQueue>;
 type StarshipInstallSlot = Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>;
+type ShellInstallSlot = Arc<Mutex<Option<(String, Result<(), String>)>>>;
 
 /// Hold duration before a stationary finger turns into text selection.
 const TOUCH_LONG_PRESS: Duration = Duration::from_millis(450);
@@ -324,6 +325,7 @@ struct App {
     pty_queues: BTreeMap<usize, PtyQueueRef>,
     starship_install_slot: StarshipInstallSlot,
     starship_installing: bool,
+    shell_install_slot: ShellInstallSlot,
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: usize,
@@ -645,6 +647,7 @@ impl App {
             pty_queues: BTreeMap::new(),
             starship_install_slot: Arc::new(Mutex::new(None)),
             starship_installing: false,
+            shell_install_slot: Arc::new(Mutex::new(None)),
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 0,

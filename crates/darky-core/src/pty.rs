@@ -237,6 +237,15 @@ fn guest_shell_path(value: &str) -> Option<String> {
         .find(|guest| guest_shell_exists(guest))
 }
 
+/// Resolve a shell path or name inside the Android guest rootfs. Returns
+/// `None` on desktop or when the guest executable is missing.
+pub fn android_guest_shell(value: &str) -> Option<String> {
+    if !android_guest_active() {
+        return None;
+    }
+    guest_shell_path(value)
+}
+
 fn android_guest_shell_from_link() -> Option<String> {
     let home = android_guest_host_home()?;
     let target = std::fs::read_link(home.join(".config/darky/shell")).ok()?;

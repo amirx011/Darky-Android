@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const STARSHIP_TEMPLATE: &str = include_str!("../../../legacy/starship.toml");
 pub const FASTFETCH_CONFIG: &str = include_str!("../../../legacy/fastfetch.jsonc");
 
-pub const SHELL_IDS: [&str; 2] = ["bash", "zsh"];
+pub const SHELL_IDS: [&str; 3] = ["bash", "zsh", "fish"];
 
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -240,6 +240,7 @@ pub fn shell_rc_path(home: &Path, shell_id: &str) -> Option<PathBuf> {
     match shell_id {
         "bash" => Some(home.join(".bashrc")),
         "zsh" => Some(home.join(".zshrc")),
+        "fish" => Some(home.join(".config/fish/config.fish")),
         _ => None,
     }
 }
@@ -261,7 +262,8 @@ fn has_local_bin_path(text: &str) -> bool {
             let lower = line.to_ascii_lowercase();
             let sets_path = lower.starts_with("export path=")
                 || lower.starts_with("path=")
-                || lower.starts_with("typeset -x path=");
+                || lower.starts_with("typeset -x path=")
+                || lower.starts_with("fish_add_path");
             sets_path
                 && (line.contains("$HOME/.local/bin")
                     || line.contains("${HOME}/.local/bin")
@@ -273,6 +275,7 @@ pub fn starship_init_line(shell_id: &str) -> Option<&'static str> {
     match shell_id {
         "bash" => Some("eval \"$(starship init bash)\"  # Darky"),
         "zsh" => Some("eval \"$(starship init zsh)\"  # Darky"),
+        "fish" => Some("starship init fish | source  # Darky"),
         _ => None,
     }
 }
@@ -293,7 +296,11 @@ pub fn ensure_starship_init(rc: &Path, shell_id: &str) -> Result<bool, String> {
     let existing = fs::read_to_string(rc).unwrap_or_default();
     let mut next = existing.clone();
     if !has_local_bin_path(&next) {
-        append_rc_line(&mut next, "export PATH=\"$HOME/.local/bin:$PATH\"  # Darky");
+        let path_line = match shell_id {
+            "fish" => "fish_add_path --global $HOME/.local/bin  # Darky",
+            _ => "export PATH=\"$HOME/.local/bin:$PATH\"  # Darky",
+        };
+        append_rc_line(&mut next, path_line);
     }
     if !has_active_line(&next, "starship init") {
         append_rc_line(&mut next, init);
@@ -360,7 +367,7 @@ fn android_guest_default_shell() -> Option<PathBuf> {
             }
         }
     }
-    for name in ["bash", "zsh", "sh"] {
+    for name in ["bash", "zsh", "fish", "sh"] {
         for guest in [
             format!("{}/bin/{name}", darky_core::pty::GUEST_PREFIX),
             format!("/bin/{name}"),
@@ -738,6 +745,10 @@ fn install_starship_android_guest(home: &Path) -> Result<PathBuf, String> {
 
 // ─── Shell installation ─────────────────────────────────────────────
 
+#[cfg(target_os = "android")]
+static SHELL_APT_UPDATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn short_error(output: &std::process::Output) -> String {
     let text = if output.stderr.is_empty() {
         String::from_utf8_lossy(&output.stdout).into_owned()
@@ -758,6 +769,50 @@ fn short_error(output: &std::process::Output) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// Install a supported shell inside the Android guest when it is missing.
+/// Uses the guest's apt with noninteractive frontend; returns the resolved
+/// guest path on success.
+#[cfg(target_os = "android")]
+pub fn install_guest_shell(id: &str) -> Result<String, String> {
+    let package = match id {
+        "bash" => "bash",
+        "zsh" => "zsh",
+        "fish" => "fish",
+        _ => return Err(format!("unsupported shell: {id}")),
+    };
+    if let Some(path) = darky_core::pty::android_guest_shell(id) {
+        return Ok(path);
+    }
+    if !SHELL_APT_UPDATED.load(std::sync::atomic::Ordering::Acquire) {
+        let update = crate::android::run_guest_package_command(&["/usr/bin/apt-get", "update"])?;
+        if !update.status.success() {
+            return Err(format!("apt-get update failed: {}", short_error(&update)));
+        }
+        SHELL_APT_UPDATED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let install = crate::android::run_guest_package_command(&[
+        "/usr/bin/apt-get",
+        "install",
+        "--yes",
+        "--no-install-recommends",
+        package,
+    ])?;
+    if !install.status.success() {
+        return Err(format!(
+            "apt-get install {package} failed: {}",
+            short_error(&install)
+        ));
+    }
+    darky_core::pty::android_guest_shell(id)
+        .ok_or_else(|| format!("{package} was installed but no executable was found"))
+}
+
+#[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
+pub fn install_guest_shell(_id: &str) -> Result<String, String> {
+    Err("guest shell installation is only available on Android".to_string())
 }
 
 #[cfg(test)]
@@ -871,11 +926,15 @@ mod tests {
         let home = Path::new("/tmp/example-home");
         assert_eq!(shell_rc_path(home, "bash"), Some(home.join(".bashrc")));
         assert_eq!(shell_rc_path(home, "zsh"), Some(home.join(".zshrc")));
-        assert_eq!(shell_rc_path(home, "fish"), None);
+        assert_eq!(
+            shell_rc_path(home, "fish"),
+            Some(home.join(".config/fish/config.fish"))
+        );
         assert_eq!(shell_rc_path(home, "sh"), None);
         assert_eq!(shell_id_from_path("/usr/bin/bash"), Some("bash"));
         assert_eq!(shell_id_from_path("/usr/bin/zsh"), Some("zsh"));
-        assert_eq!(shell_id_from_path("fish"), None);
+        assert_eq!(shell_id_from_path("/usr/bin/fish"), Some("fish"));
+        assert_eq!(shell_id_from_path("fish"), Some("fish"));
         assert_eq!(shell_id_from_path(""), None);
         assert_eq!(shell_id_from_path("/bin/tcsh"), None);
         assert_eq!(
@@ -886,7 +945,10 @@ mod tests {
             starship_init_line("zsh"),
             Some("eval \"$(starship init zsh)\"  # Darky")
         );
-        assert_eq!(starship_init_line("fish"), None);
+        assert_eq!(
+            starship_init_line("fish"),
+            Some("starship init fish | source  # Darky")
+        );
         assert_eq!(starship_init_line("tcsh"), None);
     }
 
@@ -907,7 +969,12 @@ mod tests {
         let zsh_text = fs::read_to_string(&zshrc).unwrap();
         assert!(zsh_text.contains("eval \"$(starship init zsh)\"  # Darky"));
         assert!(!ensure_starship_init(&zshrc, "zsh").unwrap());
-        assert!(ensure_starship_init(&dir.join(".config/fish/config.fish"), "fish").is_err());
+        let fish_config = dir.join(".config/fish/config.fish");
+        assert!(ensure_starship_init(&fish_config, "fish").unwrap());
+        let fish_text = fs::read_to_string(&fish_config).unwrap();
+        assert!(fish_text.contains("fish_add_path --global $HOME/.local/bin  # Darky"));
+        assert!(fish_text.contains("starship init fish | source  # Darky"));
+        assert!(!ensure_starship_init(&fish_config, "fish").unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -932,7 +999,11 @@ mod tests {
         assert!(fs::read_to_string(dir.join(".zshrc"))
             .unwrap()
             .contains("starship init zsh"));
-        assert!(enable_starship_for_shells("/usr/bin/fish", None, &dir).is_err());
+        let fish_changed = enable_starship_for_shells("/usr/bin/fish", None, &dir).unwrap();
+        assert_eq!(fish_changed.len(), 1);
+        assert!(fs::read_to_string(dir.join(".config/fish/config.fish"))
+            .unwrap()
+            .contains("starship init fish | source"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -405,6 +405,8 @@ pub enum HitAction {
     Theme(String),
     ThemeMenuToggle,
     Mode(String),
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    ShellPick(String),
     StarshipPick(String),
     StarshipMenuToggle,
     Slider(SliderKind),
@@ -528,6 +530,10 @@ pub struct UiState {
     pub starship_menu_open: bool,
     /// Small status line at the bottom of the settings body: (text, is_error).
     pub settings_notice: Option<(String, bool)>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub shell_notice: Option<(String, bool)>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub shell_installing: bool,
     pub android_help: bool,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_reset_confirm: bool,
