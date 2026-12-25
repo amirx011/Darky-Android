@@ -1267,32 +1267,77 @@ public class DarkyActivity extends NativeActivity {
     /** Bridges Android IME edits directly to the Rust terminal input queue. */
     private static final class DarkyInputConnection extends BaseInputConnection {
         private final DarkyActivity activity;
+        /** Current composing (preedit) text, not yet sent to the terminal. */
+        private String composing = "";
 
         DarkyInputConnection(DarkyActivity activity, View targetView) {
             super(targetView, false);
             this.activity = activity;
         }
 
+        private void flushComposing() {
+            if (composing.isEmpty()) {
+                return;
+            }
+            String text = composing;
+            composing = "";
+            activity.notifyImePreedit("");
+            activity.notifyImeCommit(text);
+        }
+
+        private void commitReplacingComposing(String text) {
+            composing = "";
+            activity.notifyImePreedit("");
+            if (text != null && !text.isEmpty()) {
+                activity.notifyImeCommit(text);
+            }
+        }
+
+        private int trimComposingChars(int count) {
+            if (count <= 0 || composing.isEmpty()) {
+                return count;
+            }
+            int start = Math.max(0, composing.length() - count);
+            int removed = composing.length() - start;
+            composing = composing.substring(0, start);
+            activity.notifyImePreedit(composing);
+            return count - removed;
+        }
+
+        private int trimComposingCodePoints(int count) {
+            if (count <= 0 || composing.isEmpty()) {
+                return count;
+            }
+            int end = composing.length();
+            int removed = 0;
+            while (removed < count && end > 0) {
+                int cp = composing.codePointBefore(end);
+                end -= Character.charCount(cp);
+                removed++;
+            }
+            composing = composing.substring(0, end);
+            activity.notifyImePreedit(composing);
+            return count - removed;
+        }
+
         @Override
         public boolean commitText(CharSequence text, int newCursorPosition) {
-            if (text == null || text.length() == 0) {
-                activity.notifyImePreedit("");
-                return true;
-            }
-            activity.notifyImePreedit("");
-            activity.notifyImeCommit(text.toString());
+            commitReplacingComposing(text == null ? "" : text.toString());
             return true;
         }
 
         @Override
         public boolean setComposingText(CharSequence text, int newCursorPosition) {
-            activity.notifyImePreedit(text == null ? "" : text.toString());
+            composing = text == null ? "" : text.toString();
+            activity.notifyImePreedit(composing);
             return true;
         }
 
         @Override
         public boolean finishComposingText() {
-            activity.notifyImePreedit("");
+            // Android keeps composing text in the editor when composition ends;
+            // the terminal has no editor buffer, so commit it instead of dropping it.
+            flushComposing();
             return true;
         }
 
@@ -1304,7 +1349,10 @@ public class DarkyActivity extends NativeActivity {
         @Override
         public boolean deleteSurroundingText(int beforeLength, int afterLength) {
             if (beforeLength > 0 || afterLength > 0) {
-                activity.notifyImeDelete(beforeLength, afterLength);
+                int before = beforeLength > 0 ? trimComposingChars(beforeLength) : beforeLength;
+                if (before > 0 || afterLength > 0) {
+                    activity.notifyImeDelete(before, afterLength);
+                }
             }
             return true;
         }
@@ -1312,7 +1360,12 @@ public class DarkyActivity extends NativeActivity {
         @Override
         public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
             if (beforeLength > 0 || afterLength > 0) {
-                activity.notifyImeDelete(beforeLength, afterLength);
+                int before = beforeLength > 0
+                        ? trimComposingCodePoints(beforeLength)
+                        : beforeLength;
+                if (before > 0 || afterLength > 0) {
+                    activity.notifyImeDelete(before, afterLength);
+                }
             }
             return true;
         }
@@ -1344,8 +1397,8 @@ public class DarkyActivity extends NativeActivity {
             int action = event.getAction();
             if (action == KeyEvent.ACTION_MULTIPLE) {
                 String chars = event.getCharacters();
+                flushComposing();
                 if (chars != null && !chars.isEmpty()) {
-                    activity.notifyImePreedit("");
                     activity.notifyImeCommit(chars);
                 }
                 return true;
@@ -1360,11 +1413,17 @@ public class DarkyActivity extends NativeActivity {
                     if (codePoint > 0
                             && (codePoint & KeyCharacterMap.COMBINING_ACCENT) == 0
                             && !Character.isISOControl(codePoint)) {
-                        activity.notifyImePreedit("");
-                        activity.notifyImeCommit(new String(Character.toChars(codePoint)));
+                        String chars = new String(Character.toChars(codePoint));
+                        flushComposing();
+                        activity.notifyImeCommit(chars);
                         return true;
                     }
                 }
+                if (keyCode == KeyEvent.KEYCODE_DEL && !composing.isEmpty()) {
+                    trimComposingChars(1);
+                    return true;
+                }
+                flushComposing();
                 activity.notifyImeKey(keyCode, event.getMetaState());
             }
             return true;
@@ -1372,6 +1431,7 @@ public class DarkyActivity extends NativeActivity {
 
         @Override
         public boolean performEditorAction(int actionId) {
+            flushComposing();
             activity.notifyImeAction(actionId);
             return true;
         }
@@ -1379,7 +1439,7 @@ public class DarkyActivity extends NativeActivity {
         @Override
         public boolean commitCompletion(CompletionInfo text) {
             if (text != null && text.getText() != null) {
-                activity.notifyImeCommit(text.getText().toString());
+                commitReplacingComposing(text.getText().toString());
             }
             return true;
         }
@@ -1387,7 +1447,7 @@ public class DarkyActivity extends NativeActivity {
         @Override
         public boolean commitCorrection(CorrectionInfo correctionInfo) {
             if (correctionInfo != null && correctionInfo.getNewText() != null) {
-                activity.notifyImeCommit(correctionInfo.getNewText().toString());
+                commitReplacingComposing(correctionInfo.getNewText().toString());
             }
             return true;
         }

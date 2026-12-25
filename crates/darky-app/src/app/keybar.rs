@@ -26,89 +26,31 @@ pub struct KeybarLayout {
 
 impl KeybarLayout {
     pub fn default_layout() -> Self {
-        let k = MobileKey::Char;
         Self {
-            pages: vec![
+            pages: vec![vec![
                 vec![
-                    vec![
-                        MobileKey::Esc,
-                        MobileKey::Ctrl,
-                        MobileKey::Alt,
-                        MobileKey::Shift,
-                        MobileKey::Tab,
-                        MobileKey::Left,
-                        MobileKey::Up,
-                        MobileKey::Down,
-                        MobileKey::Right,
-                        MobileKey::Keyboard,
-                    ],
-                    vec![
-                        MobileKey::Home,
-                        MobileKey::End,
-                        MobileKey::PgUp,
-                        MobileKey::PgDn,
-                        MobileKey::Delete,
-                        MobileKey::Insert,
-                        MobileKey::Copy,
-                        MobileKey::Paste,
-                        MobileKey::More,
-                    ],
+                    MobileKey::Esc,
+                    MobileKey::Ctrl,
+                    MobileKey::Alt,
+                    MobileKey::Shift,
+                    MobileKey::Tab,
+                    MobileKey::Left,
+                    MobileKey::Up,
+                    MobileKey::Down,
+                    MobileKey::Right,
+                    MobileKey::Keyboard,
                 ],
                 vec![
-                    vec![
-                        MobileKey::F1,
-                        MobileKey::F2,
-                        MobileKey::F3,
-                        MobileKey::F4,
-                        MobileKey::F5,
-                        MobileKey::F6,
-                        MobileKey::F7,
-                        MobileKey::F8,
-                        MobileKey::F9,
-                        MobileKey::F10,
-                        MobileKey::F11,
-                        MobileKey::F12,
-                    ],
-                    vec![
-                        MobileKey::Super,
-                        MobileKey::Hints,
-                        MobileKey::Zoom,
-                        MobileKey::Broadcast,
-                        MobileKey::ReadOnly,
-                        MobileKey::Pipe,
-                        MobileKey::Slash,
-                        MobileKey::Tilde,
-                        MobileKey::Minus,
-                        MobileKey::Backslash,
-                    ],
+                    MobileKey::Home,
+                    MobileKey::End,
+                    MobileKey::PgUp,
+                    MobileKey::PgDn,
+                    MobileKey::Delete,
+                    MobileKey::Copy,
+                    MobileKey::Paste,
+                    MobileKey::More,
                 ],
-                vec![
-                    vec![
-                        MobileKey::BraceOpen,
-                        MobileKey::BraceClose,
-                        MobileKey::Colon,
-                        k('"'),
-                        k('\''),
-                        k('$'),
-                        k('?'),
-                        k('&'),
-                        k(';'),
-                        k('@'),
-                    ],
-                    vec![
-                        MobileKey::Pipe,
-                        MobileKey::Slash,
-                        MobileKey::Tilde,
-                        MobileKey::Minus,
-                        MobileKey::Backslash,
-                        MobileKey::BraceOpen,
-                        MobileKey::BraceClose,
-                        MobileKey::Colon,
-                        k('_'),
-                        k('#'),
-                    ],
-                ],
-            ],
+            ]],
         }
     }
 
@@ -472,31 +414,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_layout_contains_new_mobile_keys() {
+    fn default_layout_is_single_page_without_insert() {
         let layout = KeybarLayout::default_layout();
-        assert!(layout.page_count() >= 3);
-        assert!(layout.max_rows() >= 2);
+        assert_eq!(layout.page_count(), 1);
+        assert_eq!(layout.max_rows(), 2);
+        assert_eq!(
+            layout.pages[0][0],
+            vec![
+                MobileKey::Esc,
+                MobileKey::Ctrl,
+                MobileKey::Alt,
+                MobileKey::Shift,
+                MobileKey::Tab,
+                MobileKey::Left,
+                MobileKey::Up,
+                MobileKey::Down,
+                MobileKey::Right,
+                MobileKey::Keyboard,
+            ]
+        );
+        assert_eq!(
+            layout.pages[0][1],
+            vec![
+                MobileKey::Home,
+                MobileKey::End,
+                MobileKey::PgUp,
+                MobileKey::PgDn,
+                MobileKey::Delete,
+                MobileKey::Copy,
+                MobileKey::Paste,
+                MobileKey::More,
+            ]
+        );
         let keys: Vec<MobileKey> = layout
             .pages
             .iter()
             .flat_map(|page| page.iter())
             .flat_map(|row| row.iter().copied())
             .collect();
-        for key in [
-            MobileKey::Shift,
-            MobileKey::F7,
-            MobileKey::F8,
-            MobileKey::F9,
-            MobileKey::F10,
-            MobileKey::F11,
-            MobileKey::F12,
-            MobileKey::BraceOpen,
-            MobileKey::BraceClose,
-            MobileKey::Colon,
-            MobileKey::Backslash,
-        ] {
-            assert!(keys.contains(&key), "missing {key:?}");
-        }
+        assert!(!keys.contains(&MobileKey::Insert));
     }
 
     #[test]

@@ -1,164 +1,6 @@
 use super::*;
 
 impl<'a> FrameBuilder<'a> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_toggle_row(
-        &mut self,
-        y: f32,
-        inner_x: f32,
-        inner_w: f32,
-        label_x: f32,
-        rtl: bool,
-        label: &str,
-        on: bool,
-        action: HitAction,
-        clip: Rect,
-        row_h: f32,
-    ) {
-        let s = self.s();
-        let body_size = 11.5 * s;
-        let small_size = 9.5 * s;
-        let fg = col(self.colors.fg, 1.0);
-        let accent = self.colors.accent;
-        let rect = Rect::new(inner_x, y, inner_w, row_h);
-        if self.hovered(&rect) {
-            self.rounded(
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                7.0 * s,
-                self.colors.control_bg_hover,
-            );
-        }
-        self.row_label(
-            y,
-            label_x,
-            rtl,
-            label,
-            body_size,
-            fg,
-            small_size,
-            clip,
-            row_h,
-        );
-        let sw_w = 36.0 * s;
-        let sw_h = 20.0 * s;
-        let sw_x = if rtl {
-            inner_x
-        } else {
-            inner_x + inner_w - sw_w
-        };
-        let sw_y = y + (row_h - sw_h) * 0.5;
-        let sw_bg = if on {
-            col(accent, 0.85)
-        } else {
-            self.colors.control_bg
-        };
-        self.bordered(
-            sw_x,
-            sw_y,
-            sw_w,
-            sw_h,
-            10.0 * s,
-            sw_bg,
-            1.0 * s,
-            if on {
-                col(accent, 0.9)
-            } else {
-                self.colors.control_border
-            },
-        );
-        let knob = 14.0 * s;
-        let knob_x = if on {
-            sw_x + sw_w - knob - 3.0 * s
-        } else {
-            sw_x + 3.0 * s
-        };
-        self.rounded(
-            knob_x,
-            sw_y + 3.0 * s,
-            knob,
-            knob,
-            knob * 0.5,
-            col([255, 255, 255], 0.95),
-        );
-        self.register(rect, action, Some(clip));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_cycle_row(
-        &mut self,
-        y: f32,
-        inner_x: f32,
-        inner_w: f32,
-        label_x: f32,
-        rtl: bool,
-        label: &str,
-        value: &str,
-        action: HitAction,
-        clip: Rect,
-        row_h: f32,
-    ) {
-        let s = self.s();
-        let body_size = 11.5 * s;
-        let small_size = 9.5 * s;
-        let fg = col(self.colors.fg, 1.0);
-        let rect = Rect::new(inner_x, y, inner_w, row_h);
-        if self.hovered(&rect) {
-            self.rounded(
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                7.0 * s,
-                self.colors.control_bg_hover,
-            );
-        }
-        self.row_label(
-            y,
-            label_x,
-            rtl,
-            label,
-            body_size,
-            fg,
-            small_size,
-            clip,
-            row_h,
-        );
-        let pill_w = 68.0 * s;
-        let pill_h = 22.0 * s;
-        let pill_x = if rtl {
-            inner_x
-        } else {
-            inner_x + inner_w - pill_w
-        };
-        let pill_y = y + (row_h - pill_h) * 0.5;
-        let pill = Rect::new(pill_x, pill_y, pill_w, pill_h);
-        self.bordered(
-            pill.x,
-            pill.y,
-            pill.w,
-            pill.h,
-            8.0 * s,
-            self.colors.control_bg,
-            1.0 * s,
-            self.colors.control_border,
-        );
-        let shown = self.elide(value, FontFamily::Ui, 10.0 * s, (pill_w - 10.0 * s).max(8.0));
-        self.text_aligned(
-            pill,
-            &shown,
-            10.0 * s,
-            fg,
-            FontFamily::Ui,
-            false,
-            Align::Center,
-            Some(clip.tuple()),
-        );
-        self.register(rect, action, Some(clip));
-    }
-
     pub(crate) fn settings_card(&mut self, x: f32, y: f32, w: f32, h: f32) -> (Rect, Rect) {
         let s = self.s();
         let outer = Rect::new(x, y, w, h);
@@ -683,14 +525,10 @@ impl<'a> FrameBuilder<'a> {
         let small_size = 9.5 * s;
         let title_h = 16.0 * s;
         let hint_h = small_size * 1.35;
-        let seg_h = 32.0 * s;
         let select_h = 40.0 * s;
         let slider_h = 42.0 * s;
-        let row_h = 32.0 * s;
-        let label_h = 15.0 * s;
         let pad_y = 12.0 * s;
         let gap = 12.0 * s;
-        let fg = col(self.colors.fg, 1.0);
         let accent = self.colors.accent;
 
         // ── Typography ───────────────────────────────
@@ -748,8 +586,7 @@ impl<'a> FrameBuilder<'a> {
         } else {
             0.0
         };
-        let card_h =
-            pad_y * 2.0 + title_h + 10.0 * s + select_h + 8.0 * s + hint_h + notice_h;
+        let card_h = pad_y * 2.0 + title_h + 10.0 * s + select_h + 8.0 * s + hint_h + notice_h;
         let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
         let tx = if rtl { card.x + card.w } else { card.x };
         let mut cy = card.y;
@@ -792,201 +629,14 @@ impl<'a> FrameBuilder<'a> {
         }
         *y += card_h + gap;
 
-        // ── Terminal behaviour ───────────────────────
-        let behavior_inner_h =
-            title_h + 10.0 * s + label_h + 4.0 * s + seg_h + 8.0 * s + row_h * 6.0 + 8.0 * s + hint_h;
-        let card_h = pad_y * 2.0 + behavior_inner_h;
-        let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
-        let tx = if rtl { card.x + card.w } else { card.x };
-        let mut cy = card.y;
-        self.card_heading(tx, cy, rtl, msg.terminal_section, title_size, clip);
-        cy += title_h + 10.0 * s;
-        self.row_label(
-            cy,
-            tx,
-            rtl,
-            msg.cursor_style,
-            10.5 * s,
-            fg,
-            small_size,
-            clip,
-            label_h,
-        );
-        cy += label_h + 4.0 * s;
-        let cursor_options = [
-            (msg.cursor_block, self.config.cursor_style == "block", HitAction::CursorStyle("block".to_string())),
-            (msg.cursor_bar, self.config.cursor_style == "bar", HitAction::CursorStyle("bar".to_string())),
-            (msg.cursor_underline, self.config.cursor_style == "underline", HitAction::CursorStyle("underline".to_string())),
-        ];
-        self.segmented(card.x, cy, card.w, seg_h, rtl, &cursor_options, clip);
-        cy += seg_h + 8.0 * s;
-        self.draw_toggle_row(
-            cy,
-            card.x,
-            card.w,
-            tx,
-            rtl,
-            msg.cursor_blink,
-            self.config.cursor_blink,
-            HitAction::CursorBlinkToggle,
-            clip,
-            row_h,
-        );
-        cy += row_h;
-        self.draw_toggle_row(
-            cy,
-            card.x,
-            card.w,
-            tx,
-            rtl,
-            msg.close_on_exit,
-            self.config.close_on_exit,
-            HitAction::CloseOnExitToggle,
-            clip,
-            row_h,
-        );
-        cy += row_h;
-        self.draw_toggle_row(
-            cy,
-            card.x,
-            card.w,
-            tx,
-            rtl,
-            msg.confirm_paste,
-            self.config.confirm_paste,
-            HitAction::ConfirmPasteToggle,
-            clip,
-            row_h,
-        );
-        cy += row_h;
-        self.draw_toggle_row(
-            cy,
-            card.x,
-            card.w,
-            tx,
-            rtl,
-            msg.allow_osc52,
-            self.config.allow_osc52,
-            HitAction::AllowOsc52Toggle,
-            clip,
-            row_h,
-        );
-        cy += row_h;
-        let policy_label = match self.config.osc52_read_policy.as_str() {
-            "ask" => msg.osc52_read_ask,
-            "on" => msg.osc52_read_on,
-            _ => msg.osc52_read_off,
-        };
-        self.draw_cycle_row(
-            cy,
-            card.x,
-            card.w,
-            tx,
-            rtl,
-            msg.osc52_read_policy,
-            policy_label,
-            HitAction::Osc52ReadPolicyToggle,
-            clip,
-            row_h,
-        );
-        cy += row_h + 4.0 * s;
-        self.draw_toggle_row(
-            cy,
-            card.x,
-            card.w,
-            tx,
-            rtl,
-            msg.restore_session,
-            self.config.restore_session,
-            HitAction::RestoreSessionToggle,
-            clip,
-            row_h,
-        );
-        cy += row_h + 4.0 * s;
-        self.card_hint(
-            tx,
-            cy,
-            card.w,
-            rtl,
-            msg.restore_session_hint,
-            small_size,
-            clip,
-        );
-        *y += card_h + gap;
-
-        // ── Profiles ────────────────────────────────
-        let prof_gap = 6.0 * s;
-        let prof_h = 32.0 * s;
-        let card_h = pad_y * 2.0 + title_h + 10.0 * s + prof_h;
-        let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
-        let prof_w = (card.w - prof_gap) * 0.5;
-        let tx = if rtl { card.x + card.w } else { card.x };
-        let mut cy = card.y;
-        self.card_heading(tx, cy, rtl, msg.profiles, title_size, clip);
-        cy += title_h + 10.0 * s;
-        let prof_labels = [
-            (
-                "new_tab_profile",
-                crate::i18n::palette_label(lang, "new_tab_profile")
-                    .unwrap_or("New tab with profile..."),
-            ),
-            (
-                "switch_profile",
-                crate::i18n::palette_label(lang, "switch_profile").unwrap_or("Switch profile..."),
-            ),
-        ];
-        for (idx, (id, label)) in prof_labels.iter().enumerate() {
-            let bx = if rtl {
-                card.x + card.w - (idx as f32 + 1.0) * prof_w - idx as f32 * prof_gap
-            } else {
-                card.x + idx as f32 * (prof_w + prof_gap)
-            };
-            let rect = Rect::new(bx, cy, prof_w, prof_h);
-            let hovered = self.hovered(&rect);
-            self.bordered(
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                8.0 * s,
-                if hovered {
-                    self.colors.control_bg_hover
-                } else {
-                    self.colors.control_bg
-                },
-                1.0 * s,
-                self.colors.control_border,
-            );
-            let shown = self.elide(label, FontFamily::Ui, 10.5 * s, (prof_w - 12.0 * s).max(10.0));
-            self.text_aligned(
-                rect,
-                &shown,
-                10.5 * s,
-                fg,
-                FontFamily::Ui,
-                false,
-                Align::Center,
-                Some(clip.tuple()),
-            );
-            self.register(rect, HitAction::PaletteCommand((*id).to_string()), Some(clip));
-        }
-        *y += card_h + gap;
-
-        // ── Android background survival guide, storage & rootfs ───────
+        // ── Android rootfs & storage essentials ───────
         #[cfg(target_os = "android")]
         {
+            let fg = col(self.colors.fg, 1.0);
             let reset_label = if self.ui.android_reset_confirm {
                 msg.android_reset_rootfs_confirm
             } else {
                 msg.android_reset_rootfs
-            };
-            let usage_label = match self.ui.android_rootfs_usage {
-                Some(bytes) => format!(
-                    "{}: {}",
-                    msg.android_rootfs_usage,
-                    crate::android::format_rootfs_size(bytes)
-                ),
-                None => msg.android_rootfs_usage.to_string(),
             };
             let backup_label = if self.ui.android_backup_running {
                 msg.android_backup_running
@@ -998,34 +648,23 @@ impl<'a> FrameBuilder<'a> {
             } else {
                 msg.android_restore_rootfs
             };
-            let boot_label = if self.ui.android_boot_enabled {
-                msg.android_boot_disable
-            } else {
-                msg.android_boot_enable
-            };
             let actions: Vec<(String, HitAction)> = vec![
                 (reset_label.to_string(), HitAction::AndroidResetRootfs),
                 (msg.android_grant_storage.to_string(), HitAction::AndroidGrantStorage),
-                (msg.android_guide_open.to_string(), HitAction::AndroidGuide),
-                (usage_label, HitAction::AndroidRootfsUsage),
                 (backup_label.to_string(), HitAction::AndroidBackupRootfs),
                 (restore_label.to_string(), HitAction::AndroidRestoreRootfs),
-                (boot_label.to_string(), HitAction::AndroidBootToggle),
-                (msg.android_diagnostics.to_string(), HitAction::AndroidDiagnostics),
-                (msg.android_ignore_battery.to_string(), HitAction::AndroidIgnoreBattery),
             ];
-            let card_h = pad_y * 2.0
-                + title_h
-                + 10.0 * s
-                + actions.len() as f32 * (34.0 * s + 6.0 * s)
-                + hint_h;
+            let btn_h = 34.0 * s;
+            let btn_gap = 6.0 * s;
+            let card_h =
+                pad_y * 2.0 + title_h + 10.0 * s + actions.len() as f32 * (btn_h + btn_gap);
             let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
             let tx = if rtl { card.x + card.w } else { card.x };
             let mut cy = card.y;
             self.card_heading(tx, cy, rtl, msg.android_section, title_size, clip);
             cy += title_h + 10.0 * s;
             for (label, action) in actions {
-                let rect = Rect::new(card.x, cy, card.w, 34.0 * s);
+                let rect = Rect::new(card.x, cy, card.w, btn_h);
                 let hover = self.hovered(&rect);
                 self.bordered(
                     rect.x,
@@ -1057,150 +696,7 @@ impl<'a> FrameBuilder<'a> {
                     Some(clip.tuple()),
                 );
                 self.register(rect, action, Some(clip));
-                cy += 34.0 * s + 6.0 * s;
-            }
-            self.card_hint(
-                tx,
-                cy,
-                card.w,
-                rtl,
-                msg.android_guide_hint,
-                small_size,
-                clip,
-            );
-            *y += card_h + gap;
-
-            // ── Remote control (ADB rc intents) ──────────
-            let preview_w = (inner_w - 24.0 * s).max(10.0);
-            let hint_lines = self.wrap_text(msg.android_rc_hint, FontFamily::Ui, small_size, preview_w);
-            let line_h = small_size * 1.35;
-            let hint_total = hint_lines.len().max(1) as f32 * line_h;
-            let btn_h = 34.0 * s;
-            let token_box_h = 34.0 * s;
-            let enabled = self.ui.android_rc_enabled && !self.ui.android_rc_token.is_empty();
-            let token_hint_lines = if enabled {
-                self.wrap_text(
-                    msg.android_rc_token_hint,
-                    FontFamily::Ui,
-                    small_size,
-                    preview_w,
-                )
-            } else {
-                Vec::new()
-            };
-            let token_hint_total = token_hint_lines.len() as f32 * line_h;
-            let card_h = if enabled {
-                pad_y * 2.0
-                    + title_h
-                    + 8.0 * s
-                    + hint_total
-                    + 10.0 * s
-                    + token_box_h
-                    + 8.0 * s
-                    + token_hint_total
-                    + 12.0 * s
-                    + btn_h
-                    + 6.0 * s
-                    + btn_h
-            } else {
-                pad_y * 2.0 + title_h + 8.0 * s + hint_total + 12.0 * s + btn_h
-            };
-            let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
-            let tx = if rtl { card.x + card.w } else { card.x };
-            let mut cy = card.y;
-            self.card_heading(tx, cy, rtl, msg.android_rc_section, title_size, clip);
-            cy += title_h + 8.0 * s;
-            for line in &hint_lines {
-                self.text_aligned(
-                    Rect::new(card.x, cy, card.w, line_h),
-                    line,
-                    small_size,
-                    col(self.colors.fg, 0.72),
-                    FontFamily::Ui,
-                    false,
-                    if rtl { Align::End } else { Align::Start },
-                    Some(clip.tuple()),
-                );
-                cy += line_h;
-            }
-            cy += if enabled { 10.0 * s } else { 12.0 * s };
-            if enabled {
-                let token_rect = Rect::new(card.x, cy, card.w, token_box_h);
-                self.bordered(
-                    token_rect.x,
-                    token_rect.y,
-                    token_rect.w,
-                    token_rect.h,
-                    8.0 * s,
-                    self.colors.control_bg,
-                    1.0 * s,
-                    self.colors.control_border,
-                );
-                let token = self.ui.android_rc_token.clone();
-                let shown = self.elide(&token, FontFamily::Mono, 10.5 * s, (card.w - 16.0 * s).max(10.0));
-                self.text_aligned(
-                    token_rect,
-                    &shown,
-                    10.5 * s,
-                    col(self.colors.fg, 0.95),
-                    FontFamily::Mono,
-                    false,
-                    Align::Center,
-                    Some(clip.tuple()),
-                );
-                cy += token_box_h + 8.0 * s;
-                for line in &token_hint_lines {
-                    self.text_aligned(
-                        Rect::new(card.x, cy, card.w, line_h),
-                        line,
-                        small_size,
-                        col(self.colors.fg, 0.66),
-                        FontFamily::Ui,
-                        false,
-                        if rtl { Align::End } else { Align::Start },
-                        Some(clip.tuple()),
-                    );
-                    cy += line_h;
-                }
-                cy += 12.0 * s;
-                let btn_gap = 6.0 * s;
-                let half_w = ((card.w - btn_gap) * 0.5).max(10.0);
-                let copy_rect = if rtl {
-                    Rect::new(card.x + card.w - half_w, cy, half_w, btn_h)
-                } else {
-                    Rect::new(card.x, cy, half_w, btn_h)
-                };
-                let regen_rect = if rtl {
-                    Rect::new(card.x, cy, half_w, btn_h)
-                } else {
-                    Rect::new(card.x + half_w + btn_gap, cy, half_w, btn_h)
-                };
-                self.settings_button(copy_rect, msg.android_rc_copy, true, HitAction::AndroidRcCopy, clip);
-                self.settings_button(
-                    regen_rect,
-                    msg.android_rc_regenerate,
-                    false,
-                    HitAction::AndroidRcRegenerate,
-                    clip,
-                );
-                cy += btn_h + 6.0 * s;
-                let disable_rect = Rect::new(card.x, cy, card.w, btn_h);
-                self.settings_button(
-                    disable_rect,
-                    msg.android_rc_disable,
-                    false,
-                    HitAction::AndroidRcDisable,
-                    clip,
-                );
-            } else {
-                let enable_rect = Rect::new(card.x, cy, card.w, btn_h);
-                self.settings_button(
-                    enable_rect,
-                    msg.android_rc_enable,
-                    true,
-                    HitAction::AndroidRcEnable,
-                    clip,
-                );
+                cy += btn_h + btn_gap;
             }
             *y += card_h + gap;
         }
@@ -1465,53 +961,6 @@ impl<'a> FrameBuilder<'a> {
             self.register(rect, action, Some(body));
         }
         self.quad_clip = None;
-    }
-
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(crate) fn settings_button(
-        &mut self,
-        rect: Rect,
-        label: &str,
-        primary: bool,
-        action: HitAction,
-        clip: Rect,
-    ) {
-        let s = self.s();
-        let hovered = self.hovered(&rect);
-        let (bg, border, fg) = if primary {
-            (
-                col(self.colors.accent, if hovered { 0.30 } else { 0.18 }),
-                col(self.colors.accent, 0.6),
-                col(self.colors.accent, 1.0),
-            )
-        } else {
-            (
-                if hovered {
-                    self.colors.control_bg_hover
-                } else {
-                    self.colors.control_bg
-                },
-                if hovered {
-                    col(self.colors.accent, 0.4)
-                } else {
-                    self.colors.control_border
-                },
-                col(self.colors.fg, 0.96),
-            )
-        };
-        self.bordered(rect.x, rect.y, rect.w, rect.h, 9.0 * s, bg, 1.0 * s, border);
-        let shown = self.elide(label, FontFamily::Ui, 11.0 * s, (rect.w - 12.0 * s).max(10.0));
-        self.text_aligned(
-            rect,
-            &shown,
-            11.0 * s,
-            fg,
-            FontFamily::Ui,
-            primary,
-            Align::Center,
-            Some(clip.tuple()),
-        );
-        self.register(rect, action, Some(clip));
     }
 
     pub(crate) fn draw_dialog_button(&mut self, rect: Rect, label: &str, primary: bool, action: HitAction) {
@@ -1824,34 +1273,6 @@ impl<'a> FrameBuilder<'a> {
             msg.android_guide_close,
             false,
             HitAction::AndroidGuideClose,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn row_label(
-        &mut self,
-        y: f32,
-        label_x: f32,
-        rtl: bool,
-        text: &str,
-        size: f32,
-        color: [f32; 4],
-        _small: f32,
-        clip: Rect,
-        row_h: f32,
-    ) {
-        let w = self.measure_w(text, FontFamily::Ui, size);
-        let x = if rtl { label_x - w } else { label_x };
-        let ty = y + (row_h - size * 1.35) * 0.5;
-        self.text(
-            x,
-            ty,
-            size,
-            color,
-            FontFamily::Ui,
-            text,
-            false,
-            Some(clip.tuple()),
         );
     }
 

@@ -101,7 +101,10 @@ tiny focusable `DarkyImeView` (`onCheckIsTextEditor` true) with a
 `DarkyInputConnection` that forwards commits, preedit, deletions, key events
 and editor actions over JNI into a bounded Rust queue (256 entries) drained
 from `proxy_wake_up`; enter/backspace/escape/tab/arrows/navigation/F1–F12 and
-meta modifiers map onto Kitty key codes. `DarkyActivity.showIme()`/`hideIme()`
+meta modifiers map onto Kitty key codes. Pending composing text is tracked by
+`DarkyInputConnection` and committed before `finishComposingText`, editor
+actions, special keys or raw key events, so predictive keyboards do not drop
+uncommitted words. `DarkyActivity.showIme()`/`hideIme()`
 are called directly when available and fall back to winit's
 `show_soft_input`/`hide_soft_input`. WindowInsets reports from API 30+ `Type`
 APIs (with a legacy bottom-inset visibility fallback) are combined with the
@@ -118,14 +121,12 @@ tab list instead of clipping them. The bottom keybar is loaded from
 `keybar.properties` (`extra-keys` syntax similar to `termux.properties`, or
 `DARKY_KEYBAR_CONFIG`) and supports 1–4 rows per page, custom `Char` keys,
 whitespace tokens and mapping of named keys; wide rows scroll horizontally and
-otherwise a horizontal swipe changes pages. Without a config it has three
-pages: page 1 has `Esc`, `Ctrl`, `Alt`, `Shift`, `Tab`, arrows, `Kbd`, and a
-second row with `Home`, `End`, `PgUp`, `PgDn`, `Del`, `Ins`, localized
-`Copy`/`Paste` and `More` (palette); page 2 has `F1`–`F12`, `Super`, `Hints`,
-`Zoom`, `Bcast`, `RO`, `|`, `/`, `~`, `-`, `\`; page 3 has `{`/`}`, `:`,
-quotes, `$`, `?`, `&`, `;`, `@`, symbols and `_`/`#`. `Ctrl`/`Alt`/`Shift`
-latch for the next key or IME commit. Repeatable keys (arrows, Home/End,
-PgUp/PgDn, Del/Ins) auto-repeat every 65 ms while held. On Android, Volume
+otherwise a horizontal swipe changes pages. Without a config it has one page:
+`Esc`, `Ctrl`, `Alt`, `Shift`, `Tab`, arrows, `Kbd`, and a second row with
+`Home`, `End`, `PgUp`, `PgDn`, `Del`, localized `Copy`/`Paste` and `More`
+(palette); the page switcher is shown only when multiple pages are configured.
+`Ctrl`/`Alt`/`Shift` latch for the next key or IME commit. Repeatable keys
+(arrows, Home/End, PgUp/PgDn, Del) auto-repeat every 65 ms while held. On Android, Volume
 Down toggles Ctrl and Volume Up toggles Alt. Touch gestures distinguish tap
 (open keyboard / clear selection), vertical drag (scrollback or settings
 panel), horizontal drag (selection), two-finger pinch (live font-size zoom in
@@ -165,7 +166,8 @@ bracketed wrapping and the unsafe-paste guard.
 
 The APK bundles an official Debian 13 (trixie) minimal root filesystem with a
 small base set (apt/dpkg, bash, ca-certificates, curl, openssh-client, git,
-lrzsz and their required/essential dependencies) plus a pinned host runtime:
+lrzsz, starship and their required/essential dependencies) plus a pinned host
+runtime:
 
 - `packaging/android-runtime/patches/proot-android-seccomp.patch` adds Android
   application-seccomp compatibility: legacy syscalls trapped by Android's
@@ -191,11 +193,12 @@ lrzsz and their required/essential dependencies) plus a pinned host runtime:
   revisions are `ROOTFS_FORMAT_REVISION=5`, `RUNTIME_REVISION=13` and
   `HELPER_REVISION=2` in the staging/build scripts. The base package set stays
   small (cached base trees are re-synced when `BASE_PACKAGES` changes and
-  `EXCLUDED_BASE_PACKAGES` such as bat, starship, zsh and fastfetch are
-  removed); an optional development pack (`packaging/packs/dev.txt`) is
-  installed inside the guest with `darky install-pack dev` (apt
-  update/install plus fastfetch configuration), and additional packs are
-  files parsed by `helper_proto::pack_packages`.
+  `EXCLUDED_BASE_PACKAGES` such as bat, zsh and fastfetch are removed);
+  Starship stays in the default base set so the prompt works out of the box.
+  An optional development pack (`packaging/packs/dev.txt`) is installed inside
+  the guest with `darky install-pack dev` (apt update/install plus fastfetch
+  configuration), and additional packs are files parsed by
+  `helper_proto::pack_packages`.
 
 Guest setup runs on a background thread and reports progress to a first-launch
 modal with an error and **Retry** action; PTYs wait on the launch wrapper for
@@ -321,9 +324,10 @@ the command to Rust; Rust parses either JSON or shell words and submits it
 asynchronously to the RC dispatcher. `rc-intent-enable` takes no argument:
 it generates a random 128-bit hex token internally (using `/dev/urandom` with
 a fallback PRNG), persists the enabled state and token, and prints the token.
-The Settings **Remote control** card enables the bridge, copies the token to
-the clipboard, regenerates it, or disables it and clears the stored token.
-Notification clicks, file-picker results and RC intents are marshalled through
+The remote-control bridge is managed with the guest helper commands
+`darky-rc-intent-enable` (prints the generated token) and
+`darky-rc-intent-disable` (clears the stored token); it is not shown in
+Settings. Notification clicks, file-picker results and RC intents are marshalled through
 the same event-loop wakeup path.
 
 Additional Android entry points:
@@ -342,7 +346,7 @@ Additional Android entry points:
   paths outside the provider root. `DarkyClipboardProvider.mimeForName` is
   reused for MIME guesses.
 - **Boot and widget.** `DarkyBootReceiver` receives `BOOT_COMPLETED` and
-  starts Darky only when the Settings boot preference (`PREF_BOOT_ENABLED`)
+  starts Darky only when the persisted boot preference (`PREF_BOOT_ENABLED`)
   is enabled (catching background-start restrictions). `DarkyWidgetProvider`
   updates the `widget_darky` layout via dynamically resolved resource IDs and
   opens Darky on tap.
@@ -351,9 +355,8 @@ Additional Android entry points:
   and `PowerManager.isIgnoringBatteryOptimizations` on API 30+; older APIs
   report that the data is unavailable. `diagnosticsReport()` summarizes SDK,
   battery optimization/power-save state, phantom process monitor (API 31+)
-  and up to eight recent exit reasons, displayed in Settings; a button opens
-  the app's battery optimization settings. Java also exposes `isBootEnabled`/
-  `setBootEnabled` through JNI for the Settings toggle.
+  and up to eight recent exit reasons. Java also exposes `isBootEnabled`/
+  `setBootEnabled` through JNI for the persisted boot preference.
 
 ## Shared-storage policy
 
@@ -375,10 +378,8 @@ Android external-storage root, the standard public directories, the app's
 external files directory and its external media directory. Existing user
 files and non-symlink paths are preserved; a user-provided symlink for
 `~/storage` is followed if it points to a directory, and only Darky's standard
-symlinks are refreshed. Settings exposes **Grant storage access** alongside a
-background-survival guide (app battery settings, developer options for Android
-12+ phantom-process restrictions, notification permission) and the two-step
-rootfs reset action.
+symlinks are refreshed. The Settings Terminal tab exposes **Grant storage
+access** alongside the two-step rootfs reset action and backup/restore.
 
 ## Lifecycle, appearance and event-driven updates
 
@@ -423,14 +424,15 @@ avoiding process exit on EventLoop build failure, and clears the global
 
 ## Settings, shells and Starship
 
-The settings card is an edge panel over the terminal with tabs/sections that
-apply live and persist atomically: appearance modes (Light, Dark, Follow
-system), twelve colour tables from six families, surface presets, typography,
-shell selection, Starship palettes, cursor and paste/OSC 52 options, Android
-storage/survival/reset controls, and the remote-control card. On Android the
-font-family selector is hidden (bundled faces are used) and the command palette
-contains 49 actions on desktop; Android filters out only the desktop
-`font_next` (next font family) action.
+The settings card is an edge panel over the terminal with two compact tabs
+that apply live and persist atomically: Appearance (Light, Dark, Follow system
+modes, twelve colour tables from six families, and reset defaults) and
+Terminal (typography sliders, Starship palette, and on Android essential rootfs
+actions: grant storage access, backup/restore and two-step reset). Other
+terminal options remain in `config.json` and the guest helper commands. On
+Android the font-family selector is hidden (bundled faces are used) and the
+command palette contains 49 actions on desktop; Android filters out only the
+desktop `font_next` (next font family) action.
 
 Supported shell IDs are `bash` and `zsh`; shell lookup checks `/usr/bin` and
 `/bin` inside the guest and stores the chosen path in

@@ -145,7 +145,27 @@ impl<'a> FrameBuilder<'a> {
         }
         let sel = selection;
         let scroll = term.scroll_offset;
-        let cursor = term.cursor_position();
+        let term_cursor = term.cursor_position();
+        let preedit_chars = if focused {
+            self.ui.preedit.chars().count()
+        } else {
+            0
+        };
+        let preedit_cols = if preedit_chars > 0 {
+            preedit_chars.min(cols.saturating_sub(term_cursor.0).max(1))
+        } else {
+            0
+        };
+        // Keep the blinking cursor after the composing word, not on its first
+        // letter, since preedit text is drawn from `term_cursor` rightwards.
+        let cursor = if preedit_cols > 0 {
+            (
+                (term_cursor.0 + preedit_cols).min(cols.saturating_sub(1)),
+                term_cursor.1,
+            )
+        } else {
+            term_cursor
+        };
         let cursor_color = term.theme_cursor();
         let (theme_sel_bg, theme_sel_fg) = selection_colors(self.theme);
         let sel_bg = term.selection_bg.unwrap_or(theme_sel_bg);
@@ -166,7 +186,7 @@ impl<'a> FrameBuilder<'a> {
         // Kitty graphics placements belong to the screen that created them.
         let top_i64 = term.scrolled_lines as i64 - term.scroll_offset as i64;
         draw_prompt_gutter(
-            self, term, ox, oy, term_rect, cols, rows, cell_w, cell_h, pad, top_i64, var_clip,
+            self, term, oy, term_rect, rows, cell_h, pad, top_i64, var_clip,
         );
         let (placeholder_groups, placeholder_origins) =
             collect_placeholders(term, top_i64, rows, scroll);
@@ -875,11 +895,9 @@ impl<'a> FrameBuilder<'a> {
         }
         // IME preedit sits on top of the cursor cell until committed.
         if !self.ui.preedit.is_empty() {
-            let cx = ox + cursor.0 as f32 * cell_w;
-            let cy = oy + cursor.1 as f32 * cell_h;
-            let w = (self.ui.preedit.chars().count() as f32 * cell_w)
-                .max(cell_w)
-                .min((cols as f32 - cursor.0 as f32).max(1.0) * cell_w);
+            let cx = ox + term_cursor.0 as f32 * cell_w;
+            let cy = oy + term_cursor.1 as f32 * cell_h;
+            let w = preedit_cols as f32 * cell_w;
             self.quad(cx, cy, w, cell_h, col(c_bg, 1.0));
             self.quad(
                 cx,
@@ -967,17 +985,14 @@ pub(crate) fn prompt_gutter_color(kind: PromptGutter, accent: [u8; 3]) -> [f32; 
     }
 }
 
-/// Draw the prompt separator lines and exit-code gutter pills in the left
-/// padding next to each OSC 133 `A` prompt currently in view.
+/// Draw the exit-code gutter pills in the left padding next to each OSC 133
+/// `A` prompt currently in view.
 pub(crate) fn draw_prompt_gutter(
     builder: &mut FrameBuilder<'_>,
     term: &Terminal,
-    ox: f32,
     oy: f32,
     term_rect: Rect,
-    cols: usize,
     rows: usize,
-    cell_w: f32,
     cell_h: f32,
     pad: f32,
     top_i64: i64,
@@ -988,11 +1003,10 @@ pub(crate) fn draw_prompt_gutter(
         return;
     }
     let s = builder.s();
-    let sep_h = (1.0 * s).max(1.0);
-    let sep_color = col(builder.colors.fg, 0.10);
     let pill_w = (3.0 * s).max(1.0);
     let gutter_x = term_rect.x + (pad - pill_w).max(0.0) * 0.5;
-    let pill_h = (cell_h - 4.0 * s).max(2.0);
+    // Leave a little extra vertical breathing room between consecutive pills.
+    let pill_h = (cell_h - 5.5 * s).max(2.0);
     for (index, mark) in marks.iter().enumerate() {
         if mark.kind != 'A' {
             continue;
@@ -1004,10 +1018,6 @@ pub(crate) fn draw_prompt_gutter(
         let row_y = oy + view_row as f32 * cell_h;
         if row_y + cell_h < clip.y || row_y > clip.bottom() {
             continue;
-        }
-        let sep_y = row_y - sep_h;
-        if sep_y + sep_h >= clip.y && sep_y <= clip.bottom() {
-            builder.quad(ox, sep_y, cols as f32 * cell_w, sep_h, sep_color);
         }
         let kind = prompt_gutter_state(marks, index);
         let color = prompt_gutter_color(kind, builder.colors.accent);

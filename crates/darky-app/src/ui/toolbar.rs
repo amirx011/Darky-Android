@@ -1155,8 +1155,9 @@ impl<'a> FrameBuilder<'a> {
             + rows.len().saturating_sub(1) as f32 * row_gap;
         let top = bar.y + ((bar.h - rows_h) * 0.5).max(0.0);
         let font = 11.0 * s;
-        let page_w = 46.0 * s;
-        let page_gap = gap;
+        let show_page_switcher = pages > 1;
+        let page_w = if show_page_switcher { 46.0 * s } else { 0.0 };
+        let page_gap = if show_page_switcher { gap } else { 0.0 };
         let avail_x = if self.layout.rtl {
             bar.x + margin + page_w + page_gap
         } else {
@@ -1297,6 +1298,9 @@ impl<'a> FrameBuilder<'a> {
             }
         }
 
+        if !show_page_switcher {
+            return;
+        }
         // Page switcher stays fixed while rows scroll horizontally.
         let page_x = if rtl {
             bar.x + margin

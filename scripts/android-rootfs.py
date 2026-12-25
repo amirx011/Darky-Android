@@ -66,7 +66,9 @@ TALLOC_SHA256 = "dc46c40b9f46bb34dd97fe41f548b0e8b247b77a918576733c528e83abd854d
 BASE_PACKAGES = (
     # Minimal bootstrapping core. Editors, shells and CLI extras live in the
     # `dev` pack (packaging/packs/dev.txt) and are installed on demand with
-    # `darky install-pack dev` so first-run extraction stays small.
+    # `darky install-pack dev` so first-run extraction stays small. Starship
+    # stays in the base set so the default prompt renders without an extra
+    # install step.
     "bash",
     "apt",
     "ca-certificates",
@@ -74,19 +76,19 @@ BASE_PACKAGES = (
     "openssh-client",
     "git",
     "lrzsz",
+    "starship",
 )
 # Packages that older cached base trees may still carry; they are removed when
 # a cache is re-synced. zsh-common is pulled out automatically by apt as the
 # orphaned dependency of zsh.
 EXCLUDED_BASE_PACKAGES = (
     "bat",
-    "starship",
     "zsh",
     "fastfetch",
 )
 # Bump whenever BASE_PACKAGES/EXCLUDED_BASE_PACKAGES changes so cached base
 # trees are re-synced instead of being reused as-is.
-BASE_PACKAGES_REVISION = 2
+BASE_PACKAGES_REVISION = 3
 BASE_PACKAGES_MARKER = "packages.txt"
 
 

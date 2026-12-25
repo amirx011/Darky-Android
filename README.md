@@ -187,19 +187,16 @@ screen inside the system bars and IME insets:
 - Top toolbar: tab chips, **+** for a new tab, search and command-palette
   buttons, and the settings button.
 - Bottom keybar is configurable via `keybar.properties` (`extra-keys` format
-  similar to Termux); with no config it has three pages switched by a
-  horizontal swipe or the page button, and wide rows scroll horizontally:
-  - Page 1: `Esc`, `Ctrl`, `Alt`, `Shift`, `Tab`, arrow keys, localized
-    `Copy` and `Paste`, `Kbd`, plus a second row with `Home`, `End`, `PgUp`,
-    `PgDn`, `Del`, `Ins` and `⋯`.
-  - Page 2: `F1`–`F12`, `Super`, `Hints`, `Zoom`, `Bcast`, `RO`, `|`, `/`,
-    `~`, `-`, `\`.
-  - Page 3: `{`, `}`, `:`, quotes, `$`, `?`, `&`, `;`, `@`, symbols and
-    `_`/`#`.
+  similar to Termux); with no config it has a single default page and wide
+  rows scroll horizontally (the page button appears only when multiple pages
+  are configured):
+  - Default page: `Esc`, `Ctrl`, `Alt`, `Shift`, `Tab`, arrow keys and `Kbd`,
+    plus a second row with `Home`, `End`, `PgUp`, `PgDn`, `Del`, localized
+    `Copy` and `Paste`, and `⋯`.
   - `Ctrl`/`Alt`/`Shift` latch until the next key and combine with
     soft-keyboard input; `Kbd` toggles the IME explicitly. Holding repeatable
-    keys (arrows, Home/End, PgUp/PgDn, Del/Ins) repeats them. On Android,
-    Volume Down toggles the Ctrl modifier and Volume Up toggles Alt.
+    keys (arrows, Home/End, PgUp/PgDn, Del) repeats them. On Android, Volume
+    Down toggles the Ctrl modifier and Volume Up toggles Alt.
 - Two-finger pinch zooms the font size (10–22) and multi-touch tracks all
   active fingers without breaking the primary gesture.
 - Tap the terminal to open the soft keyboard. **Back** dismisses an open
@@ -221,13 +218,13 @@ screen inside the system bars and IME insets:
   `Ctrl+Insert`/`Shift+Insert`.
 - The settings panel is an edge card over the terminal and scrolls with a
   vertical drag; all controls respect display cutouts, status/navigation bars
-  and the soft keyboard. On Android it includes a storage/background survival
-  guide with **Grant storage access**, rootfs disk usage and **Back up Linux
-  rootfs** / **Restore rootfs backup** plus the two-step **Reset Linux rootfs**
-  confirmation, a **Diagnostics** report (battery optimization, phantom
-  process monitor, `ApplicationExitInfo`), an optional start-on-boot toggle,
-  and a **Remote control** card to enable, copy, regenerate or disable the
-  ADB `RUN_COMMAND` Intent token.
+  and the soft keyboard. It has two tabs: Appearance (light/dark/system mode,
+  colour theme and reset defaults) and Terminal (typography and Starship
+  palette). On Android the Terminal tab also keeps the essential rootfs
+  actions: **Grant storage access**, **Back up Linux rootfs** / **Restore
+  rootfs backup**, and the two-step **Reset Linux rootfs** confirmation. Other
+  options remain available through `config.json` and the guest helper
+  commands.
 - First-launch guest setup shows a progress modal; if extraction fails it
   shows the error and a **Retry** button.
 - The command palette contains 49 actions on desktop; Android filters out only
