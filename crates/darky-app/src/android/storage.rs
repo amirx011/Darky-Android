@@ -141,12 +141,7 @@ pub fn has_all_files_access() -> bool {
 /// Keep the guest cwd policy (`/sdcard` only when accessible, else `/root`)
 /// in sync with the current Android permission state.
 pub fn refresh_storage_access_state() {
-    let allowed = has_all_files_access();
-    // SAFETY: called from Java main thread callbacks or startup before workers.
-    std::env::set_var(
-        "DARKY_ANDROID_STORAGE_ACCESS",
-        if allowed { "1" } else { "0" },
-    );
+    darky_core::pty::set_android_storage_access(has_all_files_access());
 }
 
 /// Ask once per process for shared-storage access on API <= 29. On API 30+

@@ -353,12 +353,17 @@ fn create_font_system() -> FontSystem {
 }
 
 #[cfg(target_os = "android")]
-fn spawn_system_font_loader() -> Option<std::sync::mpsc::Receiver<Vec<Vec<u8>>>> {
+fn spawn_system_font_loader(
+    on_ready: Option<Box<dyn FnOnce() + Send>>,
+) -> Option<std::sync::mpsc::Receiver<Vec<Vec<u8>>>> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     match std::thread::Builder::new()
         .name("darky-system-fonts".into())
         .spawn(move || {
             let _ = tx.send(crate::fonts::load_android_system_font_data());
+            if let Some(wake) = on_ready {
+                wake();
+            }
         })
     {
         Ok(_) => Some(rx),
@@ -650,6 +655,20 @@ fn build_text_areas<'a>(
 
 impl Renderer {
     pub fn new(device: &Device, queue: &Queue, surface_format: TextureFormat) -> Self {
+        Self::new_with_font_wake(device, queue, surface_format, None)
+    }
+
+    /// Like [`Self::new`], invoking `on_fonts_ready` once background Android
+    /// system fallback fonts finish loading so the event loop can wake up
+    /// without periodic polling.
+    pub fn new_with_font_wake(
+        device: &Device,
+        queue: &Queue,
+        surface_format: TextureFormat,
+        on_fonts_ready: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
+        #[cfg(not(target_os = "android"))]
+        let _ = on_fonts_ready;
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("darky globals"),
             size: 16,
@@ -1077,7 +1096,7 @@ impl Renderer {
             frame: 0,
             viewport_size: (0, 0),
             #[cfg(target_os = "android")]
-            pending_system_fonts: spawn_system_font_loader(),
+            pending_system_fonts: spawn_system_font_loader(on_fonts_ready),
         }
     }
 
@@ -1110,6 +1129,8 @@ impl Renderer {
                         self.ui_family = pick_installed_ui_font(&self.font_system);
                         self.installed_cache.clear();
                         self.shaped.clear();
+                        self.swash_cache = SwashCache::new();
+                        self.atlas.trim();
                     }
                     true
                 }
@@ -2101,6 +2122,18 @@ fn choose_alpha_mode(modes: &[CompositeAlphaMode]) -> CompositeAlphaMode {
     }
 }
 
+/// Prefer `OFFSCREEN_FORMAT` so opaque surfaces can take the single-pass
+/// direct path instead of an extra offscreen texture + composite pass.
+fn choose_surface_format(formats: &[TextureFormat]) -> TextureFormat {
+    formats
+        .iter()
+        .copied()
+        .find(|f| *f == OFFSCREEN_FORMAT)
+        .or_else(|| formats.iter().copied().find(|f| f.is_srgb()))
+        .or_else(|| formats.first().copied())
+        .unwrap_or(TextureFormat::Bgra8UnormSrgb)
+}
+
 /// Pick a surface configuration compatible with a transparent window when the
 /// compositor supports it.
 pub fn configure_surface(
@@ -2111,13 +2144,7 @@ pub fn configure_surface(
     height: u32,
 ) -> (SurfaceConfiguration, bool) {
     let caps = surface.get_capabilities(adapter);
-    let format = caps
-        .formats
-        .iter()
-        .copied()
-        .find(|f| f.is_srgb())
-        .or_else(|| caps.formats.first().copied())
-        .unwrap_or(TextureFormat::Bgra8UnormSrgb);
+    let format = choose_surface_format(&caps.formats);
     let alpha_mode = choose_alpha_mode(&caps.alpha_modes);
     let transparent = matches!(
         alpha_mode,
@@ -2309,6 +2336,20 @@ mod tests {
         assert!(!can_render_direct(true, OFFSCREEN_FORMAT));
         assert!(!can_render_direct(false, TextureFormat::Bgra8UnormSrgb));
         assert!(!can_render_direct(false, TextureFormat::Rgba8Unorm));
+    }
+
+    #[test]
+    fn surface_format_prefers_offscreen_format_for_direct_rendering() {
+        let formats = [
+            TextureFormat::Bgra8UnormSrgb,
+            TextureFormat::Rgba8UnormSrgb,
+            TextureFormat::Rgba8Unorm,
+        ];
+        assert_eq!(choose_surface_format(&formats), OFFSCREEN_FORMAT);
+        assert_eq!(
+            choose_surface_format(&[TextureFormat::Bgra8UnormSrgb, TextureFormat::Rgba8Unorm]),
+            TextureFormat::Bgra8UnormSrgb
+        );
     }
 
     #[test]

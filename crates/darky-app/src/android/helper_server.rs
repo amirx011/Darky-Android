@@ -3,6 +3,7 @@ use super::*;
 static HELPER_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static HELPER_RUNNING: AtomicBool = AtomicBool::new(false);
 static HELPER_THREADS: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+static HELPER_SOCKET_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub(crate) fn url_allowed(url: &str) -> bool {
     if url.is_empty() || url.chars().any(|c| c.is_control()) {
@@ -559,10 +560,8 @@ pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
             return;
         }
     };
-    if let Err(err) = listener.set_nonblocking(true) {
-        HELPER_RUNNING.store(false, Ordering::SeqCst);
-        log::warn!("could not configure Darky helper listener: {err}");
-        return;
+    if let Ok(mut slot) = HELPER_SOCKET_PATH.lock() {
+        *slot = Some(paths.helper_socket.clone());
     }
     let _ = fs::set_permissions(&paths.helper_socket, fs::Permissions::from_mode(0o600));
     // The guest sees base/apps at /run/darky, so expose the socket there as
@@ -591,17 +590,16 @@ pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
         match thread::Builder::new()
             .name(format!("darky-helper-{worker}"))
             .spawn(move || loop {
+                let stream = {
+                    let Ok(queue) = rx.lock() else { break };
+                    match queue.recv() {
+                        Ok(stream) => stream,
+                        Err(_) => break,
+                    }
+                };
                 if HELPER_SHUTDOWN.load(Ordering::SeqCst) {
                     break;
                 }
-                let stream = {
-                    let Ok(queue) = rx.lock() else { break };
-                    match queue.recv_timeout(Duration::from_millis(50)) {
-                        Ok(stream) => stream,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                };
                 handle_helper_client(stream);
             }) {
             Ok(handle) => handles.push(handle),
@@ -611,10 +609,12 @@ pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
     match thread::Builder::new()
         .name("darky-helper-server".into())
         .spawn(move || {
-            while !HELPER_SHUTDOWN.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
+            for incoming in listener.incoming() {
+                if HELPER_SHUTDOWN.load(Ordering::SeqCst) {
+                    break;
+                }
+                match incoming {
+                    Ok(stream) => {
                         match tx.try_send(stream) {
                             Ok(()) => {}
                             Err(TrySendError::Full(stream)) => {
@@ -624,20 +624,18 @@ pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
                             Err(TrySendError::Disconnected(_)) => break,
                         }
                     }
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        thread::sleep(Duration::from_millis(10));
-                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(err) => {
+                        if HELPER_SHUTDOWN.load(Ordering::SeqCst) {
+                            break;
+                        }
                         log::warn!("Darky helper socket accept failed: {err}");
                         thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
+            drop(tx);
+            drop(listener);
             HELPER_RUNNING.store(false, Ordering::SeqCst);
         }) {
         Ok(handle) => handles.push(handle),
@@ -658,6 +656,13 @@ pub(crate) fn stop_android_helper_server() {
         return;
     }
     HELPER_SHUTDOWN.store(true, Ordering::SeqCst);
+    if let Some(path) = HELPER_SOCKET_PATH
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+    {
+        let _ = UnixStream::connect(&path);
+    }
     let handles = HELPER_THREADS
         .lock()
         .map(|mut slot| std::mem::take(&mut *slot))

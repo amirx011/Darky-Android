@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Mutex;
 use std::thread;
@@ -15,6 +15,20 @@ pub const GUEST_STORAGE: &str = "/sdcard";
 pub const GUEST_PREFIX: &str = "/usr";
 pub const GUEST_RUN: &str = "/run/darky";
 pub const GUEST_CACHE: &str = "/var/cache/darky";
+
+static ANDROID_STORAGE_ACCESS: AtomicBool = AtomicBool::new(false);
+
+/// Record whether Android shared storage (`/sdcard`) is currently accessible.
+/// Stored in an atomic rather than `std::env::set_var` so Android lifecycle
+/// callbacks can update it safely while PTY, helper and render threads run.
+pub fn set_android_storage_access(allowed: bool) {
+    ANDROID_STORAGE_ACCESS.store(allowed, Ordering::Release);
+}
+
+/// Whether Android shared storage access has been reported as granted.
+pub fn android_storage_access() -> bool {
+    ANDROID_STORAGE_ACCESS.load(Ordering::Acquire)
+}
 
 /// Whether the Android build is running inside its bundled Debian guest.
 pub fn android_guest_active() -> bool {
@@ -58,10 +72,10 @@ pub fn android_guest_host_rootfs() -> Option<PathBuf> {
 /// storage access and `/sdcard` exists; otherwise stay in the guest home so
 /// fresh Android 11+ installs never open a permission-denied directory.
 pub fn android_guest_default_cwd() -> &'static str {
-    let storage_access = std::env::var("DARKY_ANDROID_STORAGE_ACCESS")
-        .map(|value| value == "1")
-        .unwrap_or(false);
-    default_guest_cwd(storage_access, Path::new(GUEST_STORAGE).symlink_metadata().is_ok())
+    default_guest_cwd(
+        android_storage_access(),
+        Path::new(GUEST_STORAGE).symlink_metadata().is_ok(),
+    )
 }
 
 pub(crate) fn default_guest_cwd(storage_access: bool, sdcard_present: bool) -> &'static str {
@@ -1412,6 +1426,14 @@ mod tests {
         assert_eq!(default_guest_cwd(false, true), GUEST_HOME);
         assert_eq!(default_guest_cwd(true, false), GUEST_HOME);
         assert_eq!(default_guest_cwd(false, false), GUEST_HOME);
+    }
+
+    #[test]
+    fn storage_access_flag_updates_atomically() {
+        set_android_storage_access(true);
+        assert!(android_storage_access());
+        set_android_storage_access(false);
+        assert!(!android_storage_access());
     }
 
     #[test]

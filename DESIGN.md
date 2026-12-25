@@ -38,7 +38,7 @@ is no Gradle project and no Kotlin:
   `requestLegacyExternalStorage="true"`, declares the accessible launcher and
   `RUN_COMMAND`/`ACTION_SEND` Activity, the non-exported foreground
   `specialUse` service, the non-exported
-  `dev.darky.darky.fileprovider`, the non-exported `MANAGE_DOCUMENTS`
+  `dev.darky.darky.fileprovider`, the exported `MANAGE_DOCUMENTS`
   `dev.darky.darky.documents` provider, and receives `RUN_COMMAND`,
   `BOOT_COMPLETED` (`RECEIVE_BOOT_COMPLETED`) and `APPWIDGET_UPDATE` with
   widget metadata under `res/xml/darky_widget_info.xml`; it targets API 30
@@ -357,7 +357,7 @@ Additional Android entry points:
 
 `has_all_files_access()` uses `Environment.isExternalStorageManager()` on API
 30+ and the legacy READ/WRITE runtime permission below that. Its result is
-published as `DARKY_ANDROID_STORAGE_ACCESS`; new tabs start in `/sdcard` only
+stored in the thread-safe `ANDROID_STORAGE_ACCESS` atomic flag; new tabs start in `/sdcard` only
 when access is granted and the guest `/sdcard` bind exists, otherwise they stay
 in `/root`. On API <= 29 the app requests legacy READ/WRITE permissions once
 per process; on API 30+ it does not prompt automatically and the guest stays at
@@ -390,9 +390,9 @@ Android uses platform callbacks instead of periodic polling:
   through the `SystemAppearance` channel. `onResume`, surface resize/scale
   changes and focus refresh the system preference as needed.
 - `onResume` and `onRequestPermissionsResult` call
-  `nativeOnStorageStateChanged`, which recomputes
-  `DARKY_ANDROID_STORAGE_ACCESS`, refreshes links as appropriate and wakes the
-  loop.
+  `nativeOnStorageStateChanged`, which recomputes the
+  `ANDROID_STORAGE_ACCESS` atomic flag, refreshes links as appropriate and
+  wakes the loop.
 - On Android `next_config_poll`/`next_cwd_poll` timers are compiled out;
   PTY output drain and `about_to_wait` call `poll_cwds()`, config saves are
   debounced by the existing `save_deadline`, and background tasks such as

@@ -54,6 +54,7 @@ impl ApplicationHandler for App {
         };
         let window: Arc<dyn Window> = Arc::from(window);
         let window_id = window.id();
+        let font_wake_proxy = self.proxy.clone();
         let create_gpu = |backends: Option<wgpu::Backends>| -> Result<(Gpu, Renderer), String> {
             let display_handle = event_loop.owned_display_handle();
             let mut instance_descriptor =
@@ -101,7 +102,13 @@ impl ApplicationHandler for App {
                 size.width.max(1),
                 size.height.max(1),
             );
-            let renderer = Renderer::new(&device, &queue, config.format);
+            let wake_proxy = font_wake_proxy.clone();
+            let renderer = Renderer::new_with_font_wake(
+                &device,
+                &queue,
+                config.format,
+                Some(Box::new(move || wake_proxy.wake_up())),
+            );
             Ok((
                 Gpu {
                     _instance: instance,
@@ -287,6 +294,13 @@ impl ApplicationHandler for App {
         {
             self.poll_android_shared_files();
             self.poll_android_rootfs_task();
+            if self
+                .renderer
+                .as_mut()
+                .is_some_and(|renderer| renderer.poll_system_fonts())
+            {
+                self.request_redraw();
+            }
         }
         self.request_redraw();
         if self.config.close_on_exit && self.tabs.is_empty() {
@@ -524,23 +538,6 @@ impl ApplicationHandler for App {
         let now = Instant::now();
         self.flush_pending_resizes(now);
         let mut wake = now + Duration::from_secs(2);
-        #[cfg(target_os = "android")]
-        {
-            if self
-                .renderer
-                .as_mut()
-                .is_some_and(|renderer| renderer.poll_system_fonts())
-            {
-                self.request_redraw();
-            }
-            if self
-                .renderer
-                .as_ref()
-                .is_some_and(|renderer| renderer.has_pending_system_fonts())
-            {
-                wake = wake.min(now + Duration::from_millis(50));
-            }
-        }
         let mut animation_changed = false;
         for tab in &mut self.tabs {
             if let Some((deadline, ..)) = tab.pending_resize {

@@ -121,13 +121,13 @@ public class DarkyActivity extends NativeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
         activeInstance = new WeakReference<DarkyActivity>(this);
         Intent intent = getIntent();
         if (intent != null && ACTION_EXIT.equals(intent.getAction())) {
             exitSession();
             return;
         }
-        super.onCreate(savedInstanceState);
         installImeInputView();
         installImeInsetsTracking();
         requestNotificationPermissionIfNeeded();
@@ -250,6 +250,7 @@ public class DarkyActivity extends NativeActivity {
             }
             networkCallback = null;
         }
+        pickExecutor.shutdown();
         super.onDestroy();
     }
 
@@ -1044,30 +1045,42 @@ public class DarkyActivity extends NativeActivity {
 
     /** Called from Rust through JNI to focus the IME view and show the IME. */
     public boolean showIme() {
-        ensureImeViewFocused();
-        View target = imeView != null ? imeView : imeDecorView();
-        if (target == null) {
-            return false;
-        }
-        InputMethodManager imm =
-                (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (imm == null) {
-            return false;
-        }
-        return imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT);
+        Boolean shown = runOnMainThreadSync(new MainThreadTask<Boolean>() {
+            @Override
+            public Boolean run() {
+                ensureImeViewFocused();
+                View target = imeView != null ? imeView : imeDecorView();
+                if (target == null) {
+                    return Boolean.FALSE;
+                }
+                InputMethodManager imm =
+                        (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm == null) {
+                    return Boolean.FALSE;
+                }
+                return Boolean.valueOf(
+                        imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT));
+            }
+        }, Boolean.FALSE);
+        return Boolean.TRUE.equals(shown);
     }
 
     /** Called from Rust through JNI to hide the soft keyboard. */
     public void hideIme() {
-        View target = imeView != null ? imeView : imeDecorView();
-        if (target == null) {
-            return;
-        }
-        InputMethodManager imm =
-                (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (imm != null) {
-            imm.hideSoftInputFromWindow(target.getWindowToken(), 0);
-        }
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                View target = imeView != null ? imeView : imeDecorView();
+                if (target == null) {
+                    return;
+                }
+                InputMethodManager imm =
+                        (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.hideSoftInputFromWindow(target.getWindowToken(), 0);
+                }
+            }
+        });
     }
 
     private int imeScreenHeight() {

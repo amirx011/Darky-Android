@@ -15,10 +15,12 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Read/write Storage Access Framework provider exposing the Linux guest's
@@ -89,6 +91,17 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
             return candidatePath.equals(rootPath)
                     || candidatePath.startsWith(rootPath + File.separator);
         } catch (IOException err) {
+            return false;
+        }
+    }
+
+    private static boolean pathExists(File file) {
+        if (file.exists()) {
+            return true;
+        }
+        try {
+            return Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS);
+        } catch (RuntimeException ignored) {
             return false;
         }
     }
@@ -318,7 +331,7 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
             if (!isInside(root, child)) {
                 continue;
             }
-            if (child.getName().toLowerCase().indexOf(query) >= 0) {
+            if (child.getName().toLowerCase(Locale.ROOT).indexOf(query) >= 0) {
                 results.add(child);
             }
             boolean symlink = false;
@@ -340,7 +353,7 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
         if (!ROOT_ID.equals(rootId)) {
             throw new FileNotFoundException("unknown root");
         }
-        String needle = query == null ? "" : query.toLowerCase();
+        String needle = query == null ? "" : query.toLowerCase(Locale.ROOT);
         List<File> results = new ArrayList<File>();
         searchDirectory(root, root, needle, results, 0);
         String[] columns = projectionOr(projection, DEFAULT_DOCUMENT_PROJECTION);
@@ -459,7 +472,7 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
         }
         File root = guestHome(getContext());
         File file = resolveDocument(root, documentId);
-        if (!file.exists()) {
+        if (!pathExists(file)) {
             throw new FileNotFoundException("document does not exist");
         }
         if (!deleteRecursive(file)) {
@@ -519,18 +532,17 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
 
     @Override
     public boolean isChildDocument(String parentDocumentId, String documentId) {
-        if (ROOT_DOCUMENT_ID.equals(parentDocumentId)) {
-            return documentId != null
-                    && (ROOT_DOCUMENT_ID.equals(documentId)
-                            || documentId.startsWith(DOCUMENT_PREFIX));
-        }
         if (parentDocumentId == null || documentId == null) {
             return false;
         }
-        String prefix = parentDocumentId.endsWith("/")
-                ? parentDocumentId
-                : parentDocumentId + "/";
-        return documentId.startsWith(prefix);
+        try {
+            File root = guestHome(getContext());
+            File parent = resolveDocument(root, parentDocumentId);
+            File child = resolveDocument(root, documentId);
+            return isInside(parent, child);
+        } catch (FileNotFoundException err) {
+            return false;
+        }
     }
 
     @Override

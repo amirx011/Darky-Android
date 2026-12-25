@@ -162,6 +162,9 @@ pub(crate) fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
         version_marker,
         helper_socket,
     };
+    // Clear any stale seccomp-probe lock left behind by a crashed run so new
+    // tabs never stall for 10 seconds waiting on a dead process.
+    let _ = fs::remove_dir(paths.host_runtime.join(".darky-proot-seccomp.lock"));
     if let Err(err) = write_launch_wrapper(&paths) {
         log::error!("{err}");
     }
@@ -231,10 +234,7 @@ pub(crate) fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
     );
     set("DARKY_ANDROID_SOCKET", "/run/darky/am.sock".into());
     set("DARKY_ANDROID_SDK_INT", sdk_int.to_string().into());
-    set(
-        "DARKY_ANDROID_STORAGE_ACCESS",
-        if has_all_files_access() { "1" } else { "0" }.into(),
-    );
+    darky_core::pty::set_android_storage_access(has_all_files_access());
 
     if let Ok(mut slot) = ANDROID_GUEST_PATHS.write() {
         *slot = Some(paths.clone());

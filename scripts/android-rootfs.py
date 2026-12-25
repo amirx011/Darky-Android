@@ -295,27 +295,6 @@ fi
 """
 
 OSC7_FISH = r"""# Darky: report the guest working directory via OSC 7.
-__darky_osc7_encode() {
-  local LC_ALL=C
-  local __darky_in="$1"
-  local __darky_out=
-  local __darky_ch
-  while [ -n "$__darky_in" ]; do
-    __darky_ch=${__darky_in%"${__darky_in#?}"}
-    __darky_in=${__darky_in#?}
-    case "$__darky_ch" in
-      [A-Za-z0-9._~/-]) __darky_out=$__darky_out$__darky_ch ;;
-      *) __darky_out=$__darky_out$(printf '%%%02X' "'$__darky_ch") ;;
-    esac
-  done
-  printf '%s' "$__darky_out"
-}
-__darky_osc7_emit() {
-  local __darky_host=${HOSTNAME:-}
-  [ -n "$__darky_host" ] || __darky_host=$(uname -n 2>/dev/null)
-  [ -n "$__darky_host" ] || __darky_host=darky
-  printf '\033]7;file://%s%s\033\\' "$__darky_host" "$(__darky_osc7_encode "$PWD")"
-}
 function __darky_osc7 --on-event fish_prompt
     set -l __darky_host $hostname
     if test -z "$__darky_host"
@@ -336,6 +315,18 @@ HELPER_SYMLINKS = (
     "darky-rc",
     "darky-share",
     "darky-pick-file",
+    "darky-storage-get",
+    "darky-toast",
+    "darky-notification",
+    "darky-notification-cancel",
+    "darky-battery-status",
+    "darky-network-info",
+    "darky-media-scan",
+    "darky-dialog",
+    "darky-vibrate",
+    "darky-reload-settings",
+    "darky-rc-intent-enable",
+    "darky-rc-intent-disable",
 )
 
 # Native host binaries are unpacked from the APK's lib/<abi>/ directory by
