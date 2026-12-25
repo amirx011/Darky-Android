@@ -162,7 +162,7 @@ jobs:
           ls -la "$ANDROID_AVD_HOME"
           "$emulator" -avd darky-smoke \
             -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
-            -gpu swangle \
+            -gpu swangle -feature -Vulkan \
             -camera-back none -camera-front none \
             -memory 2048 > emulator.log 2>&1 &
           emulator_pid=$!
@@ -215,20 +215,21 @@ jobs:
             sleep 2
           done
           echo "emulator boot completed"
-          "$adb" shell input keyevent 82
-          "$adb" shell settings put global window_animation_scale 0
-          "$adb" shell settings put global transition_animation_scale 0
-          "$adb" shell settings put global animator_duration_scale 0
+          timeout 30 "$adb" shell input keyevent 82
+          timeout 30 "$adb" shell settings put global window_animation_scale 0
+          timeout 30 "$adb" shell settings put global transition_animation_scale 0
+          timeout 30 "$adb" shell settings put global animator_duration_scale 0
           echo "installing APK"
           timeout 300 "$adb" install -r -g build/darky-x86_64-debug.apk
-          "$adb" logcat -c
+          timeout 30 "$adb" logcat -c
           echo "starting DarkyActivity"
           timeout 120 "$adb" shell am start -W -n dev.darky.darky/.DarkyActivity
           # Wait for GPU initialization (Vulkan or GLES fallback) and for the
-          # bundled Debian guest extraction to reach the ready state.
+          # bundled Debian guest extraction to reach the ready state. Cap every
+          # adb call so a stalled emulator cannot hang the whole job.
           deadline=$((SECONDS + 360))
           while true; do
-            logs="$("$adb" logcat -d -s darky:V 2>/dev/null || true)"
+            logs="$(timeout 30 "$adb" logcat -d -s darky:V 2>/dev/null || true)"
             has_gpu=0
             has_guest=0
             printf '%s\n' "$logs" | grep -qF "GPU backend initialized" && has_gpu=1 || true
@@ -248,17 +249,17 @@ jobs:
             fi
             sleep 3
           done
-          pid="$("$adb" shell pidof dev.darky.darky | tr -d '\r')"
+          pid="$(timeout 30 "$adb" shell pidof dev.darky.darky | tr -d '\r')"
           test -n "$pid"
           sleep 5
-          "$adb" shell pidof dev.darky.darky | grep -q .
-          if "$adb" logcat -d --pid="$pid" | grep -E "FATAL EXCEPTION|AndroidRuntime: Shutting down VM|SIGSEGV|panicked at" >/dev/null; then
-            "$adb" logcat -d --pid="$pid" >&2
+          timeout 30 "$adb" shell pidof dev.darky.darky | grep -q .
+          if timeout 30 "$adb" logcat -d --pid="$pid" | grep -E "FATAL EXCEPTION|AndroidRuntime: Shutting down VM|SIGSEGV|panicked at" >/dev/null; then
+            timeout 30 "$adb" logcat -d --pid="$pid" >&2 || true
             exit 1
           fi
           echo "smoke ok: pid=$pid"
-          "$adb" logcat -d -s darky:V
-          "$adb" exec-out screencap -p > build/emulator-smoke.png || true
+          timeout 30 "$adb" logcat -d -s darky:V
+          timeout 30 "$adb" exec-out screencap -p > build/emulator-smoke.png || true
 
       - name: Upload smoke logs and screenshot
         if: always()
