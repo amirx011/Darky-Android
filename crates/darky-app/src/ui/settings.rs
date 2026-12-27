@@ -1914,13 +1914,8 @@ impl<'a> FrameBuilder<'a> {
             } else {
                 content_w.min(180.0 * s)
             };
-            let total_w = if show_cancel_restore {
-                button_w * 2.0 + button_gap
-            } else {
-                button_w
-            };
             let button_x = if rtl {
-                x + content_w - total_w
+                x + content_w - button_w
             } else {
                 x
             };

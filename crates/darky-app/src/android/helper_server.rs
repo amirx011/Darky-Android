@@ -16,6 +16,7 @@ fn canonical_allowed_share_path(path: &Path) -> Option<PathBuf> {
         darky_core::pty::android_guest_host_rootfs(),
         darky_core::pty::android_guest_host_home(),
         darky_core::pty::android_guest_host_cache(),
+        darky_core::pty::android_guest_host_tmp(),
         Some(PathBuf::from("/sdcard")),
         Some(PathBuf::from("/storage")),
     ];
