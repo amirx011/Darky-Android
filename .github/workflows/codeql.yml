@@ -1,0 +1,137 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly on Monday at 02:30 UTC
+    - cron: '30 2 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Rust: CodeQL uses rust-analyzer with build-mode none, so no full
+          # cargo build is needed, but rustup/cargo must be available.
+          - language: rust
+            build-mode: none
+          # C/C++: the only C source is packaging/android-helper/darky.c.
+          # build-mode none infers compilation flags from system headers.
+          - language: c-cpp
+            build-mode: none
+          # Java: there is no Gradle/Maven build, so compile the Android Java
+          # layer manually with javac + android.jar between init and analyze.
+          - language: java-kotlin
+            build-mode: manual
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        if: matrix.language == 'rust'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        if: matrix.language == 'rust'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: codeql-rust
+
+      - name: Set up Java
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        if: matrix.language == 'java-kotlin'
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-36'
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          config-file: ./.github/codeql/codeql-config.yml
+
+      - name: Build Java layer
+        if: matrix.language == 'java-kotlin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          platform="$(find "$sdk/platforms" -mindepth 1 -maxdepth 1 -type d -name 'android-*' | sort -V | tail -n 1)"
+          android_jar="$platform/android.jar"
+          test -f "$android_jar"
+
+          build="$RUNNER_TEMP/darky-java"
+          rm -rf "$build"
+          mkdir -p "$build/gen/dev/darky/darky" "$build/classes"
+          cat > "$build/gen/dev/darky/darky/R.java" <<'JAVA'
+          package dev.darky.darky;
+
+          public final class R {
+              public static final class string {
+                  public static final int app_name = 0x7f010001;
+                  public static final int widget_open = 0x7f010002;
+                  public static final int dialog_ok = 0x7f010003;
+                  public static final int importing_file = 0x7f010004;
+                  public static final int share = 0x7f010005;
+              }
+
+              public static final class style {
+                  public static final int DarkyDialogDark = 0x7f020001;
+                  public static final int DarkyDialogLight = 0x7f020002;
+              }
+          }
+          JAVA
+
+          mapfile -t sources < <(find packaging/android/src -type f -name '*.java' | sort)
+          javac -source 8 -target 8 -Xlint:-options \
+            -bootclasspath "$android_jar" \
+            -classpath "$android_jar" \
+            -d "$build/classes" \
+            "${sources[@]}" "$build/gen/dev/darky/darky/R.java"
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
+
+  analyze-actions:
+    name: Analyze (actions)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: actions
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:actions

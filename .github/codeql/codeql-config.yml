@@ -1,0 +1,13 @@
+name: "Darky CodeQL configuration"
+
+# Keep alerts focused on first-party source. Vendored crates, build output,
+# and test-only sources still compile/typecheck as dependencies, but their
+# findings are not reported.
+paths-ignore:
+  - "target/**"
+  - "vendor/**"
+  - "legacy/**"
+  - "tests/**"
+  - "crates/**/tests/**"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
