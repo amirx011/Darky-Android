@@ -192,7 +192,7 @@ runtime:
   digests and produces a separate `native/` directory for the build script;
   `scripts/build-android-runtime.sh` builds proot/talloc from verified sources
   and `scripts/build-android-helper.sh` builds the static C helper. Current
-  revisions are `ROOTFS_FORMAT_REVISION=5`, `RUNTIME_REVISION=13` and
+  revisions are `ROOTFS_FORMAT_REVISION=5`, `RUNTIME_REVISION=14` and
   `HELPER_REVISION=2` in the staging/build scripts. The base package set stays
   small (cached base trees are re-synced when `BASE_PACKAGES` changes and
   `EXCLUDED_BASE_PACKAGES` such as bat, zsh and fastfetch are removed);
@@ -326,11 +326,12 @@ the command to Rust; Rust parses either JSON or shell words and submits it
 asynchronously to the RC dispatcher. `rc-intent-enable` takes no argument:
 it generates a random 128-bit hex token internally (using `/dev/urandom` with
 a fallback PRNG), persists the enabled state and token, and prints the token.
-The remote-control bridge is managed with the guest helper commands
-`darky-rc-intent-enable` (prints the generated token) and
-`darky-rc-intent-disable` (clears the stored token); it is not shown in
-Settings. Notification clicks, file-picker results and RC intents are marshalled through
-the same event-loop wakeup path.
+The remote-control bridge is managed from Settings → Terminal → **Remote
+control** (enable, copy token, regenerate token, disable) and from the guest
+helper commands `darky-rc-intent-enable` (enables and prints the generated
+token) and `darky-rc-intent-disable` (clears the stored token). Notification
+clicks, file-picker results and RC intents are marshalled through the same
+event-loop wakeup path.
 
 Additional Android entry points:
 
@@ -427,15 +428,21 @@ avoiding process exit on EventLoop build failure, and clears the global
 ## Settings, shells and Starship
 
 The settings card is an edge panel over the terminal with two compact tabs
-that apply live and persist atomically: Appearance (Light, Dark, Follow system
-modes, twelve colour tables from six families, and reset defaults) and
-Terminal (typography sliders, Starship palette, and on Android a Bash/Zsh/Fish
-shell selector plus essential rootfs actions: grant storage access,
-backup/restore and two-step reset). Other
-terminal options remain in `config.json` and the guest helper commands. On
-Android the font-family selector is hidden (bundled faces are used) and the
-command palette contains 49 actions on desktop; Android filters out only the
-desktop `font_next` (next font family) action.
+that apply live and persist atomically. **Appearance** offers Light, Dark and
+Follow system modes, twelve colour tables from six families (`blue`, `orange`,
+`purple`, `green`, `teal`, `rose`) and Reset to defaults. **Terminal** contains
+typography sliders (font size, line height, padding); cursor style
+(Block/Bar/Underline) and blink; close tab when shell exits; confirm unsafe
+paste; OSC 52 clipboard write opt-in and read policy (Off/Ask/On); restore
+previous session; Starship palette selection; and on Android a Bash/Zsh/Fish
+shell selector plus its Android sections: rootfs disk usage, backup/restore and
+two-step reset; grant storage access; background survival guide; start on boot;
+background diagnostics; unrestricted-battery shortcut; and Remote control
+(enable, copy/regenerate token, disable). Other terminal options remain in
+`config.json` and the guest helper commands. On Android the font-family
+selector is hidden (bundled faces are used) and the command palette contains
+49 actions on desktop; Android filters out only the desktop `font_next` (next
+font family) action.
 
 Supported shell IDs are `bash`, `zsh` and `fish`; shell lookup checks `/usr/bin`
 and `/bin` inside the guest and stores the chosen path in
@@ -456,7 +463,8 @@ download, checksum via the guest's `sha256sum`, and extraction use the guest's
 `/root/.local/bin/starship` and verified with `--version` inside the guest.
 `~/.config/starship.toml` palette edits write atomically with a backup and
 preserve user customisations when the Darky palette tables are present.
-Fastfetch config is generated for the phone terminal size.
+Fastfetch config is generated for the phone terminal size; the bundled
+templates live in `legacy/fastfetch.jsonc` and `legacy/starship.toml`.
 
 ## Packaging, build and licensing
 

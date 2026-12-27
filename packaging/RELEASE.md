@@ -1,9 +1,8 @@
 # Darky Android — release and distribution strategy
 
 This note records how Darky Android is distributed today and what is required
-before publishing through additional stores. See
-`DARKY_ANDROID_AUDIT_AND_ROADMAP.md` sections 8 and 9 for the Persian
-evaluation of the AVF and desktop-display options and the store policy details.
+before publishing through additional stores, including sideloading, signing,
+CI and store-policy details.
 
 ## Current channels
 
@@ -22,19 +21,59 @@ evaluation of the AVF and desktop-display options and the store policy details.
    `DARKY_ANDROID_KEY_PASS`). Tagged builds fail when the keystore is absent;
    `allow_debug_sign` is only accepted on manual `workflow_dispatch` runs.
 3. The workflow builds each ABI with `scripts/build-android.sh --release`,
-   verifies `zipalign -c 4`, `apksigner verify` and the ABI via
-   `aapt2 dump badging`, then creates the GitHub Release with
-   `darky-android-<version>-arm64-v8a.apk`,
+   verifies `zipalign -c -P 16 4`, `apksigner verify`, the ABI and
+   `targetSdkVersion:'36'` via `aapt2 dump badging`, then creates the GitHub
+   Release with `darky-android-<version>-arm64-v8a.apk`,
    `darky-android-<version>-x86_64.apk` and `SHA256SUMS`.
 4. Never reuse or overwrite an existing release tag; bump `VERSION` instead.
+   The tag must equal `v<VERSION>`.
+5. Manual `workflow_dispatch` runs can set `allow_debug_sign` (test builds
+   without the keystore secret) and `publish_release` (create the GitHub
+   Release for `v<VERSION>` from the built APKs). `allow_debug_sign` is
+   rejected on tag builds; manual release notes state when APKs are
+   debug-signed.
 
 The build already enforces 16 KB `PT_LOAD` alignment on every native library
 and stores native libraries plus guest archives uncompressed. Local builds can
 use `scripts/build-android-release.sh --allow-debug-sign` for testing, but
-those APKs are not release-signed. `ci.yml` also contains an x86_64 Android 35
-emulator smoke test that builds the debug APK and verifies GPU startup, guest
-setup readiness and process stability; real 16 KB-page devices still need a
-manual hardware check.
+those APKs are not release-signed.
+
+### Local builds, installs and sideloading
+
+- Prerequisites: Rust Android targets (`aarch64-linux-android`,
+  `x86_64-linux-android`), JDK 17 (`javac`/`jar`), Python 3 standard library;
+  Android SDK `platform-tools`, `build-tools` (`aapt2`, `d8`, `zipalign`,
+  `apksigner`), platform `android.jar` and NDK clang (`ANDROID_HOME` or
+  `ANDROID_SDK_ROOT`, default `~/Android/Sdk`); host `make`, C compiler,
+  `curl`, `tar`, `patch`/`file`; `qemu-aarch64-static` or `DARKY_QEMU_AARCH64`
+  for cold arm64 Debian staging; `podman` only when the cached Debian base is
+  missing. Cache `$DARKY_ANDROID_CACHE` defaults to `~/.cache/darky/android`;
+  `scripts/android-rootfs.py --offline` only uses verified cached artifacts
+  and never touches the network.
+- Local release builds read `DARKY_ANDROID_KEYSTORE`,
+  `DARKY_ANDROID_KEY_ALIAS`, `DARKY_ANDROID_KEYSTORE_PASS` and optionally
+  `DARKY_ANDROID_KEY_PASS`; pass `--allow-debug-sign` only for test builds.
+- Use `scripts/install-android.sh` (newest `packaging/out/darky-android-*.apk`,
+  signature verified with `apksigner` before `adb install -r`) or run
+  `adb install -r <apk>` directly. Installing over adb avoids the sideload
+  prompt.
+- Installing a GitHub-built APK from a browser or file manager may show Play
+  Protect's unknown-developer / "install unknown apps" trust prompt. This is
+  Android's sideloading confirmation, not a packaging defect; the APK is
+  self-signed because the project does not distribute through Play.
+- If installation fails with a signature mismatch (for example switching
+  between a debug-signed test build and a release-signed build), back up the
+  guest first, then remove the old package with
+  `adb uninstall dev.darky.darky` before installing.
+- The app targets API 36, which avoids the deprecated-target install warning
+  and meets Play's 2026 target API requirement; predictive back is explicitly
+  disabled (`enableOnBackInvokedCallback="false"`) so Back keeps its legacy
+  behavior. Wider public sideload distribution through Google may still
+  require Android developer/package verification or Play Store distribution.
+
+`ci.yml` also contains an x86_64 Android 35 emulator smoke test that builds
+the debug APK and verifies GPU startup, guest setup readiness and process
+stability; real 16 KB-page devices still need a manual hardware check.
 
 ## F-Droid
 
