@@ -228,6 +228,7 @@ pub struct Msg {
     pub rename_tab_placeholder: &'static str,
     pub flow_paused_banner: &'static str,
     pub broadcast_label: &'static str,
+    #[allow(dead_code)]
     pub profiles: &'static str,
     pub selection_block: &'static str,
     pub hint_open: &'static str,
@@ -707,22 +708,6 @@ pub fn fmt_args(template: &str, args: &[&str]) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn locale_and_format_helpers_handle_persian_and_multiple_args() {
-        assert_eq!(lang_from_locale("fa"), Lang::Fa);
-        assert_eq!(lang_from_locale("fa-IR"), Lang::Fa);
-        assert_eq!(lang_from_locale("fa_IR.UTF-8"), Lang::Fa);
-        assert_eq!(lang_from_locale("en-US"), Lang::En);
-        assert_eq!(lang_from_locale("fat"), Lang::En);
-        assert_eq!(fmt_args("{} / {} / {}", &["a", "b", "c"]), "a / b / c");
-        assert_eq!(fmt_args("no placeholder", &["a"]), "no placeholder");
-    }
-}
-
 /// Localized command palette labels keyed by action id.
 pub fn palette_label(lang: Lang, id: &str) -> Option<&'static str> {
     let label = match (lang, id) {
@@ -883,4 +868,20 @@ pub fn fmt_px(lang: Lang, value: f32) -> String {
 
 pub fn fmt_ratio(lang: Lang, value: f32) -> String {
     fmt_num(lang, &format!("{:.2}", value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locale_and_format_helpers_handle_persian_and_multiple_args() {
+        assert_eq!(lang_from_locale("fa"), Lang::Fa);
+        assert_eq!(lang_from_locale("fa-IR"), Lang::Fa);
+        assert_eq!(lang_from_locale("fa_IR.UTF-8"), Lang::Fa);
+        assert_eq!(lang_from_locale("en-US"), Lang::En);
+        assert_eq!(lang_from_locale("fat"), Lang::En);
+        assert_eq!(fmt_args("{} / {} / {}", &["a", "b", "c"]), "a / b / c");
+        assert_eq!(fmt_args("no placeholder", &["a"]), "no placeholder");
+    }
 }

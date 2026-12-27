@@ -125,9 +125,7 @@ pub(crate) fn dispatch_cli(
     snippets_file: &Path,
     ssh_config: Option<&Path>,
 ) -> Option<CliOutcome> {
-    let Some(first) = args.first() else {
-        return None;
-    };
+    let first = args.first()?;
     let (rest, mut force_sftp) = match first.as_str() {
         "ssh" => (&args[1..], false),
         "sftp" => (&args[1..], true),

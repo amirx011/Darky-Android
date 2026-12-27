@@ -6,7 +6,7 @@ use super::*;
 pub(crate) fn resolve_placement_origin(
     placement: &Placement,
     placements: &[&Placement],
-    placeholder_origins: &HashMap<(u32, u32), (u64, usize)>,
+    placeholder_origins: &PlaceholderOrigins,
     depth: usize,
 ) -> Option<(i64, i64)> {
     if placement.parent_image_id == 0 && placement.parent_placement_id == 0 {
@@ -32,6 +32,9 @@ pub(crate) fn resolve_placement_origin(
     ))
 }
 
+type PlaceholderGroups = HashMap<(u32, u32), Vec<(u64, usize, PlaceholderInfo)>>;
+type PlaceholderOrigins = HashMap<(u32, u32), (u64, usize)>;
+
 /// Decode `U+10EEEE` placeholder cells on the visible screen and group them
 /// by `(image_id, placement_id)`. Also returns the top-left placeholder cell
 /// of each virtual placement for relative-child resolution.
@@ -40,12 +43,9 @@ pub(crate) fn collect_placeholders(
     top_abs: i64,
     rows: usize,
     scroll: usize,
-) -> (
-    HashMap<(u32, u32), Vec<(u64, usize, PlaceholderInfo)>>,
-    HashMap<(u32, u32), (u64, usize)>,
-) {
-    let mut groups: HashMap<(u32, u32), Vec<(u64, usize, PlaceholderInfo)>> = HashMap::new();
-    let mut origins: HashMap<(u32, u32), (u64, usize)> = HashMap::new();
+) -> (PlaceholderGroups, PlaceholderOrigins) {
+    let mut groups: PlaceholderGroups = HashMap::new();
+    let mut origins: PlaceholderOrigins = HashMap::new();
     for row in 0..rows {
         let Some(line) = term.view_line(row, scroll) else {
             continue;
@@ -500,6 +500,7 @@ pub enum HitAction {
     BroadcastToggle,
     ZoomToggle,
     FlowResume,
+    #[allow(dead_code)]
     PaletteCommand(String),
     HintPick(usize),
     HintOpen(usize),

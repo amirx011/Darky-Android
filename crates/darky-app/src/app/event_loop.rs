@@ -130,14 +130,13 @@ impl ApplicationHandler for App {
         // whole instance/surface/device chain with GLES if Vulkan is absent or
         // fails. Each failed attempt drops its Vulkan surface before EGL touches
         // the native window, avoiding the "already connected" conflict.
-        let mut attempts: Vec<Option<wgpu::Backends>> = Vec::new();
         #[cfg(target_os = "android")]
-        {
-            attempts.push(Some(wgpu::Backends::VULKAN));
-            attempts.push(Some(wgpu::Backends::GL));
-        }
+        let attempts: Vec<Option<wgpu::Backends>> = vec![
+            Some(wgpu::Backends::VULKAN),
+            Some(wgpu::Backends::GL),
+        ];
         #[cfg(not(target_os = "android"))]
-        attempts.push(None);
+        let attempts: Vec<Option<wgpu::Backends>> = vec![None];
         let mut created: Option<(Gpu, Renderer)> = None;
         for backends in attempts {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

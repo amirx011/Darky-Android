@@ -8,24 +8,7 @@ static HELPER_SOCKET_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PACK_INSTALL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn canonical_allowed_share_path(path: &Path) -> Option<PathBuf> {
-    let resolved = fs::canonicalize(path).ok()?;
-    if !resolved.is_file() {
-        return None;
-    }
-    let roots = [
-        darky_core::pty::android_guest_host_rootfs(),
-        darky_core::pty::android_guest_host_home(),
-        darky_core::pty::android_guest_host_cache(),
-        darky_core::pty::android_guest_host_tmp(),
-        Some(PathBuf::from("/sdcard")),
-        Some(PathBuf::from("/storage")),
-    ];
-    let allowed = roots
-        .into_iter()
-        .flatten()
-        .filter_map(|root| fs::canonicalize(root).ok())
-        .any(|root| resolved.starts_with(&root));
-    allowed.then_some(resolved)
+    crate::rootfs_util::canonical_allowed_share_path(path)
 }
 
 pub(crate) fn url_allowed(url: &str) -> bool {

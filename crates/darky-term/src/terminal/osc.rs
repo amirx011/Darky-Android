@@ -310,7 +310,7 @@ impl Terminal {
                     scale = value.parse::<u8>().unwrap_or(1).clamp(1, 7);
                 }
                 "w" => {
-                    width = value.parse::<u8>().unwrap_or(0).min(255);
+                    width = value.parse::<u8>().unwrap_or(0);
                 }
                 "n" => {
                     num = value.parse::<u8>().unwrap_or(1).max(1);
@@ -1009,13 +1009,12 @@ pub(crate) fn sanitize_notification(input: &str, max_chars: usize) -> String {
 }
 
 pub(crate) fn append_capped(target: &mut String, text: &str, max_chars: usize) {
-    let mut count = target.chars().count();
-    for ch in text.chars() {
+    let start = target.chars().count();
+    for (count, ch) in (start..).zip(text.chars()) {
         if count >= max_chars {
             break;
         }
         target.push(ch);
-        count += 1;
     }
 }
 
@@ -1102,7 +1101,7 @@ pub(crate) fn format_rgb_osc(rgb: Rgb) -> String {
 /// and only absolute, valid UTF-8 paths survive strict percent-decoding.
 pub(crate) fn parse_osc7(rest: &str) -> Option<String> {
     let raw = rest
-        .split(|ch| ch == '?' || ch == '#')
+        .split(['?', '#'])
         .next()
         .unwrap_or("");
     if raw.len() < 7 || !raw.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {

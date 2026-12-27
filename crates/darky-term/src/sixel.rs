@@ -106,10 +106,8 @@ impl Canvas {
         if w == 0 || h == 0 {
             return None;
         }
-        if w > self.width || h > self.height {
-            if !self.ensure(w, h) {
-                return None;
-            }
+        if (w > self.width || h > self.height) && !self.ensure(w, h) {
+            return None;
         }
         let rgba = if self.cap_w == self.width && self.cap_h == self.height {
             self.data
@@ -153,17 +151,17 @@ fn default_palette() -> [[u8; 3]; 256] {
     ];
     palette[..16].copy_from_slice(&base);
     let levels = [0u8, 95, 135, 175, 215, 255];
-    for i in 16..232 {
+    for (i, slot) in palette.iter_mut().enumerate().take(232).skip(16) {
         let idx = i - 16;
-        palette[i] = [
+        *slot = [
             levels[idx / 36],
             levels[(idx / 6) % 6],
             levels[idx % 6],
         ];
     }
-    for i in 0..24 {
+    for (i, slot) in palette.iter_mut().skip(232).take(24).enumerate() {
         let v = (8 + i * 10) as u8;
-        palette[232 + i] = [v, v, v];
+        *slot = [v, v, v];
     }
     palette
 }

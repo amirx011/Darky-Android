@@ -489,19 +489,17 @@ impl Terminal {
                             self.title_stack_kinds.push(ps as u8);
                         }
                     }
-                    23 => {
-                        if ps <= 2 {
-                            if let Some((icon, title)) = self.title_stack.pop() {
-                                let _ = self.title_stack_kinds.pop();
-                                match ps {
-                                    0 => {
-                                        self.icon_title = icon;
-                                        self.title = title;
-                                    }
-                                    1 => self.icon_title = icon,
-                                    2 => self.title = title,
-                                    _ => {}
+                    23 if ps <= 2 => {
+                        if let Some((icon, title)) = self.title_stack.pop() {
+                            let _ = self.title_stack_kinds.pop();
+                            match ps {
+                                0 => {
+                                    self.icon_title = icon;
+                                    self.title = title;
                                 }
+                                1 => self.icon_title = icon,
+                                2 => self.title = title,
+                                _ => {}
                             }
                         }
                     }
@@ -585,8 +583,13 @@ impl Terminal {
                 let mut changed = Vec::new();
                 {
                     let s = self.active_screen_mut();
-                    for y in y1..=y2 {
-                        let line = &mut s.lines[y];
+                    for (y, line) in s
+                        .lines
+                        .iter_mut()
+                        .enumerate()
+                        .take(y2 + 1)
+                        .skip(y1)
+                    {
                         for cell in &mut line.cells[x1..=x2] {
                             *cell = Cell::blank(&pen);
                         }
@@ -594,7 +597,7 @@ impl Terminal {
                         while x <= x2 {
                             let mut cell = Cell::from_pen(&pen);
                             cell.ch = ch;
-                            if wide && x + 1 <= x2 && x + 1 < cols {
+                            if wide && x < x2 && x + 1 < cols {
                                 cell.width = 2;
                                 line.cells[x] = cell;
                                 let mut spacer = Cell::from_pen(&pen);
@@ -647,8 +650,13 @@ impl Terminal {
                 let mut changed = Vec::new();
                 {
                     let s = self.active_screen_mut();
-                    for y in y1..=y2 {
-                        let line = &mut s.lines[y];
+                    for (y, line) in s
+                        .lines
+                        .iter_mut()
+                        .enumerate()
+                        .take(y2 + 1)
+                        .skip(y1)
+                    {
                         for cell in &mut line.cells[x1..=x2] {
                             for &(code, sub) in &ops {
                                 apply_dec_attr(&mut cell.attrs, code, sub, toggle);
@@ -811,10 +819,8 @@ impl Terminal {
                 let flags = self.kitty_keyboard().flags;
                 self.push_response(format!("\x1b[?{}u", flags).as_bytes());
             }
-            b'p' => {
-                if first == 1 {
-                    // DECRQM? ignore
-                }
+            b'p' if first == 1 => {
+                // DECRQM? ignore
             }
             _ => {}
         }

@@ -52,6 +52,7 @@ impl<'a> FrameBuilder<'a> {
         );
     }
 
+    #[cfg(target_os = "android")]
     fn settings_action_button(
         &mut self,
         rect: Rect,

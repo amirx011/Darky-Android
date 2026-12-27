@@ -472,7 +472,7 @@ where
     let mut lo = 0usize;
     let mut hi = clusters;
     while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
+        let mid = lo + (hi - lo).div_ceil(2);
         let prefix = &text[..boundaries[mid]];
         let mut candidate = String::with_capacity(prefix.len() + '…'.len_utf8());
         candidate.push_str(prefix);
@@ -512,6 +512,22 @@ mod tests {
         let elided = elide_to_width(&long, 32.0, &mut counted);
         assert_eq!(elided, format!("{}…", "x".repeat(31)));
         assert!(calls <= 10, "expected O(log n) measurements, got {calls}");
+
+        // Persian and ZWJ/flag grapheme clusters stay intact at every cut.
+        let persian = "سلام دنیا 👨‍👩‍👧‍👦 🇮🇷 e\u{0301}";
+        let width = |value: &str| value.graphemes(true).count() as f32;
+        let clusters: Vec<&str> = persian.graphemes(true).collect();
+        for limit in 0..=clusters.len() {
+            let elided = elide_to_width(persian, limit as f32, width);
+            match limit {
+                0 => assert_eq!(elided, ""),
+                n if n >= clusters.len() => assert_eq!(elided, persian),
+                n => {
+                    let expected = format!("{}…", clusters[..n - 1].concat());
+                    assert_eq!(elided, expected, "limit {limit}");
+                }
+            }
+        }
     }
 
     fn cell_line(text: &str, cols: usize) -> Vec<Option<char>> {
@@ -753,6 +769,7 @@ mod tests {
         ));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn test_placement(
         image_id: u32,
         placement_id: u32,

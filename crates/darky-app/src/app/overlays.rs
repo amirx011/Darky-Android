@@ -830,8 +830,7 @@ impl App {
     /// on Select All) must not run per frame.
     pub(crate) fn refresh_selection_extras(&mut self) {
         let key = self.tabs.get(self.active).and_then(|tab| {
-            tab.selection
-                .map(|selection| (tab.id, selection, self.lang))
+            selection_extras_cache_key(tab.id, tab.selection, self.lang)
         });
         if key == self.selection_extras_key {
             return;
@@ -842,47 +841,10 @@ impl App {
     }
 
     fn compute_selection_extras(&self) -> Vec<(String, HitAction)> {
-        let msg = messages(self.lang);
-        let mut extras = Vec::new();
         let Some(tab) = self.tabs.get(self.active) else {
-            return extras;
+            return Vec::new();
         };
-        let Some(selection) = tab.selection else {
-            return extras;
-        };
-        let ((start_row, start_col), (end_row, _)) = selection.normalized();
-        let selected_text = selection_text_for(&tab.terminal, Some(selection));
-        let url = selected_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| looks_like_url(text))
-            .map(str::to_string)
-            .or_else(|| {
-                let view_row = tab.terminal.viewport_row(start_row)?;
-                url_at_view_cell(&tab.terminal, view_row, start_col)
-            })
-            .or_else(|| {
-                let line = tab.terminal.absolute_line(start_row)?;
-                let id = line.cells.get(start_col)?.hyperlink?;
-                tab.terminal.hyperlinks.get(&id).cloned()
-            });
-        if let Some(url) = url {
-            extras.push((
-                msg.open_url.to_string(),
-                HitAction::SelectionOpenUrl(url),
-            ));
-        }
-        let marks = tab.terminal.shell_marks();
-        if command_output_range(marks, start_row as i64).is_some()
-            || command_output_range(marks, end_row as i64).is_some()
-        {
-            extras.push((msg.select_output.to_string(), HitAction::SelectionOutputBlock));
-        }
-        #[cfg(target_os = "android")]
-        if selected_text.as_deref().is_some_and(|text| !text.is_empty()) {
-            extras.push((msg.share.to_string(), HitAction::SelectionShare));
-        }
-        extras
+        selection_extras_for(&tab.terminal, tab.selection, self.lang)
     }
 
     pub(crate) fn select_output_block_for_selection(&mut self) {
@@ -935,5 +897,141 @@ impl App {
         } else {
             self.show_toast(msg.copy_failed, true);
         }
+    }
+}
+
+fn selection_extras_cache_key(
+    tab_id: usize,
+    selection: Option<Selection>,
+    lang: Lang,
+) -> Option<(usize, Selection, Lang)> {
+    selection.map(|selection| (tab_id, selection, lang))
+}
+
+/// Pure selection-action computation: URL/OSC 8 detection plus shell output
+/// block selection, using the active UI language for labels.
+pub(crate) fn selection_extras_for(
+    term: &Terminal,
+    selection: Option<Selection>,
+    lang: Lang,
+) -> Vec<(String, HitAction)> {
+    let msg = messages(lang);
+    let mut extras = Vec::new();
+    let Some(selection) = selection else {
+        return extras;
+    };
+    let ((start_row, start_col), (end_row, _)) = selection.normalized();
+    let selected_text = selection_text_for(term, Some(selection));
+    let url = selected_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| looks_like_url(text))
+        .map(str::to_string)
+        .or_else(|| {
+            let view_row = term.viewport_row(start_row)?;
+            url_at_view_cell(term, view_row, start_col)
+        })
+        .or_else(|| {
+            let line = term.absolute_line(start_row)?;
+            let id = line.cells.get(start_col)?.hyperlink?;
+            term.hyperlinks.get(&id).cloned()
+        });
+    if let Some(url) = url {
+        extras.push((
+            msg.open_url.to_string(),
+            HitAction::SelectionOpenUrl(url),
+        ));
+    }
+    let marks = term.shell_marks();
+    if command_output_range(marks, start_row as i64).is_some()
+        || command_output_range(marks, end_row as i64).is_some()
+    {
+        extras.push((msg.select_output.to_string(), HitAction::SelectionOutputBlock));
+    }
+    #[cfg(target_os = "android")]
+    if selected_text.as_deref().is_some_and(|text| !text.is_empty()) {
+        extras.push((msg.share.to_string(), HitAction::SelectionShare));
+    }
+    extras
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_extras_cache_key_tracks_tab_selection_and_language() {
+        let selection = Selection {
+            anchor: (1, 0),
+            head: (1, 4),
+            mode: SelectionMode::Linear,
+        };
+        let base = selection_extras_cache_key(1, Some(selection), Lang::En);
+        assert!(base.is_some());
+        assert_ne!(base, selection_extras_cache_key(2, Some(selection), Lang::En));
+        assert_ne!(base, selection_extras_cache_key(1, Some(selection), Lang::Fa));
+        assert_ne!(
+            base,
+            selection_extras_cache_key(
+                1,
+                Some(Selection {
+                    anchor: (1, 1),
+                    head: (1, 4),
+                    mode: SelectionMode::Linear,
+                }),
+                Lang::En
+            )
+        );
+        assert_eq!(selection_extras_cache_key(1, None, Lang::En), None);
+    }
+
+    #[test]
+    fn selection_extras_recompute_for_language_and_selection_changes() {
+        let mut term = Terminal::new(40, 4, 100);
+        term.feed(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\
+              \x1b]133;C\x07https://example.com\r\n\x1b]133;D;0\x07",
+        );
+        let url_selection = Selection {
+            anchor: (1, 0),
+            head: (1, 18),
+            mode: SelectionMode::Linear,
+        };
+
+        let en = selection_extras_for(&term, Some(url_selection), Lang::En);
+        let en_url = messages(Lang::En).open_url;
+        let en_output = messages(Lang::En).select_output;
+        assert!(en.iter().any(|(label, action)| {
+            label == en_url
+                && matches!(action, HitAction::SelectionOpenUrl(url) if url == "https://example.com")
+        }));
+        assert!(en.iter().any(|(label, _)| label == en_output));
+
+        // Switching UI language changes the labels but keeps the actions.
+        let fa = selection_extras_for(&term, Some(url_selection), Lang::Fa);
+        let fa_labels: Vec<&str> = fa.iter().map(|(label, _)| label.as_str()).collect();
+        assert!(fa_labels.contains(&messages(Lang::Fa).open_url));
+        assert!(fa_labels.contains(&messages(Lang::Fa).select_output));
+        assert!(!fa_labels.contains(&en_url));
+
+        // Moving the selection off the URL clears the URL action; selecting
+        // the trailing prompt row avoids the "select output" action too.
+        let plain = Selection {
+            anchor: (2, 0),
+            head: (2, 0),
+            mode: SelectionMode::Linear,
+        };
+        let extras = selection_extras_for(&term, Some(plain), Lang::En);
+        assert!(
+            !extras
+                .iter()
+                .any(|(_, action)| matches!(action, HitAction::SelectionOpenUrl(_))),
+            "{extras:?}"
+        );
+        assert!(
+            !extras.iter().any(|(label, _)| label == en_output),
+            "{extras:?}"
+        );
+        assert!(selection_extras_for(&term, None, Lang::En).is_empty());
     }
 }

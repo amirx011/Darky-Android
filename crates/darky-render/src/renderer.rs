@@ -287,7 +287,7 @@ fn linear_color(color: [f32; 4]) -> [f32; 4] {
 }
 
 fn quad_instance(quad: Quad) -> Option<QuadInstance> {
-    if !(quad.w > 0.0 /* finite positive */) || !(quad.h > 0.0) {
+    if !(quad.w.is_finite() && quad.w > 0.0) || !(quad.h.is_finite() && quad.h > 0.0) {
         return None;
     }
     // Axis-aligned rectangles snap to whole pixels so neighbours never leave seams.
@@ -663,7 +663,8 @@ fn build_text_areas<'a>(
         .collect()
 }
 
-fn prepare_text_areas<'a>(
+#[allow(clippy::too_many_arguments)]
+fn prepare_text_areas(
     renderer: &mut TextRenderer,
     device: &Device,
     queue: &Queue,
@@ -673,7 +674,7 @@ fn prepare_text_areas<'a>(
     swash_cache: &mut SwashCache,
     items: &[TextItem],
     keys: &[(ShapeCacheKey, usize)],
-    shaped: &'a HashMap<ShapeCacheKey, Vec<ShapedEntry>>,
+    shaped: &HashMap<ShapeCacheKey, Vec<ShapedEntry>>,
     width: u32,
     height: u32,
 ) -> Result<(), PrepareError> {
@@ -690,7 +691,7 @@ fn prepare_text_areas<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_frame_text_layers<'a>(
+fn prepare_frame_text_layers(
     text_renderer: &mut TextRenderer,
     ui_text_renderer: &mut TextRenderer,
     overlay_text_renderer: &mut TextRenderer,
@@ -706,7 +707,7 @@ fn prepare_frame_text_layers<'a>(
     term_keys: &[(ShapeCacheKey, usize)],
     ui_keys: &[(ShapeCacheKey, usize)],
     overlay_keys: &[(ShapeCacheKey, usize)],
-    shaped: &'a HashMap<ShapeCacheKey, Vec<ShapedEntry>>,
+    shaped: &HashMap<ShapeCacheKey, Vec<ShapedEntry>>,
     width: u32,
     height: u32,
 ) -> [Result<(), PrepareError>; 3] {
@@ -1670,15 +1671,11 @@ impl Renderer {
         let tick = self.image_tick;
         for (id, image) in images {
             let needs_upload = match self.images.get_mut(id) {
-                Some(existing) => {
-                    if existing.generation == image.generation {
-                        existing.last_used = tick;
-                        false
-                    } else {
-                        true
-                    }
+                Some(existing) if existing.generation == image.generation => {
+                    existing.last_used = tick;
+                    false
                 }
-                None => true,
+                _ => true,
             };
             if !needs_upload || image.width == 0 || image.height == 0 {
                 continue;
@@ -2415,6 +2412,15 @@ mod tests {
         quad.w = 4.0;
         quad.h = 4.0;
         assert!(quad_instance(quad).is_some());
+        // Non-finite extents must never reach the GPU instance buffer.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            quad.w = bad;
+            quad.h = 4.0;
+            assert!(quad_instance(quad).is_none(), "width {bad} must be skipped");
+            quad.w = 4.0;
+            quad.h = bad;
+            assert!(quad_instance(quad).is_none(), "height {bad} must be skipped");
+        }
     }
 
     #[test]

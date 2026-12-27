@@ -239,14 +239,12 @@ impl App {
                         let text = self.read_clipboard_target(&targets);
                         self.send_osc52_read_reply(pty_id, &targets, &text);
                     }
-                    "ask" => {
-                        if self.pending_clipboard_read.is_none() {
-                            self.pending_clipboard_read = Some(PendingClipboardRead {
-                                tab_id,
-                                kind: ClipboardReadKind::Osc52 { targets },
-                            });
-                            self.request_redraw();
-                        }
+                    "ask" if self.pending_clipboard_read.is_none() => {
+                        self.pending_clipboard_read = Some(PendingClipboardRead {
+                            tab_id,
+                            kind: ClipboardReadKind::Osc52 { targets },
+                        });
+                        self.request_redraw();
                     }
                     _ => {}
                 },
@@ -301,14 +299,12 @@ impl App {
                 MimeClipboardRequest::Read { mime, id } => {
                     match self.config.osc52_read_policy.as_str() {
                         "on" => self.send_mime_read_reply(pty_id, &mime, id.as_deref()),
-                        "ask" => {
-                            if self.pending_clipboard_read.is_none() {
-                                self.pending_clipboard_read = Some(PendingClipboardRead {
-                                    tab_id,
-                                    kind: ClipboardReadKind::Mime { mime, id },
-                                });
-                                self.request_redraw();
-                            }
+                        "ask" if self.pending_clipboard_read.is_none() => {
+                            self.pending_clipboard_read = Some(PendingClipboardRead {
+                                tab_id,
+                                kind: ClipboardReadKind::Mime { mime, id },
+                            });
+                            self.request_redraw();
                         }
                         _ => {}
                     }
@@ -395,9 +391,9 @@ impl App {
                 WindowOp::Toggle => window.fullscreen().is_none(),
             };
             if want {
-                let _ = window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
             } else {
-                let _ = window.set_fullscreen(None);
+                window.set_fullscreen(None);
             }
         }
     }
@@ -676,81 +672,73 @@ impl App {
             .as_ref()
             .filter(|pending| pending.tab_id == tab_id)
             .map(|pending| pending.kind);
-        if let Some(kind) = pending_kind {
-            // Guest `rz`/`sz` repeats initiation headers while the confirmation
-            // modal is open. Strip them so they never print as garbage.
-            let tail = &mut self.tabs[index].zmodem_tail;
-            return zmodem::strip_pending_headers(tail, &data, kind);
-        }
         let upload_pick = self
             .zmodem_pick
             .as_ref()
             .is_some_and(|pending| pending.tab_id == tab_id);
-        if upload_pick {
-            let tail = &mut self.tabs[index].zmodem_tail;
-            return zmodem::strip_pending_headers(tail, &data, zmodem::ZmodemKind::Upload);
-        }
-        if self.zmodem.is_some()
+        // Guest `rz`/`sz` repeats initiation headers while the confirmation
+        // modal or file picker is open. Strip them so they never leak.
+        let strip = pending_kind.or_else(|| upload_pick.then_some(zmodem::ZmodemKind::Upload));
+        let blocked = self.zmodem.is_some()
             || self.pending_zmodem.is_some()
-            || self.zmodem_pick.is_some()
-        {
-            return data;
-        }
-        let mut combined = std::mem::take(&mut self.tabs[index].zmodem_tail);
-        combined.extend_from_slice(&data);
-        if let Some(found) = zmodem::detect(&combined) {
-            let prefix = combined[..found.start].to_vec();
-            let protocol = combined[found.start..].to_vec();
-            let pty_id = self.tabs[index].pty;
-            if let Some(pty_id) = pty_id {
-                match found.kind {
-                    zmodem::ZmodemKind::Download => {
-                        let (host_dir, guest_cwd) = Self::zmodem_download_target();
-                        let destination = guest_cwd
-                            .map(str::to_string)
-                            .unwrap_or_else(|| host_dir.display().to_string());
-                        self.pending_zmodem = Some(PendingZmodem {
-                            tab_id,
-                            pty_id,
-                            kind: found.kind,
-                            protocol,
-                            destination,
-                            host_dir: Some(host_dir),
-                            guest_cwd: guest_cwd.map(str::to_string),
-                        });
-                        self.request_redraw();
-                        return prefix;
-                    }
-                    zmodem::ZmodemKind::Upload => {
-                        let destination = self
-                            .tabs
-                            .get(index)
-                            .map(|tab| tab.cwd.clone())
-                            .filter(|cwd| !cwd.is_empty())
-                            .unwrap_or_else(|| "/".to_string());
-                        self.pending_zmodem = Some(PendingZmodem {
-                            tab_id,
-                            pty_id,
-                            kind: found.kind,
-                            protocol,
-                            destination,
-                            host_dir: None,
-                            guest_cwd: None,
-                        });
-                        self.request_redraw();
-                        return prefix;
+            || self.zmodem_pick.is_some();
+        let action = {
+            let tail = &mut self.tabs[index].zmodem_tail;
+            zmodem::scan_chunk(tail, &data, strip, blocked)
+        };
+        match action {
+            zmodem::ChunkAction::Pass(bytes) => bytes,
+            zmodem::ChunkAction::Pending {
+                kind,
+                prefix,
+                protocol,
+            } => {
+                let pty_id = self.tabs[index].pty;
+                if let Some(pty_id) = pty_id {
+                    match kind {
+                        zmodem::ZmodemKind::Download => {
+                            let (host_dir, guest_cwd) = Self::zmodem_download_target();
+                            let destination = guest_cwd
+                                .map(str::to_string)
+                                .unwrap_or_else(|| host_dir.display().to_string());
+                            self.pending_zmodem = Some(PendingZmodem {
+                                tab_id,
+                                pty_id,
+                                kind,
+                                protocol,
+                                destination,
+                                host_dir: Some(host_dir),
+                                guest_cwd: guest_cwd.map(str::to_string),
+                            });
+                            self.request_redraw();
+                            return prefix;
+                        }
+                        zmodem::ZmodemKind::Upload => {
+                            let destination = self
+                                .tabs
+                                .get(index)
+                                .map(|tab| tab.cwd.clone())
+                                .filter(|cwd| !cwd.is_empty())
+                                .unwrap_or_else(|| "/".to_string());
+                            self.pending_zmodem = Some(PendingZmodem {
+                                tab_id,
+                                pty_id,
+                                kind,
+                                protocol,
+                                destination,
+                                host_dir: None,
+                                guest_cwd: None,
+                            });
+                            self.request_redraw();
+                            return prefix;
+                        }
                     }
                 }
+                let mut out = prefix;
+                out.extend_from_slice(&protocol);
+                out
             }
-            let mut out = prefix;
-            out.extend_from_slice(&protocol);
-            return out;
         }
-        let hold = zmodem::marker_hold_back(&combined);
-        let split = combined.len().saturating_sub(hold);
-        self.tabs[index].zmodem_tail = combined[split..].to_vec();
-        combined.truncate(split);
-        combined
     }
 
     pub(crate) fn drain_pty_events(&mut self) {

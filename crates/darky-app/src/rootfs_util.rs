@@ -4,14 +4,105 @@
 //! filtering, disk-usage walk and size formatting can be unit tested on the
 //! host offline.
 
-#![cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 const L2S_PREFIX: &[u8] = b".l2s.";
+
+/// Resolve a file path and ensure its canonical location stays under one of
+/// `roots`. Symlinks are resolved first, so a link inside an allowed root that
+/// points into private app storage is rejected.
+pub(crate) fn canonical_allowed_path<I>(path: &Path, roots: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let resolved = fs::canonicalize(path).ok()?;
+    if !resolved.is_file() {
+        return None;
+    }
+    let allowed = roots
+        .into_iter()
+        .filter_map(|root| fs::canonicalize(root).ok())
+        .any(|root| resolved.starts_with(&root));
+    allowed.then_some(resolved)
+}
+
+/// Roots the Android `darky share` helper may read files from.
+pub(crate) fn canonical_allowed_share_path(path: &Path) -> Option<PathBuf> {
+    let roots = [
+        darky_core::pty::android_guest_host_rootfs(),
+        darky_core::pty::android_guest_host_home(),
+        darky_core::pty::android_guest_host_cache(),
+        darky_core::pty::android_guest_host_tmp(),
+        Some(PathBuf::from("/sdcard")),
+        Some(PathBuf::from("/storage")),
+    ];
+    canonical_allowed_path(path, roots.into_iter().flatten())
+}
+
+/// Validate an archive member name for extraction. Absolute paths, NUL bytes
+/// and any `..` component are rejected before touching the destination.
+pub(crate) fn safe_relative_bytes(name: &[u8]) -> Option<PathBuf> {
+    if name.starts_with(b"/") || name.contains(&0) {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for component in name.split(|byte| *byte == b'/') {
+        match component {
+            b"" | b"." => {}
+            b".." => return None,
+            part => out.push(OsStr::from_bytes(part)),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Whether an archive symlink target stays within the guest root relative to
+/// its containing entry. Absolute guest targets are allowed as long as they
+/// contain no `..` traversal above the root.
+pub(crate) fn safe_zip_symlink_target(relative: &Path, target: &Path) -> bool {
+    if target.as_os_str().is_empty() {
+        return false;
+    }
+    if target.is_absolute() {
+        return !target
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+            && !target.to_string_lossy().starts_with("//");
+    }
+    let mut depth = relative
+        .parent()
+        .map(|parent| {
+            parent
+                .components()
+                .filter(|component| matches!(component, Component::Normal(_)))
+                .count() as isize
+        })
+        .unwrap_or(0);
+    for component in target.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
 
 /// Paths under the guest root that are bind mounts or volatile scratch space
 /// and must never be stored in a rootfs backup archive.

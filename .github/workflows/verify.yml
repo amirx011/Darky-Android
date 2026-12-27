@@ -1,0 +1,274 @@
+name: Verify
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-tests-and-lint:
+    name: Rust tests and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-tests-and-lint
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  security-audit:
+    name: Security audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock
+        run: cargo audit --file Cargo.lock
+
+  c-java-script-tests:
+    name: C, Java, Python and shell tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-36 build-tools;36.0.0'
+
+      - name: Install host test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang shellcheck
+
+      - name: Run C helper ASan/UBSan tests
+        run: python3 -m unittest discover -s tests/c -p 'test_*.py' -v
+
+      - name: Compile Android Java layer and run host Java tests
+        run: bash tests/java/run-java-tests.sh
+
+      - name: Run Python tests
+        run: python3 -m unittest discover -s tests/python -p 'test_*.py' -v
+
+      - name: Check shell scripts
+        run: |
+          set -euo pipefail
+          bash -n scripts/*.sh packaging/hooks/*.sh
+          shellcheck -S warning scripts/*.sh packaging/hooks/*.sh
+
+  android-cross-check:
+    name: Android target cross check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-cross-check
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'ndk;28.2.13676358'
+
+      - name: Configure Android NDK linkers
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-$HOME/Android/Sdk}"
+          ndk="${ANDROID_NDK_HOME:-$(find "$sdk/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)}"
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for target in aarch64-linux-android x86_64-linux-android; do
+            arch="${target%%-*}"
+            key="$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_')"
+            linker="$toolchain/${arch}-linux-android26-clang"
+            test -x "$linker"
+            echo "CARGO_TARGET_${key}_LINKER=$linker" >> "$GITHUB_ENV"
+          done
+
+      - name: Check Rust library for both Android ABIs
+        run: |
+          set -euo pipefail
+          cargo check -p darky --target aarch64-linux-android --locked
+          cargo check -p darky --target x86_64-linux-android --locked
+
+  android-emulator-e2e:
+    name: Android x86_64 emulator E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-emulator-e2e
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: >-
+            platforms;android-36
+            build-tools;36.0.0
+            platform-tools
+            emulator
+            system-images;android-35;google_apis;x86_64
+            ndk;28.2.13676358
+
+      - name: Install Debian guest staging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential make curl file patch podman
+
+      - name: Cache Debian guest assets and upstream sources
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/darky/android
+          key: darky-android-emulator-${{ runner.os }}-${{ hashFiles('scripts/android-rootfs.py', 'scripts/build-android-runtime.sh', 'scripts/build-android-helper.sh', 'scripts/ci-emulator-e2e.py', 'packaging/android-runtime/**', 'packaging/android-helper/**', '.github/workflows/verify.yml') }}
+
+      - name: Build x86_64 debug APK
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          bash scripts/build-android.sh \
+            --target x86_64-linux-android \
+            --out build/darky-x86_64-debug.apk
+          test -s build/darky-x86_64-debug.apk
+
+      - name: Run emulator end-to-end checks
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-$HOME/Android/Sdk}"
+          export ANDROID_HOME="$sdk"
+          export ANDROID_SDK_ROOT="$sdk"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          adb="$sdk/platform-tools/adb"
+          emulator="$sdk/emulator/emulator"
+          avdmanager="$(find "$sdk/cmdline-tools" -path '*/bin/avdmanager' -type f | sort -V | tail -n1)"
+          if [ ! -e /dev/kvm ]; then
+            echo "KVM is unavailable on this runner" >&2
+            exit 1
+          fi
+          if [ ! -w /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          fi
+          ls -l /dev/kvm
+          echo no | "$avdmanager" create avd \
+            -n darky-e2e \
+            -k "system-images;android-35;google_apis;x86_64" \
+            --device pixel_5 \
+            --force
+          ls -la "$ANDROID_AVD_HOME"
+          "$emulator" -avd darky-e2e \
+            -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
+            -gpu swangle -feature -Vulkan \
+            -camera-back none -camera-front none \
+            -memory 2048 > emulator.log 2>&1 &
+          emulator_pid=$!
+          dump_diagnostics() {
+            echo "----- adb devices -----"
+            "$adb" devices || true
+            echo "----- emulator.log (tail) -----"
+            tail -n 120 emulator.log || true
+          }
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              dump_diagnostics
+            fi
+            "$adb" emu kill >/dev/null 2>&1 || true
+            kill "$emulator_pid" >/dev/null 2>&1 || true
+            for _ in 1 2 3 4 5; do
+              kill -0 "$emulator_pid" 2>/dev/null || break
+              sleep 1
+            done
+            kill -9 "$emulator_pid" >/dev/null 2>&1 || true
+            wait "$emulator_pid" 2>/dev/null || true
+            exit "$status"
+          }
+          trap cleanup EXIT
+          echo "waiting for emulator to appear in adb"
+          device_deadline=$((SECONDS + 180))
+          until "$adb" devices | grep -qE '^emulator-[0-9]+[[:space:]]+device'; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo "emulator exited before registering with adb" >&2
+              exit 1
+            fi
+            if [ "$SECONDS" -ge "$device_deadline" ]; then
+              echo "timed out waiting for emulator in adb" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "emulator registered with adb"
+          boot_deadline=$((SECONDS + 420))
+          until [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo "emulator exited while booting" >&2
+              exit 1
+            fi
+            if [ "$SECONDS" -ge "$boot_deadline" ]; then
+              echo "emulator did not finish booting" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "emulator boot completed"
+          timeout 30 "$adb" shell input keyevent 82 || true
+          timeout 30 "$adb" shell wm dismiss-keyguard || true
+          timeout 30 "$adb" shell settings put global window_animation_scale 0
+          timeout 30 "$adb" shell settings put global transition_animation_scale 0
+          timeout 30 "$adb" shell settings put global animator_duration_scale 0
+          python3 scripts/ci-emulator-e2e.py \
+            --apk build/darky-x86_64-debug.apk \
+            --ready-timeout 420 \
+            --command-timeout 90 \
+            --logcat-out build/emulator-logcat.txt \
+            --screenshot build/emulator-e2e.png
+
+      - name: Upload emulator logs and screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-e2e
+          path: |
+            build/emulator-e2e.png
+            build/emulator-logcat.txt
+            emulator.log
+          if-no-files-found: ignore

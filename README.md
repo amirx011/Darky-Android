@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/amirx011/Darky-Android/releases/latest"><img src="https://img.shields.io/github/v/release/amirx011/Darky-Android?label=download"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-3ddc84.svg">
   <img src="https://img.shields.io/badge/ABIs-arm64--v8a%20%7C%20x86__64-555.svg">
   <a href="https://github.com/amirx011/Darky"><img src="https://img.shields.io/badge/desktop-amirx011%2FDarky-555.svg"></a>
@@ -42,7 +42,7 @@
 `arm64-v8a` (phones/tablets) or `x86_64` (emulators/Waydroid).
 
 Android 8.0+ (API 26+). Sideloads may show Play Protect's prompt;
-`adb install -r` or `scripts/install-android.sh` avoids it.
+`adb install -r` or `scripts/install-android.sh` usually avoids browser sideload warnings.
 
 ## Getting Started
 1. First launch extracts Debian (progress modal); updates preserve rootfs.
@@ -130,7 +130,7 @@ Internals (GPU/IME/proot, guest, DKY1): [`DESIGN.md`](DESIGN.md). Signing/CI/
 F-Droid/Play: [`packaging/RELEASE.md`](packaging/RELEASE.md).
 
 ## License & Third-Party Notices
-Darky's Rust/Java/C code is MIT ([`LICENSE`](LICENSE)). Bundled Debian 13,
+Darky's Rust/Java/C code is GPL-3.0-or-later ([`LICENSE`](LICENSE)). Bundled Debian 13,
 proot 5.4.0 (GPL-2.0-or-later) and talloc 2.4.3 (LGPL-3.0-or-later) keep their
 licenses; see
 [`packaging/android-runtime/NOTICE.txt`](packaging/android-runtime/NOTICE.txt).

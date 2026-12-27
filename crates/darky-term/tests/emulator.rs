@@ -1788,7 +1788,7 @@ fn reflow_never_splits_wide_cells_and_preserves_scrollback() {
         .collect();
     let _ = visible;
     let mut all_chars = String::new();
-    for line in t.scrollback_lines_for_test().iter().chain((0..t.rows).map(|r| &t.lines()[r]).collect::<Vec<_>>().into_iter()) {
+    for line in t.scrollback_lines_for_test().iter().chain((0..t.rows).map(|r| &t.lines()[r]).collect::<Vec<_>>()) {
         for c in &line.cells {
             if !c.is_spacer() && c.ch != ' ' {
                 all_chars.push(c.ch);
@@ -2124,8 +2124,10 @@ fn sixel_decodes_to_placement_and_reports_xtsmgraphics() {
     assert_eq!(image.pixels.len(), 2 * 6 * 4);
     assert!(image
         .pixels
-        .chunks_exact(4)
-        .all(|px| px == [255, 0, 0, 255]));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|px| *px == [255, 0, 0, 255]));
     // ?8452 is off by default: the cursor lands below the image.
     assert_eq!(t.cursor_position(), (0, 1));
 

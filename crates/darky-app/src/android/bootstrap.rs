@@ -1,9 +1,9 @@
 use super::*;
 use crate::rootfs_util::{
-    format_storage_size, is_volatile_rootfs_path, rewrite_backup_symlink_target,
-    rewrite_restored_symlink_target, rootfs_disk_usage,
+    is_volatile_rootfs_path, rewrite_backup_symlink_target,
+    rewrite_restored_symlink_target, rootfs_disk_usage, safe_relative_bytes,
+    safe_zip_symlink_target,
 };
-use std::ffi::OsStr;
 use std::io::Seek;
 use std::os::unix::ffi::OsStrExt;
 
@@ -295,25 +295,6 @@ pub(crate) fn encode_mode(mode: u32) -> fs::Permissions {
     fs::Permissions::from_mode(sanitize_file_mode(mode))
 }
 
-fn safe_relative_bytes(name: &[u8]) -> Option<PathBuf> {
-    if name.starts_with(b"/") || name.contains(&0) {
-        return None;
-    }
-    let mut out = PathBuf::new();
-    for component in name.split(|byte| *byte == b'/') {
-        match component {
-            b"" | b"." => {}
-            b".." => return None,
-            part => out.push(OsStr::from_bytes(part)),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
 pub(crate) fn ensure_zip_parent(dest: &Path, relative: &Path) -> Result<(), String> {
     let mut current = dest.to_path_buf();
     let Some(parent) = relative.parent() else {
@@ -358,43 +339,6 @@ pub(crate) fn ensure_zip_parent(dest: &Path, relative: &Path) -> Result<(), Stri
         }
     }
     Ok(())
-}
-
-pub(crate) fn safe_zip_symlink_target(relative: &Path, target: &Path) -> bool {
-    if target.as_os_str().is_empty() {
-        return false;
-    }
-    if target.is_absolute() {
-        // Guest-absolute symlinks (for example `/etc/alternatives/awk`) are
-        // valid Debian layout; never let them use `..` above the guest root.
-        return !target
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-            && !target.to_string_lossy().starts_with("//");
-    }
-    let mut depth = relative
-        .parent()
-        .map(|parent| {
-            parent
-                .components()
-                .filter(|component| matches!(component, Component::Normal(_)))
-                .count() as isize
-        })
-        .unwrap_or(0);
-    for component in target.components() {
-        match component {
-            Component::Normal(_) => depth += 1,
-            Component::CurDir => {}
-            Component::ParentDir => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => return false,
-        }
-    }
-    true
 }
 
 const DARKY_TERMINFO: [(&str, &[u8]); 3] = [
@@ -1939,8 +1883,4 @@ pub fn rootfs_backup_available() -> bool {
         .ok()
         .and_then(|guard| guard.as_ref().map(rootfs_backup_exists))
         .unwrap_or(false)
-}
-
-pub fn format_rootfs_size(bytes: u64) -> String {
-    format_storage_size(bytes)
 }

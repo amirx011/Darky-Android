@@ -10,6 +10,7 @@ fn mix_style(mut hash: u64, value: u64) -> u64 {
     hash.rotate_left(13)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn terminal_base_style_generation(
     term: &Terminal,
     sel: Option<Selection>,
@@ -1004,6 +1005,7 @@ pub(crate) fn prompt_gutter_color(kind: PromptGutter, accent: [u8; 3]) -> [f32; 
 
 /// Draw the exit-code gutter pills in the left padding next to each OSC 133
 /// `A` prompt currently in view.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_prompt_gutter(
     builder: &mut FrameBuilder<'_>,
     term: &Terminal,

@@ -1764,12 +1764,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut code = None;
         while Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(PtyEvent::Exit { code: exit_code }) => {
-                    code = exit_code;
-                    break;
-                }
-                _ => {}
+            if let Ok(PtyEvent::Exit { code: exit_code }) =
+                rx.recv_timeout(Duration::from_millis(200))
+            {
+                code = exit_code;
+                break;
             }
         }
         assert_eq!(code, Some(7));

@@ -161,8 +161,9 @@ impl App {
 
     fn apply_guest_shell_choice(&mut self, id: &str) {
         let msg = messages(self.lang);
-        let label = Self::shell_label(&msg, id);
+        let label = Self::shell_label(msg, id);
         self.config.shell = id.to_string();
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut notice = (fmt_arg(msg.shell_set, label), false);
         #[cfg(target_os = "android")]
         {

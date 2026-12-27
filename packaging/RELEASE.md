@@ -78,7 +78,7 @@ stability; real 16 KB-page devices still need a manual hardware check.
 ## F-Droid
 
 `packaging/fdroid/metadata/dev.darky.darky.yml` is an upstream metadata
-template for `dev.darky.darky` (MIT, git repo, current tagged release). It is
+template for `dev.darky.darky` (GPL-3.0-or-later, git repo, current tagged release). It is
 not submitted anywhere from this tree.
 
 Why automatic F-Droid inclusion is not ready yet:
@@ -134,7 +134,7 @@ Do **not** publish to Google Play until all of the following are addressed:
    and every native library), per-ABI native libs, no dynamic code loading
    from writable app data (proot/loader/talloc are packaged in
    `nativeLibraryDir`) and signed release builds are in place.
-5. **Content/legal.** MIT source plus bundled Debian/proot/talloc notices are
+5. **Content/legal.** GPL-3.0-or-later source plus bundled Debian/proot/talloc notices are
    already shipped; a Play data-safety form and privacy policy URL would still
    be required.
 

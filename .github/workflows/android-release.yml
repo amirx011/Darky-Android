@@ -24,8 +24,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+
   build:
     name: Build Android APK (${{ matrix.abi }})
+    needs: [verify]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -143,6 +147,84 @@ jobs:
           "$bt/apksigner" verify --verbose "$apk"
           "$bt/aapt2" dump badging "$apk" | grep -qF "native-code: '${{ matrix.abi }}'"
           "$bt/aapt2" dump badging "$apk" | grep -qF "targetSdkVersion:'36'"
+          python3 - "$apk" <<'PY'
+          import io
+          import pathlib
+          import struct
+          import sys
+          import zipfile
+
+          apk = pathlib.Path(sys.argv[1])
+
+
+          def check_elf(label: str, data: bytes) -> None:
+              if data[:4] != b"\x7fELF":
+                  raise SystemExit(f"{label}: not an ELF file")
+              elf_class = data[4]
+              if elf_class == 2:
+                  phoff = struct.unpack_from("<Q", data, 32)[0]
+                  phentsize = struct.unpack_from("<H", data, 54)[0]
+                  phnum = struct.unpack_from("<H", data, 56)[0]
+                  fmt = "<IIQQQQQQ"
+              elif elf_class == 1:
+                  phoff = struct.unpack_from("<I", data, 28)[0]
+                  phentsize = struct.unpack_from("<H", data, 42)[0]
+                  phnum = struct.unpack_from("<H", data, 44)[0]
+                  fmt = "<IIIIIIII"
+              else:
+                  raise SystemExit(f"{label}: unsupported ELF class {elf_class}")
+              aligns = []
+              for index in range(phnum):
+                  offset = phoff + index * phentsize
+                  if offset + phentsize > len(data):
+                      raise SystemExit(f"{label}: truncated ELF program header")
+                  values = struct.unpack_from(fmt, data, offset)
+                  if values[0] == 1:  # PT_LOAD
+                      aligns.append(values[7])
+              if not aligns:
+                  raise SystemExit(f"{label}: no PT_LOAD segments")
+              if any(align < 0x4000 for align in aligns):
+                  raise SystemExit(
+                      f"{label}: PT_LOAD alignment below 16 KB: "
+                      + ", ".join(hex(align) for align in aligns)
+                  )
+              print(
+                  f"{label}: PT_LOAD alignment "
+                  + ", ".join(hex(align) for align in aligns)
+              )
+
+
+          libs_checked = 0
+          helpers_checked = 0
+          with zipfile.ZipFile(apk) as archive:
+              for name in sorted(archive.namelist()):
+                  if name.startswith("lib/") and name.endswith(".so"):
+                      check_elf(name, archive.read(name))
+                      libs_checked += 1
+                  elif name.startswith("assets/android/") and name.endswith(
+                      "/runtime.zip"
+                  ):
+                      with zipfile.ZipFile(io.BytesIO(archive.read(name))) as runtime:
+                          if "bin/darky-helper" not in runtime.namelist():
+                              raise SystemExit(
+                                  f"{name}: missing bin/darky-helper"
+                              )
+                          check_elf(
+                              f"{name}!bin/darky-helper",
+                              runtime.read("bin/darky-helper"),
+                          )
+                          helpers_checked += 1
+          if libs_checked == 0:
+              raise SystemExit("no packaged .so files found in APK lib/")
+          if helpers_checked == 0:
+              raise SystemExit(
+                  "no bundled runtime.zip with the static darky helper found"
+              )
+          print(
+              f"verified 16 KB PT_LOAD alignment for {libs_checked} "
+              f"native libraries and {helpers_checked} darky helper(s)"
+          )
+          PY
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4

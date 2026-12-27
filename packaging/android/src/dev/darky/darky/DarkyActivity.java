@@ -76,8 +76,12 @@ public class DarkyActivity extends NativeActivity {
         // NativeActivity loads the library through the framework without
         // registering it with this class loader, so Java -> native callbacks
         // (notification clicks, pick-file results, RUN_COMMAND Intents) need
-        // System.loadLibrary to resolve their JNI symbols.
-        System.loadLibrary("darky_app");
+        // System.loadLibrary to resolve their JNI symbols. Host-side unit
+        // tests pass -Ddarky.hostTest=1 to exercise pure Java guards without
+        // the Android native library; production builds always load it.
+        if (!"1".equals(System.getProperty("darky.hostTest"))) {
+            System.loadLibrary("darky_app");
+        }
     }
 
     static final String ACTION_EXIT = "dev.darky.darky.action.EXIT";

@@ -129,7 +129,6 @@ use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, Physi
 use winit::window::{ResizeDirection, Window, WindowAttributes, WindowId};
 
 #[cfg_attr(not(test), allow(dead_code))]
-
 /// How input typed into the active pane is fanned out to other panes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BroadcastMode {
@@ -640,8 +639,10 @@ impl App {
 
         let keybar = load_keybar_layout();
         let window_icon_sources = icons::WindowIconSources::load();
-        let mut ui = UiState::default();
-        ui.window_icons = window_icon_sources.availability();
+        let ui = UiState {
+            window_icons: window_icon_sources.availability(),
+            ..Default::default()
+        };
 
         let mut logos = Vec::new();
         if let Some(img) = logo_image(
@@ -1345,9 +1346,6 @@ pub(crate) fn url_allowed(url: &str) -> bool {
     lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("mailto:")
-        || lower.starts_with("tel:")
-        || lower.starts_with("sms:")
-        || lower.starts_with("geo:")
 }
 
 /// Stricter allowlist for links originating from terminal output (OSC 8,
@@ -1422,6 +1420,12 @@ pub fn run_desktop() {
 }
 
 #[cfg(test)]
+mod fuzz_tests;
+
+#[cfg(test)]
+mod security_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1455,8 +1459,10 @@ mod tests {
         ));
         assert!(url_allowed("https://example.com"));
         assert!(url_allowed("mailto:a@b.com"));
-        assert!(url_allowed("tel:12345"));
+        assert!(!url_allowed("tel:12345"));
+        assert!(!url_allowed("sms:12345"));
         assert!(!terminal_url_allowed("tel:12345"));
+        assert!(!terminal_url_allowed("sms:12345"));
         assert!(!terminal_url_allowed("file:///etc/passwd"));
         assert!(!terminal_url_allowed("javascript:alert(1)"));
         assert!(terminal_url_allowed("http://example.com"));
@@ -1693,6 +1699,89 @@ mod tests {
     }
 
     #[test]
+    fn split_tree_nested_edits_and_malformed_snapshots() {
+        let ids = [1usize, 2, 3];
+        let snapshot = serde_json::json!({
+            "axis": "columns",
+            "ratio": 4.0,
+            "first": {"leaf": 0},
+            "second": {
+                "axis": "rows",
+                "ratio": "not-a-number",
+                "first": {"leaf": 1},
+                "second": {"leaf": 2}
+            }
+        });
+        let mut tree = SplitNode::from_json(&snapshot, &ids).expect("nested snapshot");
+        // Out-of-range ratios are clamped when laying out panes.
+        let mut rects = Vec::new();
+        let mut handles = Vec::new();
+        tree.collect(
+            Rect::new(0.0, 0.0, 100.0, 50.0),
+            2.0,
+            &mut rects,
+            &mut handles,
+            Vec::new(),
+        );
+        assert_eq!(rects.len(), 3);
+        assert_eq!(handles.len(), 2);
+        assert!((rects[0].1.w - 88.2).abs() < 0.1, "{:?}", rects[0].1);
+
+        // Replacing a nested leaf preserves the surrounding structure.
+        assert!(tree.replace_leaf(
+            2,
+            SplitNode::Split {
+                axis: SplitAxis::Rows,
+                ratio: 0.5,
+                first: Box::new(SplitNode::Leaf { tab: 2 }),
+                second: Box::new(SplitNode::Leaf { tab: 4 }),
+            }
+        ));
+        assert!(!tree.replace_leaf(99, SplitNode::Leaf { tab: 99 }));
+        let mut leaves = Vec::new();
+        tree.leaf_tabs(&mut leaves);
+        assert_eq!(leaves, vec![1, 2, 4, 3]);
+        // Removing an absent tab leaves the tree untouched; rotating an
+        // absent tab must not flip any axis.
+        let mut axes_before = Vec::new();
+        fn collect_axes(node: &SplitNode, out: &mut Vec<SplitAxis>) {
+            if let SplitNode::Split { axis, first, second, .. } = node {
+                out.push(*axis);
+                collect_axes(first, out);
+                collect_axes(second, out);
+            }
+        }
+        collect_axes(&tree, &mut axes_before);
+        tree.rotate_axis(99);
+        let mut axes_after = Vec::new();
+        collect_axes(&tree, &mut axes_after);
+        assert_eq!(axes_after, axes_before);
+        tree.swap_tabs(98, 99);
+        tree.set_ratio(&[], 99.0);
+        match &tree {
+            SplitNode::Split { ratio, .. } => assert!((ratio - 0.9).abs() < 1e-6),
+            _ => panic!("expected split"),
+        }
+        let pruned = tree.remove_tab(99).expect("tree survives missing tab");
+        assert!(pruned.contains(1)
+            && pruned.contains(2)
+            && pruned.contains(3)
+            && pruned.contains(4));
+
+        // Malformed snapshots are rejected cleanly.
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!({"leaf": 99}),
+            serde_json::json!({"axis": "columns", "first": {"leaf": 0}}),
+            serde_json::json!({"axis": "diagonal", "first": {"leaf": 0}, "second": {"leaf": 1}}),
+            serde_json::json!({"axis": "rows", "first": {"leaf": 0}, "second": {"leaf": 99}}),
+        ] {
+            assert!(SplitNode::from_json(&bad, &ids).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn split_tree_layout_focus_and_collapse() {
         let node = SplitNode::Split {
             axis: SplitAxis::Columns,
@@ -1749,7 +1838,7 @@ mod tests {
             head: (12, 4),
             mode: SelectionMode::Linear,
         };
-        let rebased = rebase_selection_after_scrolled_reset(Some(visible.clone()), 10, 0)
+        let rebased = rebase_selection_after_scrolled_reset(Some(visible), 10, 0)
             .expect("visible selection survives");
         assert_eq!(rebased.anchor, (0, 1));
         assert_eq!(rebased.head, (2, 4));
@@ -1761,7 +1850,7 @@ mod tests {
         };
         assert!(rebase_selection_after_scrolled_reset(Some(erased_history), 10, 0).is_none());
         assert_eq!(
-            rebase_selection_after_scrolled_reset(Some(visible.clone()), 10, 10),
+            rebase_selection_after_scrolled_reset(Some(visible), 10, 10),
             Some(visible)
         );
         assert!(rebase_selection_after_scrolled_reset(None, 10, 0).is_none());

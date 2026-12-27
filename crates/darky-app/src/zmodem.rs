@@ -76,6 +76,55 @@ pub fn marker_hold_back(data: &[u8]) -> usize {
     0
 }
 
+/// Result of filtering one PTY output chunk for ZModem initiation.
+pub(crate) enum ChunkAction {
+    /// Bytes that may be rendered in the terminal.
+    Pass(Vec<u8>),
+    /// A transfer header was found and must wait for explicit confirmation.
+    Pending {
+        kind: ZmodemKind,
+        prefix: Vec<u8>,
+        protocol: Vec<u8>,
+    },
+}
+
+/// Scan one PTY chunk while holding split marker prefixes in `tail`.
+///
+/// While `strip` is set (confirmation modal or file picker open) repeated
+/// initiation headers are stripped and never reach the renderer. When
+/// `blocked` is set (another tab or modal owns ZModem) bytes pass through
+/// unchanged. Finding a header only returns [`ChunkAction::Pending`]; callers
+/// must queue it for user confirmation and never spawn `rz`/`sz` directly.
+pub(crate) fn scan_chunk(
+    tail: &mut Vec<u8>,
+    incoming: &[u8],
+    strip: Option<ZmodemKind>,
+    blocked: bool,
+) -> ChunkAction {
+    if let Some(kind) = strip {
+        return ChunkAction::Pass(strip_pending_headers(tail, incoming, kind));
+    }
+    if blocked {
+        return ChunkAction::Pass(incoming.to_vec());
+    }
+    let mut combined = std::mem::take(tail);
+    combined.extend_from_slice(incoming);
+    if let Some(found) = detect(&combined) {
+        let prefix = combined[..found.start].to_vec();
+        let protocol = combined[found.start..].to_vec();
+        return ChunkAction::Pending {
+            kind: found.kind,
+            prefix,
+            protocol,
+        };
+    }
+    let hold = marker_hold_back(&combined);
+    let split = combined.len().saturating_sub(hold);
+    *tail = combined[split..].to_vec();
+    combined.truncate(split);
+    ChunkAction::Pass(combined)
+}
+
 pub struct ZmodemBridge {
     pub tab_id: usize,
     pub kind: ZmodemKind,
@@ -194,6 +243,7 @@ pub fn strip_pending_headers(
 }
 
 impl ZmodemBridge {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         download: bool,
         tab_id: usize,
@@ -411,6 +461,44 @@ mod tests {
             guest_argv(false, Some("-weird name")),
             vec!["/usr/bin/sz", "-q", "-b", "--", "-weird name"]
         );
+    }
+
+    #[test]
+    fn spawn_tool_uses_restricted_download_and_terminated_upload_argv() {
+        let host = Path::new("/tmp");
+        let download = spawn_tool(true, host, None, None).unwrap();
+        assert_eq!(download.get_program(), "rz");
+        let args: Vec<_> = download
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "-R"), "args: {args:?}");
+        assert!(!args.iter().any(|arg| arg == "-y"), "args: {args:?}");
+        assert_eq!(download.get_current_dir(), Some(host));
+
+        let upload_file = "/tmp/-dangerous; rm -rf /";
+        let upload = spawn_tool(
+            false,
+            Path::new(upload_file),
+            None,
+            Some(upload_file),
+        )
+        .unwrap();
+        assert_eq!(upload.get_program(), "sz");
+        let args: Vec<_> = upload
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let dashdash = args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("upload options must be terminated");
+        let path_pos = args
+            .iter()
+            .position(|arg| arg == upload_file)
+            .expect("upload path present");
+        assert!(dashdash < path_pos, "args: {args:?}");
+        assert!(!args.iter().any(|arg| arg == "-y"));
     }
 
     #[test]

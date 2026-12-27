@@ -987,8 +987,8 @@ impl Terminal {
             return;
         }
         self.dirty = true;
-        for row in start..=end {
-            self.dirty_rows[row] = true;
+        for row in &mut self.dirty_rows[start..=end] {
+            *row = true;
         }
         for line in &mut self.active_screen_mut().lines[start..=end] {
             line.touch();

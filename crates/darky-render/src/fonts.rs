@@ -208,7 +208,7 @@ fn prioritized_families<I: IntoIterator<Item = String>>(names: I) -> Vec<String>
             unique.push(trimmed.to_string());
         }
     }
-    unique.sort_by(|a, b| (family_priority(a), a.to_ascii_lowercase()).cmp(&(family_priority(b), b.to_ascii_lowercase())));
+    unique.sort_by_key(|a| (family_priority(a), a.to_ascii_lowercase()));
     unique
 }
 
@@ -483,7 +483,7 @@ mod tests {
         for (name, bytes) in files {
             fs::write(dir.join(name), bytes).expect("write test font");
         }
-        let collected = collect_font_files(&[dir.clone()], 40, 8);
+        let collected = collect_font_files(std::slice::from_ref(&dir), 40, 8);
         let names: Vec<String> = collected
             .iter()
             .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
@@ -493,11 +493,11 @@ mod tests {
         assert_eq!(names[2], "NotoSans-Regular.ttf");
         assert_eq!(names.len(), 3);
 
-        let capped = collect_font_files(&[dir.clone()], 27, 8);
+        let capped = collect_font_files(std::slice::from_ref(&dir), 27, 8);
         assert_eq!(capped.len(), 2);
         assert_eq!(capped.iter().map(|(_, size)| *size).sum::<u64>(), 26);
 
-        let limited = collect_font_files(&[dir.clone()], 100, 1);
+        let limited = collect_font_files(std::slice::from_ref(&dir), 100, 1);
         assert_eq!(limited.len(), 1);
         assert_eq!(
             limited[0].0.file_name().unwrap(),
@@ -516,7 +516,7 @@ mod tests {
         ] {
             fs::write(dir.join(name), vec![0u8; 8]).expect("write test font");
         }
-        let collected = collect_font_files(&[dir.clone()], 1024, 2);
+        let collected = collect_font_files(std::slice::from_ref(&dir), 1024, 2);
         let names: Vec<String> = collected
             .iter()
             .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
@@ -580,7 +580,7 @@ mod tests {
         ] {
             fs::write(dir.join(name), vec![0u8; 8]).expect("write font");
         }
-        let collected = collect_font_files(&[dir.clone()], 1024, 16);
+        let collected = collect_font_files(std::slice::from_ref(&dir), 1024, 16);
         assert_eq!(collected.len(), MAX_FILES_PER_PRIORITY);
         let _ = fs::remove_dir_all(dir);
     }
@@ -600,7 +600,7 @@ mod tests {
             .expect("broken symlink");
         symlink(&fonts_dir, fonts_dir.join("CycleDir.ttf")).expect("directory/cycle symlink");
 
-        let collected = collect_font_files(&[fonts_dir.clone()], 1024, 16);
+        let collected = collect_font_files(std::slice::from_ref(&fonts_dir), 1024, 16);
         assert_eq!(collected.len(), 1);
         assert_eq!(
             collected[0].0.file_name().unwrap(),

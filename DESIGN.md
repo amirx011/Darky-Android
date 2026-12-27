@@ -498,7 +498,7 @@ subcommand is recognized.
 
 The bundled Debian root filesystem, proot (GPL-2.0-or-later with the Android
 seccomp patch) and talloc (LGPL-3.0-or-later) are separate third-party works,
-not linked into Darky's MIT Rust source. `packaging/android-runtime/NOTICE.txt`
+not linked into Darky's GPL-3.0-or-later Rust source. `packaging/android-runtime/NOTICE.txt`
 records upstream URLs, SHA-256 digests, source offers and the runtime archive
 manifest (`bin/darky-helper` plus notices/artifacts); the same notices are
 shipped inside the guest runtime at `share/doc/darky-android/`. No

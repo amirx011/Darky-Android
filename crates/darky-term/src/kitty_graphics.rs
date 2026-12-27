@@ -213,6 +213,9 @@ struct ChunkState {
     payload: String,
 }
 
+pub type PathResolver = dyn Fn(&str) -> Option<PathBuf> + Send;
+
+#[derive(Default)]
 pub struct KittyGraphics {
     next_placement_id: u32,
     next_image_id: u32,
@@ -223,24 +226,7 @@ pub struct KittyGraphics {
     chunk: Option<ChunkState>,
     chunk_aborted: bool,
     pub responses: Vec<Vec<u8>>,
-    pub path_resolver: Option<Box<dyn Fn(&str) -> Option<PathBuf> + Send>>,
-}
-
-impl Default for KittyGraphics {
-    fn default() -> Self {
-        Self {
-            next_placement_id: 0,
-            next_image_id: 0,
-            next_generation: 0,
-            images: HashMap::new(),
-            placements: Vec::new(),
-            number_to_id: HashMap::new(),
-            chunk: None,
-            chunk_aborted: false,
-            responses: Vec::new(),
-            path_resolver: None,
-        }
-    }
+    pub path_resolver: Option<Box<PathResolver>>,
 }
 
 impl fmt::Debug for KittyGraphics {
@@ -391,6 +377,7 @@ impl KittyGraphics {
         changed
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_raw_placement(
         &mut self,
         width: u32,
@@ -1143,6 +1130,7 @@ impl KittyGraphics {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn delete<'a>(
         &mut self,
         what: &str,
@@ -1213,8 +1201,7 @@ impl KittyGraphics {
                 } else {
                     None
                 };
-                if x_key.is_none() && y_key.is_none() && target_id.is_some() {
-                    let id = target_id.unwrap();
+                if let Some(id) = target_id.filter(|_| x_key.is_none() && y_key.is_none()) {
                     self.placements.retain(|p| {
                         if p.image_id == id
                             && !p.virtual_placeholder
@@ -1679,7 +1666,7 @@ fn decode_base64_ws(input: &str) -> Result<Vec<u8>, &'static str> {
 fn decode_payload(
     control: &[(String, String)],
     payload: &str,
-    resolver: Option<&(dyn Fn(&str) -> Option<PathBuf> + Send)>,
+    resolver: Option<&PathResolver>,
 ) -> Result<(u32, u32, Vec<u8>), &'static str> {
     let get = |key: &str| -> Option<&str> {
         control
@@ -1824,7 +1811,7 @@ fn load_external_payload(
     b64_path: &str,
     size_limit: Option<usize>,
     offset: u64,
-    resolver: Option<&(dyn Fn(&str) -> Option<PathBuf> + Send)>,
+    resolver: Option<&PathResolver>,
 ) -> Result<Vec<u8>, &'static str> {
     let raw_bytes = decode_base64_ws(b64_path).map_err(|_| "EBADB64:invalid path")?;
     let raw_str = std::str::from_utf8(&raw_bytes).map_err(|_| "EINVAL:non-utf8 path")?;

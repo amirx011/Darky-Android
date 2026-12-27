@@ -161,7 +161,7 @@ pub fn submit_command_async(cmd: RcCommand) {
 }
 
 /// Whether commands are waiting for the event loop to drain them.
-#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+#[allow(dead_code)]
 pub fn has_pending_requests() -> bool {
     queue()
         .lock()

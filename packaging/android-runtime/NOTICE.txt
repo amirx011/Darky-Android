@@ -1,11 +1,12 @@
 Darky Android guest runtime — third-party notices and source offer
 =================================================================
 
-Darky is licensed under the MIT License (see the repository LICENSE file).
+Darky's Rust, Java, and C sources are licensed under GPL-3.0-or-later (see
+the repository LICENSE file).
 The Android APK bundles a Debian 13 (trixie) minimal root filesystem and a
 small host runtime used to execute it through proot. These components are
 separate works under their own licenses; they are not linked into Darky's
-MIT-licensed Rust source.
+GPL-3.0-or-later Rust source.
 
 Bundled components and source offers
 ------------------------------------

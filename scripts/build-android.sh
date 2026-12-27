@@ -295,9 +295,16 @@ fi
 echo "==> Packaging APK"
 "$BUILD_TOOLS/aapt2" compile --dir "$ROOT/packaging/android/res" \
     -o "$STAGE/res.zip"
+# Debug APKs are debuggable so adb run-as can inspect app data during the
+# emulator end-to-end checks; release APKs keep the manifest unchanged.
+DEBUG_LINK_FLAGS=()
+if [ "$RELEASE" -ne 1 ]; then
+    DEBUG_LINK_FLAGS+=(--debug-mode)
+fi
 "$BUILD_TOOLS/aapt2" link \
     -o "$STAGE/base.apk" \
     -I "$PLATFORM_JAR" \
+    "${DEBUG_LINK_FLAGS[@]}" \
     --manifest "$ROOT/packaging/android/AndroidManifest.xml" \
     -R "$STAGE/res.zip" \
     --min-sdk-version "$MIN_SDK" \
