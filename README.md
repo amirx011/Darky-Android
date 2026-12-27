@@ -5,7 +5,7 @@
 <p align="center">Native Rust + GPU-accelerated Android terminal with bundled Debian 13 (trixie) Linux — no root required.</p>
 
 <p align="center">
-  <a href="https://github.com/amirx011/Darky-Android/releases/latest"><img src="https://img.shields.io/github/v/release/amirx011/Darky-Android?label=release"></a>
+  <a href="https://github.com/amirx011/Darky-Android/releases/latest"><img src="https://img.shields.io/github/v/release/amirx011/Darky-Android?label=download"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-3ddc84.svg">
   <img src="https://img.shields.io/badge/ABIs-arm64--v8a%20%7C%20x86__64-555.svg">
