@@ -14,6 +14,10 @@
 
 <p align="center"><a href="#features">Features</a> · <a href="#install">Install</a> · <a href="#getting-started">Getting Started</a> · <a href="#helper-cli">Helper CLI</a> · <a href="#controls">Controls</a> · <a href="#build-from-source">Build from Source</a> · <a href="#architecture">Architecture</a></p>
 
+<p align="center">
+  <img src="assets/banner.png" width="100%" alt="Darky for Android — a real Linux terminal in your pocket" />
+</p>
+
 ## Features
 
 ### Debian 13 without root
