@@ -10,22 +10,31 @@ use std::os::unix::ffi::OsStrExt;
 const BACKUP_HOME_PREFIX: &str = ".darky-backup-home";
 
 pub fn guest_setup_view() -> GuestSetupView {
+    let restore_marker_pending = ANDROID_GUEST_PATHS
+        .read()
+        .ok()
+        .and_then(|slot| {
+            slot.as_ref()
+                .map(|paths| paths.base.join(".darky-restore-requested").is_file())
+        })
+        .unwrap_or(false);
     match GUEST_SETUP.lock() {
-        Ok(state) => GuestSetupView {
-            active: state.phase == GuestSetupPhase::Working,
-            ready: state.phase == GuestSetupPhase::Ready,
-            progress: state.progress.clamp(0.0, 1.0),
-            error: if state.phase == GuestSetupPhase::Failed {
-                state.error.clone()
-            } else {
-                None
-            },
-        },
+        Ok(state) => {
+            let failed = state.phase == GuestSetupPhase::Failed;
+            GuestSetupView {
+                active: state.phase == GuestSetupPhase::Working,
+                ready: state.phase == GuestSetupPhase::Ready,
+                progress: state.progress.clamp(0.0, 1.0),
+                error: if failed { state.error.clone() } else { None },
+                restore_pending: failed && restore_marker_pending,
+            }
+        }
         Err(_) => GuestSetupView {
             active: false,
             ready: false,
             progress: 0.0,
             error: None,
+            restore_pending: false,
         },
     }
 }
@@ -1621,6 +1630,29 @@ pub fn retry_guest_setup() -> bool {
     start_android_guest_setup(&app, paths)
 }
 
+/// Cancel a pending rootfs restore after a failed restore attempt: remove the
+/// restore marker and retry normal guest startup with the existing rootfs.
+pub fn cancel_guest_restore() -> bool {
+    if GUEST_SETUP_RUNNING.load(Ordering::SeqCst) {
+        return false;
+    }
+    let app = APP.read().ok().and_then(|slot| slot.clone());
+    let Some(app) = app else {
+        return false;
+    };
+    let Some(paths) = ANDROID_GUEST_PATHS
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())
+    else {
+        return false;
+    };
+    let _ = fs::remove_file(paths.base.join(".darky-restore-requested"));
+    let _ = fs::remove_file(&paths.fail_marker);
+    GUEST_SETUP_CANCEL.store(false, Ordering::SeqCst);
+    start_android_guest_setup(&app, paths)
+}
+
 pub(crate) fn valid_dns_server(value: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_whitespace) {
@@ -1777,11 +1809,10 @@ pub(crate) fn write_guest_network_config(paths: &AndroidGuestPaths) -> Result<()
         resolv.push_str(&format!("nameserver {server}\n"));
     }
     write_atomic_file(&rootfs.join("etc/resolv.conf"), &resolv, 0o644)?;
-    write_atomic_file(
-        &rootfs.join("etc/hosts"),
-        "127.0.0.1 localhost\n::1 localhost\n",
-        0o644,
-    )?;
+    let hosts_path = rootfs.join("etc/hosts");
+    if fs::symlink_metadata(&hosts_path).is_err() {
+        write_atomic_file(&hosts_path, "127.0.0.1 localhost\n::1 localhost\n", 0o644)?;
+    }
     Ok(())
 }
 

@@ -7,6 +7,26 @@ static HELPER_SERVER_THREAD: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(
 static HELPER_SOCKET_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PACK_INSTALL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+fn canonical_allowed_share_path(path: &Path) -> Option<PathBuf> {
+    let resolved = fs::canonicalize(path).ok()?;
+    if !resolved.is_file() {
+        return None;
+    }
+    let roots = [
+        darky_core::pty::android_guest_host_rootfs(),
+        darky_core::pty::android_guest_host_home(),
+        darky_core::pty::android_guest_host_cache(),
+        Some(PathBuf::from("/sdcard")),
+        Some(PathBuf::from("/storage")),
+    ];
+    let allowed = roots
+        .into_iter()
+        .flatten()
+        .filter_map(|root| fs::canonicalize(root).ok())
+        .any(|root| resolved.starts_with(&root));
+    allowed.then_some(resolved)
+}
+
 pub(crate) fn url_allowed(url: &str) -> bool {
     if url.is_empty() || url.chars().any(|c| c.is_control()) {
         return false;
@@ -150,6 +170,13 @@ pub(crate) fn dispatch_android_helper(
                     format!("Darky helper: file not found: {guest}\n"),
                 );
             }
+            let Some(host) = canonical_allowed_share_path(&host) else {
+                return (
+                    1,
+                    String::new(),
+                    format!("Darky helper: file is outside shared storage: {guest}\n"),
+                );
+            };
             if share_file(&host) {
                 (0, String::new(), String::new())
             } else {

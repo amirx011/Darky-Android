@@ -2885,6 +2885,30 @@ fn kitty_osc5522_accepts_colon_metadata_and_standard_chunks() {
 }
 
 #[test]
+fn kitty_osc5522_standard_write_mime_list_waits_for_wdata() {
+    let mut t = Terminal::new(20, 3, 10);
+    // Standard Kitty initiation: the type=write payload is a base64 MIME list,
+    // not clipboard data.
+    t.feed(b"\x1b]5522;type=write;dGV4dC9wbGFpbg==\x1b\\");
+    assert!(t.take_mime_clipboard_requests().is_empty());
+
+    t.feed(b"\x1b]5522;type=wdata;aGVsbG8g\x1b\\");
+    assert!(t.take_mime_clipboard_requests().is_empty());
+    t.feed(b"\x1b]5522;type=wdata;d29ybGQ=\x1b\\");
+    assert!(t.take_mime_clipboard_requests().is_empty());
+
+    // An empty final wdata packet commits the accumulated payload.
+    t.feed(b"\x1b]5522;type=wdata\x1b\\");
+    assert_eq!(
+        t.take_mime_clipboard_requests(),
+        vec![MimeClipboardRequest::Write {
+            mime: "text/plain".to_string(),
+            data: b"hello world".to_vec(),
+        }]
+    );
+}
+
+#[test]
 fn osc_payloads_larger_than_one_mib_are_retained() {
     use base64::Engine as _;
     let mut t = Terminal::new(10, 2, 10);

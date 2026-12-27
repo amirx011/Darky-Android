@@ -554,6 +554,13 @@ impl App {
                     self.request_redraw();
                 }
             }
+            HitAction::GuestSetupCancelRestore => {
+                #[cfg(target_os = "android")]
+                {
+                    crate::android::cancel_guest_restore();
+                    self.request_redraw();
+                }
+            }
             HitAction::NewTab => {
                 self.add_tab();
                 self.request_redraw();

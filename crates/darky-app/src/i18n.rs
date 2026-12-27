@@ -133,6 +133,8 @@ pub struct Msg {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_setup_retry: &'static str,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_setup_cancel_restore: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_rc_section: &'static str,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_rc_hint: &'static str,
@@ -350,6 +352,7 @@ static EN: Msg = Msg {
     android_setup_hint: "This runs only once. Darky opens your terminal as soon as setup finishes.",
     android_setup_failed: "Linux setup failed",
     android_setup_retry: "Retry",
+    android_setup_cancel_restore: "Cancel restore",
     android_rc_section: "Remote control",
     android_rc_hint: "Allow ADB and automation apps to run commands in Darky with a secret token.",
     android_rc_token_hint: "Send RUN_COMMAND intents with this token; regenerate it if it leaks.",
@@ -542,6 +545,7 @@ static FA: Msg = Msg {
     android_setup_hint: "این کار فقط یک‌بار انجام می‌شود. ترمینال پس از پایان راه‌اندازی باز می‌شود.",
     android_setup_failed: "راه‌اندازی لینوکس ناموفق بود",
     android_setup_retry: "تلاش دوباره",
+    android_setup_cancel_restore: "لغو بازیابی",
     android_rc_section: "کنترل از راه دور",
     android_rc_hint: "اجازه دادن به ADB و برنامه‌های خودکار برای اجرای دستور در Darky با یک توکن مخفی.",
     android_rc_token_hint: "Intentهای RUN_COMMAND را با این توکن بفرستید؛ اگر لو رفت دوباره تولید کنید.",

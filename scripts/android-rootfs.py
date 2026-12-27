@@ -128,6 +128,7 @@ Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
 
 APT_CONF = """APT::Sandbox::User "root";
 Acquire::Retries "3";
+DPkg::Lock::Timeout "60";
 DPkg::Options { "--force-confdef"; "--force-confold"; };
 DPkg::Post-Invoke { "/usr/local/sbin/darky-dpkg-hook"; };
 """

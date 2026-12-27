@@ -960,9 +960,20 @@ impl PtyManager {
                 // The PTY closes when the tracee shell exits, which can be
                 // before proot itself has finished. Wait for the child we
                 // spawned so the reported exit status is proot's real code.
-                let code = match reader_child.lock() {
-                    Ok(mut child) => child.wait().ok().map(|status| status.exit_code() as i32),
-                    Err(_) => None,
+                // Never hold the child mutex across a blocking wait: the UI
+                // thread needs it to reap or signal the session in close_all()/
+                // reap_session()/exit_code(). Poll try_wait() in a short lock
+                // scope instead.
+                let code = loop {
+                    match reader_child.lock() {
+                        Ok(mut child) => match child.try_wait() {
+                            Ok(Some(status)) => break Some(status.exit_code() as i32),
+                            Ok(None) => {}
+                            Err(_) => break None,
+                        },
+                        Err(_) => break None,
+                    }
+                    thread::sleep(Duration::from_millis(15));
                 };
                 on_event(PtyEvent::Exit { code });
             })
@@ -1120,14 +1131,10 @@ impl PtyManager {
         for session in drained {
             drop(session.writer);
             drop(session.master);
-            let already_exited = session.reaped
-                || match session.child.lock() {
-                    Ok(mut child) => matches!(child.try_wait(), Ok(Some(_))),
-                    Err(_) => true,
-                };
-            if already_exited {
+            if session.reaped {
                 continue;
             }
+            // Send SIGHUP by pid before touching the child mutex to reap it.
             #[cfg(unix)]
             if let Some(pid) = session.pid {
                 if pid > 1 && pid <= i32::MAX as u32 {
@@ -1151,7 +1158,8 @@ impl PtyManager {
         for (child_handle, pid) in live_children {
             // `portable_pty`'s kill() sends SIGHUP and then sleeps for up to
             // 200 ms before escalating, so use SIGKILL directly here to keep
-            // the shared deadline for every session.
+            // the shared deadline for every session. Signal by pid before
+            // acquiring the child mutex to reap it.
             #[cfg(unix)]
             if let Some(pid) = pid {
                 if pid > 1 && pid <= i32::MAX as u32 {
@@ -1161,14 +1169,30 @@ impl PtyManager {
                     }
                 }
             }
+            let kill_deadline = Instant::now() + Duration::from_millis(250);
+            loop {
+                let done = match child_handle.lock() {
+                    Ok(mut child) => match child.try_wait() {
+                        Ok(Some(_)) => true,
+                        Ok(None) => false,
+                        Err(_) => true,
+                    },
+                    Err(_) => true,
+                };
+                if done || Instant::now() >= kill_deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            #[cfg(not(unix))]
             if let Ok(mut child) = child_handle.lock() {
-                #[cfg(not(unix))]
                 let _ = child.kill();
-                #[cfg(unix)]
-                if pid.is_none() {
+            }
+            #[cfg(unix)]
+            if pid.is_none() {
+                if let Ok(mut child) = child_handle.lock() {
                     let _ = child.kill();
                 }
-                let _ = child.wait();
             }
         }
     }
@@ -1181,14 +1205,10 @@ fn reap_session(session: PtySession, grace: Duration) {
     // staying blocked for the full grace period.
     drop(session.writer);
     drop(session.master);
-    if session.reaped
-        || match session.child.lock() {
-            Ok(mut child) => matches!(child.try_wait(), Ok(Some(_))),
-            Err(_) => true,
-        }
-    {
+    if session.reaped {
         return;
     }
+    // Signal by pid before acquiring the child mutex to reap it.
     #[cfg(unix)]
     if let Some(pid) = session.pid {
         if pid > 1 && pid <= i32::MAX as u32 {
@@ -1213,9 +1233,39 @@ fn reap_session(session: PtySession, grace: Duration) {
         }
         thread::sleep(Duration::from_millis(20));
     }
+    #[cfg(unix)]
+    if let Some(pid) = session.pid {
+        if pid > 1 && pid <= i32::MAX as u32 {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+        }
+    }
+    let kill_deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let done = match session.child.lock() {
+            Ok(mut child) => match child.try_wait() {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(_) => true,
+            },
+            Err(_) => true,
+        };
+        if done || Instant::now() >= kill_deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    #[cfg(not(unix))]
     if let Ok(mut child) = session.child.lock() {
         let _ = child.kill();
-        let _ = child.wait();
+    }
+    #[cfg(unix)]
+    if session.pid.is_none() {
+        if let Ok(mut child) = session.child.lock() {
+            let _ = child.kill();
+        }
     }
 }
 
@@ -1525,6 +1575,57 @@ mod tests {
             "close_all took {elapsed:?}; sessions were reaped sequentially"
         );
     }
+    #[test]
+    fn close_all_does_not_deadlock_when_child_ignores_eof() {
+        let manager = PtyManager::new();
+        let (tx, rx) = mpsc::channel();
+        let id = manager
+            .spawn(
+                Some("/bin/sh".to_string()),
+                None,
+                None,
+                Vec::new(),
+                80,
+                24,
+                0,
+                0,
+                false,
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .expect("spawn shell");
+        manager
+            .write(
+                id,
+                "trap '' HUP; printf 'DARKY_IGNORE_EOF\\n'; while :; do :; done\n",
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut ready = false;
+        while Instant::now() < deadline && !ready {
+            if let Ok(PtyEvent::Data { data }) = rx.recv_timeout(Duration::from_millis(200)) {
+                ready = String::from_utf8_lossy(&data).contains("DARKY_IGNORE_EOF");
+            }
+        }
+        assert!(ready, "shell did not become ready");
+        let started = Instant::now();
+        manager.close_all();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1100),
+            "close_all took {elapsed:?}; reader held the child mutex across wait"
+        );
+        let exit_deadline = Instant::now() + Duration::from_secs(2);
+        let mut exited = false;
+        while Instant::now() < exit_deadline && !exited {
+            if let Ok(PtyEvent::Exit { .. }) = rx.recv_timeout(Duration::from_millis(100)) {
+                exited = true;
+            }
+        }
+        assert!(exited, "reader thread did not report exit after SIGKILL");
+    }
+
     #[test]
     fn timezone_id_normalisation_handles_iana_and_fixed_offsets() {
         assert_eq!(

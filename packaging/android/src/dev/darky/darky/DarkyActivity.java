@@ -321,9 +321,12 @@ public class DarkyActivity extends NativeActivity {
                 intent.addCategory(Intent.CATEGORY_LAUNCHER);
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                // Dedicated request code outside the notification ranges (0-3,
+                // 3000 + hash & 0x0fff) to avoid PendingIntent collisions with
+                // DarkyNotifications.
                 PendingIntent restart = PendingIntent.getActivity(
                         DarkyActivity.this,
-                        1,
+                        9001,
                         intent,
                         PendingIntent.FLAG_UPDATE_CURRENT
                                 | PendingIntent.FLAG_IMMUTABLE);
@@ -331,7 +334,7 @@ public class DarkyActivity extends NativeActivity {
                         (AlarmManager) getSystemService(ALARM_SERVICE);
                 if (alarms != null) {
                     alarms.set(
-                            AlarmManager.RTC,
+                            AlarmManager.ELAPSED_REALTIME,
                             SystemClock.elapsedRealtime() + 500L,
                             restart);
                 }
@@ -2051,6 +2054,9 @@ public class DarkyActivity extends NativeActivity {
         if (text == null) {
             return;
         }
+        // Update the cache immediately so an immediate clipboard-get from the
+        // calling thread observes the pending write instead of a stale value.
+        cachedClipboardText = text;
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
@@ -2078,6 +2084,9 @@ public class DarkyActivity extends NativeActivity {
         if (png == null || png.length == 0) {
             return;
         }
+        // Clear the text cache immediately so an immediate clipboard-get does
+        // not race the posted UI-thread update.
+        cachedClipboardText = null;
         runOnUiThread(new Runnable() {
             @Override
             public void run() {

@@ -678,7 +678,7 @@ fn prepare_text_areas<'a>(
     height: u32,
 ) -> Result<(), PrepareError> {
     let areas = build_text_areas(items, keys, shaped, width, height);
-    match renderer.prepare(
+    renderer.prepare(
         device,
         queue,
         font_system,
@@ -686,24 +686,85 @@ fn prepare_text_areas<'a>(
         viewport,
         areas,
         swash_cache,
-    ) {
-        Ok(()) => Ok(()),
-        Err(PrepareError::AtlasFull) => {
-            // Reclaim glyphs from earlier frames and give the glyphs needed
-            // now a second chance within the same frame.
-            atlas.trim();
-            let areas = build_text_areas(items, keys, shaped, width, height);
-            renderer.prepare(
-                device,
-                queue,
-                font_system,
-                atlas,
-                viewport,
-                areas,
-                swash_cache,
-            )
-        }
-    }
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_frame_text_layers<'a>(
+    text_renderer: &mut TextRenderer,
+    ui_text_renderer: &mut TextRenderer,
+    overlay_text_renderer: &mut TextRenderer,
+    device: &Device,
+    queue: &Queue,
+    font_system: &mut FontSystem,
+    atlas: &mut TextAtlas,
+    viewport: &Viewport,
+    swash_cache: &mut SwashCache,
+    texts: &[TextItem],
+    ui_texts: &[TextItem],
+    overlay_texts: &[TextItem],
+    term_keys: &[(ShapeCacheKey, usize)],
+    ui_keys: &[(ShapeCacheKey, usize)],
+    overlay_keys: &[(ShapeCacheKey, usize)],
+    shaped: &'a HashMap<ShapeCacheKey, Vec<ShapedEntry>>,
+    width: u32,
+    height: u32,
+) -> [Result<(), PrepareError>; 3] {
+    let term = if texts.is_empty() {
+        Ok(())
+    } else {
+        prepare_text_areas(
+            text_renderer,
+            device,
+            queue,
+            font_system,
+            atlas,
+            viewport,
+            swash_cache,
+            texts,
+            term_keys,
+            shaped,
+            width,
+            height,
+        )
+    };
+    let ui = if ui_texts.is_empty() {
+        Ok(())
+    } else {
+        prepare_text_areas(
+            ui_text_renderer,
+            device,
+            queue,
+            font_system,
+            atlas,
+            viewport,
+            swash_cache,
+            ui_texts,
+            ui_keys,
+            shaped,
+            width,
+            height,
+        )
+    };
+    let overlay = if overlay_texts.is_empty() {
+        Ok(())
+    } else {
+        prepare_text_areas(
+            overlay_text_renderer,
+            device,
+            queue,
+            font_system,
+            atlas,
+            viewport,
+            swash_cache,
+            overlay_texts,
+            overlay_keys,
+            shaped,
+            width,
+            height,
+        )
+    };
+    [term, ui, overlay]
 }
 
 impl Renderer {
@@ -1876,55 +1937,38 @@ impl Renderer {
         }
 
         let has_term_text = !scene.texts.is_empty();
-        let term_ready = has_term_text && {
-            match prepare_text_areas(
-                &mut self.text_renderer,
-                device,
-                queue,
-                &mut self.font_system,
-                &mut self.atlas,
-                &self.viewport,
-                &mut self.swash_cache,
-                &scene.texts,
-                &term_keys,
-                &self.shaped,
-                width,
-                height,
-            ) {
-                Ok(()) => true,
-                Err(err) => {
-                    eprintln!("darky: text prepare failed: {err:?}");
-                    false
-                }
-            }
-        };
         let has_ui_text = !scene.ui_texts.is_empty();
-        let ui_ready = has_ui_text && {
-            match prepare_text_areas(
-                &mut self.ui_text_renderer,
-                device,
-                queue,
-                &mut self.font_system,
-                &mut self.atlas,
-                &self.viewport,
-                &mut self.swash_cache,
-                &scene.ui_texts,
-                &ui_keys,
-                &self.shaped,
-                width,
-                height,
-            ) {
-                Ok(()) => true,
-                Err(err) => {
-                    eprintln!("darky: ui text prepare failed: {err:?}");
-                    false
-                }
-            }
-        };
-
         let has_overlay_text = !scene.overlay_texts.is_empty();
-        let overlay_ready = has_overlay_text && {
-            match prepare_text_areas(
+        let mut results = prepare_frame_text_layers(
+            &mut self.text_renderer,
+            &mut self.ui_text_renderer,
+            &mut self.overlay_text_renderer,
+            device,
+            queue,
+            &mut self.font_system,
+            &mut self.atlas,
+            &self.viewport,
+            &mut self.swash_cache,
+            &scene.texts,
+            &scene.ui_texts,
+            &scene.overlay_texts,
+            &term_keys,
+            &ui_keys,
+            &overlay_keys,
+            &self.shaped,
+            width,
+            height,
+        );
+        if results
+            .iter()
+            .any(|result| matches!(result, Err(PrepareError::AtlasFull)))
+        {
+            // Trim once, then re-prepare every active layer so glyphs prepared
+            // for an earlier layer are not evicted mid-frame before encoding.
+            self.atlas.trim();
+            results = prepare_frame_text_layers(
+                &mut self.text_renderer,
+                &mut self.ui_text_renderer,
                 &mut self.overlay_text_renderer,
                 device,
                 queue,
@@ -1932,19 +1976,42 @@ impl Renderer {
                 &mut self.atlas,
                 &self.viewport,
                 &mut self.swash_cache,
+                &scene.texts,
+                &scene.ui_texts,
                 &scene.overlay_texts,
+                &term_keys,
+                &ui_keys,
                 &overlay_keys,
                 &self.shaped,
                 width,
                 height,
-            ) {
+            );
+        }
+        let [term_result, ui_result, overlay_result] = results;
+        let term_ready = has_term_text
+            && match term_result {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("darky: text prepare failed: {err:?}");
+                    false
+                }
+            };
+        let ui_ready = has_ui_text
+            && match ui_result {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("darky: ui text prepare failed: {err:?}");
+                    false
+                }
+            };
+        let overlay_ready = has_overlay_text
+            && match overlay_result {
                 Ok(()) => true,
                 Err(err) => {
                     eprintln!("darky: overlay text prepare failed: {err:?}");
                     false
                 }
-            }
-        };
+            };
 
         // Reuse the persistent instance buffers; only upload when non-empty.
         let quad_instances: Vec<QuadInstance> = scene

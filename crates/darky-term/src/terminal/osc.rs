@@ -697,6 +697,20 @@ impl Terminal {
         const MAX_MIME_BYTES: usize = 4 * 1024 * 1024;
         match kind {
             "write" => {
+                if explicit_mime.is_none() {
+                    // Standard Kitty multi-packet write initiation:
+                    // `type=write;<base64-mime-list>` offers MIME types and the
+                    // actual clipboard payload arrives in `type=wdata` chunks.
+                    // Never treat the MIME list itself as clipboard content.
+                    let offered_mime = decoded
+                        .as_deref()
+                        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                        .and_then(|list| list.split_whitespace().next())
+                        .map(sanitize_osc5522_mime)
+                        .unwrap_or_default();
+                    self.mime_write = Some((offered_mime, Vec::new(), total));
+                    return;
+                }
                 let bytes = decoded.unwrap_or_default();
                 let had_payload = !payload.is_empty() || !bytes.is_empty();
                 self.mime_write = Some((

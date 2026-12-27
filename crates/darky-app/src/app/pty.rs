@@ -413,7 +413,13 @@ impl App {
                 zmodem::ZmodemKind::Upload => msg.zmodem_upload,
             };
             match status {
-                Some(status) if !status.success() => {
+                Some(status) if status.success() => {
+                    self.show_toast(
+                        fmt_args(msg.zmodem_finished, &[label, &detail]),
+                        false,
+                    );
+                }
+                Some(status) => {
                     let reason = match status.code() {
                         Some(code) => fmt_arg(
                             msg.zmodem_exit_code,
@@ -426,10 +432,13 @@ impl App {
                         true,
                     );
                 }
-                _ => {
+                None => {
                     self.show_toast(
-                        fmt_args(msg.zmodem_finished, &[label, &detail]),
-                        false,
+                        fmt_args(
+                            msg.zmodem_failed,
+                            &[label, msg.zmodem_terminated, &detail],
+                        ),
+                        true,
                     );
                 }
             }

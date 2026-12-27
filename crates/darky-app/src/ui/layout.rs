@@ -485,6 +485,8 @@ pub enum HitAction {
     AndroidRcDisable,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     GuestSetupRetry,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    GuestSetupCancelRestore,
     CopySelection,
     PasteClipboard,
     SelectAll,

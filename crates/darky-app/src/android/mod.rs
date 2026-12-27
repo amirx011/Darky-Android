@@ -119,6 +119,7 @@ pub struct GuestSetupView {
     pub ready: bool,
     pub progress: f32,
     pub error: Option<String>,
+    pub restore_pending: bool,
 }
 
 /// True while the blocking guest-setup modal is on screen. Used by input

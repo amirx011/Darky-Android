@@ -1907,14 +1907,39 @@ impl<'a> FrameBuilder<'a> {
                 );
                 y += line_h;
             }
-            let button_w = content_w.min(180.0 * s);
+            let show_cancel_restore = setup.restore_pending;
+            let button_gap = 8.0 * s;
+            let button_w = if show_cancel_restore {
+                ((content_w - button_gap) * 0.5).min(180.0 * s)
+            } else {
+                content_w.min(180.0 * s)
+            };
+            let total_w = if show_cancel_restore {
+                button_w * 2.0 + button_gap
+            } else {
+                button_w
+            };
             let button_x = if rtl {
-                x + content_w - button_w
+                x + content_w - total_w
             } else {
                 x
             };
             let btn = Rect::new(button_x, button_y, button_w, btn_h);
             self.draw_dialog_button(btn, msg.android_setup_retry, true, HitAction::GuestSetupRetry);
+            if show_cancel_restore {
+                let cancel_x = if rtl {
+                    button_x - button_gap - button_w
+                } else {
+                    button_x + button_w + button_gap
+                };
+                let cancel_btn = Rect::new(cancel_x, button_y, button_w, btn_h);
+                self.draw_dialog_button(
+                    cancel_btn,
+                    msg.android_setup_cancel_restore,
+                    false,
+                    HitAction::GuestSetupCancelRestore,
+                );
+            }
         } else {
             let bar_y = card.bottom() - pad - bar_h;
             let hint_clip = Some((

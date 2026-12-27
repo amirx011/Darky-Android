@@ -2629,10 +2629,19 @@ impl App {
             self.request_redraw();
             return;
         }
-        if self.pending_paste.is_some()
-            || self.pending_clipboard_read.is_some()
-            || self.palette_open
-        {
+        if self.list_mode.is_some() || self.palette_open {
+            let lines = wheel_lines(delta);
+            let rows = if lines > 0.0 {
+                -(lines.ceil() as isize)
+            } else if lines < 0.0 {
+                (-lines).ceil() as isize
+            } else {
+                0
+            };
+            self.scroll_overlay_by_rows(rows);
+            return;
+        }
+        if self.pending_paste.is_some() || self.pending_clipboard_read.is_some() {
             return;
         }
         if self.modifiers.control_key() {
