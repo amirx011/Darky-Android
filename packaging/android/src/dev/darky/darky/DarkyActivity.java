@@ -390,7 +390,9 @@ public class DarkyActivity extends NativeActivity {
     }
 
     private void handleNotificationIntent(Intent intent) {
-        if (intent == null) {
+        if (intent == null
+                || !ACTION_NOTIFICATION_CLICK.equals(intent.getAction())
+                || !hasValidInternalNonce(intent)) {
             return;
         }
         String id = intent.getStringExtra(EXTRA_NOTIFICATION_ID);
