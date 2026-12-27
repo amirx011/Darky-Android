@@ -38,6 +38,7 @@ import zipfile
 from dataclasses import dataclass
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+PROOT_PATCH = ROOT / "packaging/android-runtime/patches/proot-android-seccomp.patch"
 SUPPORTED_ABIS = ("aarch64", "x86_64")
 DEBIAN_ARCH = {"aarch64": "arm64", "x86_64": "amd64"}
 DEBIAN_RELEASE = "13"
@@ -135,85 +136,12 @@ POLICY_RC_D = """#!/bin/sh
 exit 101
 """
 
-DPKG_HOOK_SH = r"""#!/bin/sh
-# Darky: keep the zsh OSC 7 hook included after apt/dpkg installs or upgrades.
-zshrc=/etc/zsh/zshrc
-hook_dir=/etc/zsh/zshrc.d
-hook="$hook_dir/00-darky-osc7.zsh"
-if [ -f "$zshrc" ]; then
-  if grep -Fq 'for __darky_hook in /etc/zsh/zshrc.d/*.zsh; do' "$zshrc"; then
-    sed 's|for __darky_hook in /etc/zsh/zshrc.d/\*\.zsh; do|for __darky_hook in /etc/zsh/zshrc.d/*.zsh(N); do|' "$zshrc" >"$zshrc.darky-tmp" &&
-      mv -f "$zshrc.darky-tmp" "$zshrc"
-  fi
-  if ! grep -q 'Darky shell integration' "$zshrc"; then
-    {
-      printf '\n# Darky shell integration: 00-darky-osc7.zsh\n'
-      printf 'for __darky_hook in /etc/zsh/zshrc.d/*.zsh(N); do\n'
-      printf '  [ -r "$__darky_hook" ] && source "$__darky_hook"\n'
-      printf 'done\n'
-      printf 'unset __darky_hook\n'
-    } >>"$zshrc"
-  fi
-fi
-if [ -d "$hook_dir" ] && [ ! -e "$hook" ]; then
-  cat >"$hook" <<'ZSH'
-# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
-__darky_osc7_encode() {
-  local LC_ALL=C
-  local __darky_in="$1"
-  local __darky_out=
-  local __darky_ch
-  while [ -n "$__darky_in" ]; do
-    __darky_ch=${__darky_in%"${__darky_in#?}"}
-    __darky_in=${__darky_in#?}
-    case "$__darky_ch" in
-      [A-Za-z0-9._~/-]) __darky_out=$__darky_out$__darky_ch ;;
-      *) __darky_out=$__darky_out$(printf '%%%02X' "'$__darky_ch") ;;
-    esac
-  done
-  printf '%s' "$__darky_out"
-}
-__darky_osc7_emit() {
-  local __darky_host=${HOSTNAME:-}
-  [ -n "$__darky_host" ] || __darky_host=$(uname -n 2>/dev/null)
-  [ -n "$__darky_host" ] || __darky_host=darky
-  printf '\033]7;file://%s%s\033\\' "$__darky_host" "$(__darky_osc7_encode "$PWD")"
-}
-__darky_precmd() {
-  local __darky_status=$?
-  printf '\033]133;D;%s\033\\' "$__darky_status"
-  __darky_osc7_emit
-  printf '\033]133;A\033\\\033]133;B\033\\'
-  __darky_need_c=1
-}
-__darky_preexec() {
-  if [ "${__darky_need_c-0}" = 1 ]; then
-    __darky_need_c=0
-    printf '\033]133;C\033\\'
-  fi
-}
-if [ "${__darky_hooks_installed-0}" != 1 ]; then
-  autoload -Uz add-zsh-hook 2>/dev/null && {
-    add-zsh-hook precmd __darky_precmd
-    add-zsh-hook preexec __darky_preexec
-  }
-  __darky_hooks_installed=1
-fi
-ZSH
-fi
-# Keep familiar command names after fdfind/batcat get installed by the dev pack.
-for pair in "fd:fdfind" "bat:batcat"; do
-  name=${pair%%:*}
-  target=${pair##*:}
-  if [ ! -e "/usr/bin/$name" ] && [ ! -L "/usr/bin/$name" ] && [ -x "/usr/bin/$target" ]; then
-    ln -s "$target" "/usr/bin/$name" 2>/dev/null || true
-  fi
-done
-exit 0
-"""
-
+DPKG_HOOK_SH = (ROOT / "packaging" / "hooks" / "darky-dpkg-hook.sh").read_text(encoding="utf-8")
 OSC7_SH = r"""# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
 __darky_osc7_encode() {
+  if [ -n "${ZSH_VERSION-}" ]; then
+    setopt localoptions nomultibyte
+  fi
   local LC_ALL=C
   local __darky_in="$1"
   local __darky_out=
@@ -242,16 +170,25 @@ __darky_precmd() {
   __darky_need_c=1
 }
 __darky_preexec() {
-  if [ "${__darky_need_c-0}" = 1 ]; then
-    __darky_need_c=0
-    printf '\033]133;C\033\\'
+  if [ "${__darky_need_c-0}" != 1 ]; then
+    return 0
   fi
+  # Bash fires DEBUG before PROMPT_COMMAND entries too; never treat those as
+  # a user command (Starship would otherwise get an early OSC 133;C).
+  case "${BASH_COMMAND-}" in
+    __darky_precmd|__darky_precmd\ *) return 0 ;;
+  esac
+  case ";${PROMPT_COMMAND-};" in
+    *";${BASH_COMMAND-};"*) return 0 ;;
+  esac
+  __darky_need_c=0
+  printf '\033]133;C\033\\'
 }
 if [ -n "${BASH_VERSION-}" ]; then
   if [ "${__darky_hooks_installed-0}" != 1 ]; then
     case ";${PROMPT_COMMAND-};" in
       *";__darky_precmd;"*) ;;
-      *) PROMPT_COMMAND="__darky_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+      *) PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND;}__darky_precmd" ;;
     esac
     trap '__darky_preexec' DEBUG
     __darky_hooks_installed=1
@@ -269,6 +206,7 @@ fi
 
 OSC7_ZSH = r"""# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
 __darky_osc7_encode() {
+  setopt localoptions nomultibyte
   local LC_ALL=C
   local __darky_in="$1"
   local __darky_out=
@@ -1069,7 +1007,17 @@ def runtime_tree_ready(tree: pathlib.Path) -> bool:
         text = manifest.read_text(encoding="utf-8")
     except OSError:
         return False
-    return f"Runtime revision: {RUNTIME_REVISION}\n" in text
+    try:
+        patch_digest = sha256_file(PROOT_PATCH)
+    except OSError as err:
+        raise SystemExit(
+            f"android-rootfs: cannot read proot patch {PROOT_PATCH}: {err}"
+        ) from err
+    lines = text.splitlines()
+    return (
+        f"Runtime revision: {RUNTIME_REVISION}" in lines
+        and f"  patch sha256: {patch_digest}" in lines
+    )
 
 
 def ensure_runtime_tree(cache: pathlib.Path, abi: str, offline: bool) -> pathlib.Path:
@@ -1095,20 +1043,39 @@ def ensure_runtime_tree(cache: pathlib.Path, abi: str, offline: bool) -> pathlib
     return tree
 
 
+def helper_cache_stamp() -> str:
+    source = ROOT / "packaging/android-helper/darky.c"
+    try:
+        digest = sha256_file(source)
+    except OSError as err:
+        raise SystemExit(
+            f"android-rootfs: cannot read helper source {source}: {err}"
+        ) from err
+    return f"helper_revision={HELPER_REVISION}\nhelper_source_sha256={digest}\n"
+
+
 def ensure_helper_tree(cache: pathlib.Path, abi: str, offline: bool) -> pathlib.Path:
     binary = cache / "helper" / abi / "darky"
+    stamp = binary.with_suffix(".stamp")
+    expected_stamp = helper_cache_stamp()
     if binary.is_file():
         try:
             magic = binary.read_bytes()[:4]
         except OSError as err:
             raise SystemExit(f"android-rootfs: cannot read cached helper {binary}: {err}") from err
-        if magic == b"\x7fELF":
+        try:
+            actual_stamp = stamp.read_text(encoding="utf-8")
+        except OSError:
+            actual_stamp = None
+        if magic == b"\x7fELF" and actual_stamp == expected_stamp:
             return binary
         if offline:
+            reason = "invalid" if magic != b"\x7fELF" else "stale"
             raise SystemExit(
-                f"android-rootfs: cached Android helper is invalid: {binary}"
+                f"android-rootfs: cached Android helper is {reason}: {binary}"
             )
         remove_path(binary)
+        remove_path(stamp)
     if offline:
         raise SystemExit(
             f"android-rootfs: missing cached Android helper for {abi} at {binary}; "
@@ -1125,6 +1092,7 @@ def ensure_helper_tree(cache: pathlib.Path, abi: str, offline: bool) -> pathlib.
     )
     if not binary.is_file() or binary.read_bytes()[:4] != b"\x7fELF":
         raise SystemExit(f"android-rootfs: helper build did not produce {binary}")
+    stamp.write_text(expected_stamp, encoding="utf-8")
     return binary
 
 
@@ -1142,7 +1110,7 @@ def ensure_root_entry(path: pathlib.Path, prefix: str, desired: str, fallback: s
     lines = path.read_text(encoding="utf-8").splitlines()
     for index, line in enumerate(lines):
         if line.startswith(prefix):
-            if line != desired and prefix == "root:x:0:0:":
+            if line != desired and prefix == "root:":
                 lines[index] = desired
             break
     else:

@@ -73,8 +73,13 @@ pub fn load_profiles_from(path: &Path) -> Vec<Profile> {
         return Vec::new();
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        crate::config::backup_corrupt_file(path);
         return Vec::new();
     };
+    if !value.is_array() && !value.is_object() {
+        crate::config::backup_corrupt_file(path);
+        return Vec::new();
+    }
     let list = value
         .as_array()
         .cloned()
@@ -87,21 +92,13 @@ pub fn load_profiles_from(path: &Path) -> Vec<Profile> {
 }
 
 pub fn save_profiles_to(path: &Path, profiles: &[Profile]) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
-    }
     let mut sorted = profiles.to_vec();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     let json = serde_json::to_string_pretty(&sorted)
         .map_err(|err| format!("could not encode profiles: {err}"))?;
-    let tmp = path.with_extension(format!("json.{}.darky-tmp", std::process::id()));
-    fs::write(&tmp, format!("{json}\n"))
-        .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        format!("could not replace {}: {err}", path.display())
-    })
+    let mut bytes = json.into_bytes();
+    bytes.push(b'\n');
+    crate::config::write_atomic(path, &bytes)
 }
 
 pub fn load_profiles() -> Vec<Profile> {
@@ -172,10 +169,19 @@ mod tests {
         assert_eq!(loaded[0].bell_mode, BellMode::Silent);
         let _ = fs::remove_file(&path);
 
-        // Missing or corrupt files load as an empty list.
+        // Missing or corrupt files load as an empty list; corrupt files are
+        // backed up before a later save can overwrite them.
         assert!(load_profiles_from(&path).is_empty());
+        let mut backup = path.as_os_str().to_os_string();
+        backup.push(".darky-backup");
+        let backup = PathBuf::from(backup);
+        let _ = fs::remove_file(&backup);
         fs::write(&path, "not json").unwrap();
         assert!(load_profiles_from(&path).is_empty());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "not json");
+        save_profiles_to(&path, &[Profile::new("fresh")]).unwrap();
+        assert_eq!(load_profiles_from(&path).len(), 1);
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&backup);
     }
 }

@@ -32,6 +32,79 @@ pub(crate) fn settings_scroll_from_delta(current: f32, delta: MouseScrollDelta, 
     }
 }
 
+/// Row heights (in logical pixels before DPI scaling) for the scrollable
+/// overlays. Shared by rendering and touch-drag scrolling so a drag advances
+/// exactly one row per row height.
+pub(crate) const PALETTE_ROW_HEIGHT: f32 = 32.0;
+pub(crate) const LIST_OVERLAY_ROW_HEIGHT: f32 = 40.0;
+pub(crate) const TAB_LIST_ROW_HEIGHT: f32 = 36.0;
+
+/// Move a scrollable overlay's first visible row by `rows` whole rows,
+/// clamped to the valid `0..=len-visible` range.
+pub(crate) fn overlay_scroll_offset(
+    current: usize,
+    len: usize,
+    visible: usize,
+    rows: isize,
+) -> usize {
+    let visible = visible.max(1);
+    let max_scroll = len.saturating_sub(visible);
+    let current = current.min(max_scroll) as isize;
+    let next = current.saturating_add(rows);
+    if next <= 0 {
+        0
+    } else {
+        (next as usize).min(max_scroll)
+    }
+}
+
+/// Adjust a scroll offset so `selected` is inside the visible window after
+/// keyboard navigation.
+pub(crate) fn scroll_selection_into_view(
+    scroll: usize,
+    selected: usize,
+    visible: usize,
+    len: usize,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let selected = selected.min(len - 1);
+    let visible = visible.max(1);
+    let max_scroll = len.saturating_sub(visible);
+    let mut scroll = scroll.min(max_scroll);
+    if selected < scroll {
+        scroll = selected.min(max_scroll);
+    } else if selected >= scroll.saturating_add(visible) {
+        scroll = selected
+            .saturating_add(1)
+            .saturating_sub(visible)
+            .min(max_scroll);
+    }
+    scroll
+}
+
+/// Keep the selected row visible when touch scrolling moves the viewport.
+pub(crate) fn clamp_selection_to_window(
+    selected: usize,
+    scroll: usize,
+    visible: usize,
+    len: usize,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let visible = visible.max(1);
+    let max_scroll = len.saturating_sub(visible);
+    let scroll = scroll.min(max_scroll);
+    let lo = scroll.min(len - 1);
+    let hi = scroll
+        .saturating_add(visible)
+        .saturating_sub(1)
+        .min(len - 1);
+    selected.clamp(lo, hi.max(lo))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ListMode {
     Snippets,
@@ -235,8 +308,8 @@ pub(crate) fn list_entries_for(
             hosts
                 .into_iter()
                 .map(|host| {
-                    let command = host.command();
-                    let argv = host.argv();
+                    let command = host.command_for(host.sftp);
+                    let argv = host.argv_for(host.sftp);
                     ListEntry {
                         label: host.name,
                         sub: command.clone(),

@@ -124,6 +124,26 @@ fn dash_mask(p: vec2<f32>, half: vec2<f32>, count: u32, horizontal: bool) -> f32
     return start * end;
 }
 
+fn hseg_cov(p: vec2<f32>, x0: f32, x1: f32, y: f32, thick: f32) -> f32 {
+    let lo = min(x0, x1);
+    let hi = max(x0, x1);
+    return rect_cov(
+        p,
+        vec2<f32>((lo + hi) * 0.5, y),
+        vec2<f32>((hi - lo) * 0.5, thick * 0.5),
+    );
+}
+
+fn vseg_cov(p: vec2<f32>, x: f32, y0: f32, y1: f32, thick: f32) -> f32 {
+    let lo = min(y0, y1);
+    let hi = max(y0, y1);
+    return rect_cov(
+        p,
+        vec2<f32>(x, (lo + hi) * 0.5),
+        vec2<f32>(thick * 0.5, (hi - lo) * 0.5),
+    );
+}
+
 fn box_coverage(p: vec2<f32>, half: vec2<f32>, pattern: vec4<f32>) -> f32 {
     let code = u32(pattern.z + 0.5);
     let light = max(pattern.y, 1.0);
@@ -178,55 +198,128 @@ fn box_coverage(p: vec2<f32>, half: vec2<f32>, pattern: vec4<f32>) -> f32 {
     let hmask = dash_mask(p, half, dash_n, true);
     let vmask = dash_mask(p, half, dash_n, false);
     let off = min(max(light * 1.6, 2.0), min(half.x, half.y) * 0.45);
-    let up_only = us == 3u && ds != 3u;
-    let down_only = ds == 3u && us != 3u;
-    let left_only = ls == 3u && rs != 3u;
-    let right_only = rs == 3u && ls != 3u;
+    let ls_d = ls == 3u;
+    let rs_d = rs == 3u;
+    let us_d = us == 3u;
+    let ds_d = ds == 3u;
+    let ls_single = ls == 1u || ls == 2u;
+    let rs_single = rs == 1u || rs == 2u;
+    let us_single = us == 1u || us == 2u;
+    let ds_single = ds == 1u || ds == 2u;
+    let double_h = ls_d || rs_d;
+    let double_v = us_d || ds_d;
 
     var cov = 0.0;
 
-    // Left arm.
-    if (ls == 1u || ls == 2u) {
-        let th = arm_width(ls, light);
-        cov = max(cov, rect_cov(p, vec2<f32>(-half.x * 0.5, 0.0), vec2<f32>(half.x * 0.5, th * 0.5)) * hmask);
-    } else if (ls == 3u) {
-        let top_end = select(-off, off, down_only);
-        let bot_end = select(off, -off, down_only);
-        cov = max(cov, rect_cov(p, vec2<f32>((-half.x + top_end) * 0.5, -off), vec2<f32>((top_end + half.x) * 0.5, light * 0.5)));
-        cov = max(cov, rect_cov(p, vec2<f32>((-half.x + bot_end) * 0.5, off), vec2<f32>((bot_end + half.x) * 0.5, light * 0.5)));
+    // Double horizontal arms. Each of the two parallel strokes stops at the
+    // near vertical double stroke when a perpendicular double arm occupies
+    // that side, or bridges across the vertical pair on the open/outer side.
+    if (double_h) {
+        var top_left_end = 0.0;
+        var top_right_start = 0.0;
+        var bot_left_end = 0.0;
+        var bot_right_start = 0.0;
+        if (us_d) {
+            top_left_end = -off;
+            top_right_start = off;
+        } else if (ds_d) {
+            top_left_end = off;
+            top_right_start = -off;
+        }
+        if (ds_d) {
+            bot_left_end = -off;
+            bot_right_start = off;
+        } else if (us_d) {
+            bot_left_end = off;
+            bot_right_start = -off;
+        }
+        if (ls_d) {
+            cov = max(cov, hseg_cov(p, -half.x, top_left_end, -off, light) * hmask);
+            cov = max(cov, hseg_cov(p, -half.x, bot_left_end, off, light) * hmask);
+        }
+        if (rs_d) {
+            cov = max(cov, hseg_cov(p, top_right_start, half.x, -off, light) * hmask);
+            cov = max(cov, hseg_cov(p, bot_right_start, half.x, off, light) * hmask);
+        }
     }
 
-    // Right arm.
-    if (rs == 1u || rs == 2u) {
-        let th = arm_width(rs, light);
-        cov = max(cov, rect_cov(p, vec2<f32>(half.x * 0.5, 0.0), vec2<f32>(half.x * 0.5, th * 0.5)) * hmask);
-    } else if (rs == 3u) {
-        let top_start = select(-off, off, up_only);
-        let bot_start = select(off, -off, up_only);
-        cov = max(cov, rect_cov(p, vec2<f32>((half.x + top_start) * 0.5, -off), vec2<f32>((half.x - top_start) * 0.5, light * 0.5)));
-        cov = max(cov, rect_cov(p, vec2<f32>((half.x + bot_start) * 0.5, off), vec2<f32>((half.x - bot_start) * 0.5, light * 0.5)));
+    // Double vertical arms. A stroke on a side with a horizontal double arm
+    // breaks between the horizontal pair; without one on that side it bridges
+    // across (or meets at the centre when no horizontal doubles exist).
+    if (double_v) {
+        var left_up_end = 0.0;
+        var left_down_start = 0.0;
+        var right_up_end = 0.0;
+        var right_down_start = 0.0;
+        if (ls_d) {
+            left_up_end = -off;
+            left_down_start = off;
+        } else if (rs_d) {
+            left_up_end = off;
+            left_down_start = -off;
+        }
+        if (rs_d) {
+            right_up_end = -off;
+            right_down_start = off;
+        } else if (ls_d) {
+            right_up_end = off;
+            right_down_start = -off;
+        }
+        if (us_d) {
+            cov = max(cov, vseg_cov(p, -off, -half.y, left_up_end, light) * vmask);
+            cov = max(cov, vseg_cov(p, off, -half.y, right_up_end, light) * vmask);
+        }
+        if (ds_d) {
+            cov = max(cov, vseg_cov(p, -off, left_down_start, half.y, light) * vmask);
+            cov = max(cov, vseg_cov(p, off, right_down_start, half.y, light) * vmask);
+        }
     }
 
-    // Up arm.
-    if (us == 1u || us == 2u) {
-        let th = arm_width(us, light);
-        cov = max(cov, rect_cov(p, vec2<f32>(0.0, -half.y * 0.5), vec2<f32>(th * 0.5, half.y * 0.5)) * vmask);
-    } else if (us == 3u) {
-        let left_end = select(-off, off, right_only);
-        let right_end = select(off, -off, right_only);
-        cov = max(cov, rect_cov(p, vec2<f32>(-off, (-half.y + left_end) * 0.5), vec2<f32>(light * 0.5, (left_end + half.y) * 0.5)));
-        cov = max(cov, rect_cov(p, vec2<f32>(off, (-half.y + right_end) * 0.5), vec2<f32>(light * 0.5, (right_end + half.y) * 0.5)));
+    // Single/light/heavy horizontal arms attach to the near vertical double
+    // stroke, bridge the vertical pair on a mixed corner, or meet at centre.
+    if (ls_single || rs_single) {
+        var left_end = 0.0;
+        var right_start = 0.0;
+        if (double_v && !(ls_single && rs_single)) {
+            if (us_d && ds_d) {
+                left_end = -off;
+                right_start = off;
+            } else {
+                left_end = off;
+                right_start = -off;
+            }
+        }
+        if (ls_single) {
+            let th = arm_width(ls, light);
+            cov = max(cov, hseg_cov(p, -half.x, left_end, 0.0, th) * hmask);
+        }
+        if (rs_single) {
+            let th = arm_width(rs, light);
+            cov = max(cov, hseg_cov(p, right_start, half.x, 0.0, th) * hmask);
+        }
     }
 
-    // Down arm.
-    if (ds == 1u || ds == 2u) {
-        let th = arm_width(ds, light);
-        cov = max(cov, rect_cov(p, vec2<f32>(0.0, half.y * 0.5), vec2<f32>(th * 0.5, half.y * 0.5)) * vmask);
-    } else if (ds == 3u) {
-        let left_start = select(-off, off, left_only);
-        let right_start = select(off, -off, left_only);
-        cov = max(cov, rect_cov(p, vec2<f32>(-off, (half.y + left_start) * 0.5), vec2<f32>(light * 0.5, (half.y - left_start) * 0.5)));
-        cov = max(cov, rect_cov(p, vec2<f32>(off, (half.y + right_start) * 0.5), vec2<f32>(light * 0.5, (half.y - right_start) * 0.5)));
+    // Single/light/heavy vertical arms mirror the horizontal rules.
+    if (us_single || ds_single) {
+        var up_end = 0.0;
+        var down_start = 0.0;
+        if (double_h && !(us_single && ds_single)) {
+            if (ls_d && rs_d) {
+                up_end = -off;
+                down_start = off;
+            } else {
+                up_end = off;
+                down_start = -off;
+            }
+        }
+        if (us_single) {
+            let th = arm_width(us, light);
+            cov = max(cov, vseg_cov(p, 0.0, -half.y, up_end, th) * vmask);
+        }
+        if (ds_single) {
+            let th = arm_width(ds, light);
+            cov = max(cov, vseg_cov(p, 0.0, down_start, half.y, th) * vmask);
+        }
     }
 
     return cov;
@@ -451,15 +544,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
 /// Dual Kawase blur pass shader. `fs_down` is used when shrinking by two and
 /// `fs_up` when expanding back up; both use the classic 5-tap diagonal kernel
-/// (centre * 4 + four corners) / 8 with linear filtering.
+/// (centre * 4 + four corners) / 8 with linear filtering. `fs_down_cover` is
+/// the first downsample pass: it applies the same aspect-preserving cover crop
+/// as the full-window background shader before sampling so the blur chain has
+/// the screen aspect ratio without stretching the wallpaper.
 pub const KAWASE_WGSL: &str = r#"
+struct Globals {
+    screen: vec2<f32>,
+    radius: f32,
+    _pad: f32,
+};
+
 struct VsOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
 };
 
-@group(0) @binding(0) var tex: texture_2d<f32>;
-@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
 
 @vertex
 fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
@@ -492,6 +595,30 @@ fn kawase(uv: vec2<f32>, offset: vec2<f32>) -> vec4<f32> {
 fn fs_down(in: VsOut) -> @location(0) vec4<f32> {
     let texel = vec2<f32>(1.0) / max(vec2<f32>(textureDimensions(tex)), vec2<f32>(1.0));
     return kawase(in.uv, texel);
+}
+
+@fragment
+fn fs_down_cover(in: VsOut) -> @location(0) vec4<f32> {
+    let tex_size = max(vec2<f32>(textureDimensions(tex)), vec2<f32>(1.0));
+    let cover_scale = max(
+        globals.screen.x / tex_size.x,
+        globals.screen.y / tex_size.y,
+    );
+    let visible = min(
+        globals.screen / (tex_size * max(cover_scale, 0.00001)),
+        vec2<f32>(1.0),
+    );
+    let uv = (in.uv - vec2<f32>(0.5)) * visible + vec2<f32>(0.5);
+    let half_visible = visible * 0.5;
+    let lo = vec2<f32>(0.5) - half_visible;
+    let hi = vec2<f32>(0.5) + half_visible;
+    let o = (vec2<f32>(1.0) / tex_size) * 0.5;
+    var sum = textureSample(tex, samp, clamp(uv, lo, hi)) * 4.0;
+    sum += textureSample(tex, samp, clamp(uv + vec2<f32>(o.x, o.y), lo, hi));
+    sum += textureSample(tex, samp, clamp(uv + vec2<f32>(-o.x, o.y), lo, hi));
+    sum += textureSample(tex, samp, clamp(uv + vec2<f32>(o.x, -o.y), lo, hi));
+    sum += textureSample(tex, samp, clamp(uv + vec2<f32>(-o.x, -o.y), lo, hi));
+    return sum / 8.0;
 }
 
 @fragment
@@ -616,7 +743,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (globals._pad > 0.5) {
         let a = max(c.a, 0.00001);
         let straight = clamp(rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
-        let hi = 1.055 * pow(straight, vec3<f32>(1.0 / 2.4)) - 0.055;
+        let hi = 1.055 * pow(max(straight, vec3<f32>(0.00001)), vec3<f32>(1.0 / 2.4)) - 0.055;
         let lo = straight * 12.92;
         rgb = select(lo, hi, straight > vec3<f32>(0.0031308)) * a;
     }
@@ -636,7 +763,13 @@ mod tests {
 
     #[test]
     fn all_shaders_share_the_same_globals_layout() {
-        for shader in [QUAD_WGSL, IMAGE_WGSL, COMPOSITE_WGSL, BACKGROUND_WGSL] {
+        for shader in [
+            QUAD_WGSL,
+            IMAGE_WGSL,
+            COMPOSITE_WGSL,
+            BACKGROUND_WGSL,
+            KAWASE_WGSL,
+        ] {
             let block = globals_block(shader);
             let screen = block.find("screen: vec2<f32>").expect("screen");
             let radius = block.find("radius: f32").expect("radius");
@@ -652,6 +785,7 @@ mod tests {
         assert!(IMAGE_WGSL.contains("discard"));
         assert!(COMPOSITE_WGSL.contains("globals.radius > 0.0"));
         assert!(COMPOSITE_WGSL.contains("globals._pad > 0.5"));
+        assert!(COMPOSITE_WGSL.contains("max(straight, vec3<f32>(0.00001))"));
         assert!(QUAD_WGSL.contains("in.clip"));
     }
 
@@ -664,6 +798,10 @@ mod tests {
             "kind == 4u",
             "kind == 5u",
             "box_coverage",
+            "hseg_cov",
+            "vseg_cov",
+            "double_h",
+            "double_v",
             "block_coverage",
             "braille_coverage",
             "powerline_coverage",
@@ -680,7 +818,10 @@ mod tests {
         assert!(BACKGROUND_WGSL.contains("cover_scale"));
         assert!(KAWASE_WGSL.contains("fn kawase"));
         assert!(KAWASE_WGSL.contains("fs_down"));
+        assert!(KAWASE_WGSL.contains("fs_down_cover"));
         assert!(KAWASE_WGSL.contains("fs_up"));
+        assert!(KAWASE_WGSL.contains("cover_scale"));
+        assert!(KAWASE_WGSL.contains("visible"));
         assert!(KAWASE_WGSL.contains("textureSample(tex, samp"));
         assert!(!BACKGROUND_WGSL.contains("globals._pad > 0.5"));
     }

@@ -320,6 +320,7 @@ impl App {
         if group_remaining.is_empty() {
             self.group_focus.remove(&group);
         }
+        self.zoomed_groups.remove(&group);
         if self.tabs.is_empty() {
             self.active = 0;
             self.flush_save();
@@ -397,6 +398,19 @@ impl App {
                 self.request_redraw();
             }
         }
+    }
+
+    /// Number of tab groups (one tab-bar/list entry per group, not per pane).
+    pub(crate) fn group_count(&self) -> usize {
+        let mut count = 0;
+        let mut seen: Vec<usize> = Vec::new();
+        for tab in &self.tabs {
+            if !seen.contains(&tab.group) {
+                seen.push(tab.group);
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Group ids in the order their first pane was opened.
@@ -561,6 +575,8 @@ impl App {
             tab.group = new_group;
         }
         self.group_focus.insert(new_group, tab_id);
+        self.zoomed_groups.remove(&group);
+        self.zoomed_groups.remove(&new_group);
         self.save_session();
         self.request_redraw();
     }

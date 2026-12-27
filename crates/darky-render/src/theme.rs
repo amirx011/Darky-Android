@@ -430,7 +430,9 @@ impl Config {
         if let Some(map) = obj.get("keybindings").and_then(|v| v.as_object()) {
             for (action, value) in map {
                 if let Some(shortcut) = value.as_str() {
-                    if !shortcut.trim().is_empty() && is_known_action(action) {
+                    if is_known_action(action) {
+                        // An explicit empty string disables the action's
+                        // shortcut instead of restoring the default.
                         cfg.keybindings
                             .insert(action.clone(), shortcut.trim().to_string());
                     }
@@ -671,11 +673,15 @@ mod tests {
             unknown.to_json_merged(Some(r#"{"theme":"blue","futureKey":{"nested":true}}"#));
         assert!(merged.contains("futureKey"), "{merged}");
         assert_eq!(parsed.keybindings.len(), cfg.keybindings.len());
-        // Unknown actions and empty shortcuts are ignored.
+        // Unknown actions are ignored; an explicit empty shortcut disables
+        // the known action.
         let raw = r#"{"keybindings":{"copy":"","bogus":"Ctrl+X"}}"#;
         let parsed = Config::from_json(raw, &p);
-        assert_eq!(parsed.keybindings["copy"], "Ctrl+Shift+C");
+        assert_eq!(parsed.keybindings["copy"], "");
         assert!(!parsed.keybindings.contains_key("bogus"));
+        let roundtrip = Config::from_json(&parsed.to_json(), &p);
+        assert_eq!(roundtrip.keybindings["copy"], "");
+        assert_eq!(roundtrip.keybindings["new_tab"], "Ctrl+Shift+T");
     }
 
     #[test]

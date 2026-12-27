@@ -300,24 +300,47 @@ pub(crate) fn selection_colors(theme: &ThemeDef) -> ([u8; 3], [u8; 3]) {
     )
 }
 
+/// Logical height of one dropdown menu row before DPI scaling.
+pub(crate) const DROPDOWN_ITEM_HEIGHT: f32 = 30.0;
+/// Logical inner padding of a dropdown menu before DPI scaling.
+pub(crate) const DROPDOWN_MENU_PAD: f32 = 4.0;
+
 /// Place a dropdown menu below its button, flipping above when the body is
-/// too short, and keep it inside the scrollable body rect.
+/// too short, and clamp its height to the scrollable body rect so long menus
+/// scroll instead of clipping unreachable rows.
 pub(crate) fn dropdown_menu_rect(button: Rect, item_count: usize, body: Rect, s: f32) -> Rect {
-    let pad = 4.0 * s;
-    let item_h = 30.0 * s;
-    let menu_h = item_count as f32 * item_h + pad * 2.0;
+    let pad = DROPDOWN_MENU_PAD * s;
+    let item_h = DROPDOWN_ITEM_HEIGHT * s;
+    let full_h = item_count as f32 * item_h + pad * 2.0;
     let gap = 4.0 * s;
     let bounds = body.inset(0.0, 4.0 * s);
+    let menu_h = full_h.min(bounds.h.max(0.0));
     let below = button.bottom() + gap;
-    let above = button.y - gap - menu_h;
-    let top = if below + menu_h <= bounds.bottom() {
+    let above = button.y - gap - full_h;
+    let top = if below + full_h <= bounds.bottom() {
         below
     } else if above >= bounds.y {
         above
     } else {
-        (bounds.bottom() - menu_h).max(bounds.y)
+        (bounds.bottom() - full_h).max(bounds.y)
     };
     Rect::new(button.x, top, button.w, menu_h)
+}
+
+/// Number of dropdown rows that fit inside `menu` at scale `s`.
+pub(crate) fn dropdown_visible_items(menu: Rect, item_count: usize, s: f32) -> usize {
+    if item_count == 0 {
+        return 0;
+    }
+    let pad = DROPDOWN_MENU_PAD * s;
+    let item_h = DROPDOWN_ITEM_HEIGHT * s;
+    if item_h <= 0.0 {
+        return item_count;
+    }
+    let content_h = (menu.h - pad * 2.0).max(0.0);
+    ((content_h / item_h).floor() as usize)
+        .max(1)
+        .min(item_count)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -528,6 +551,13 @@ pub struct UiState {
     pub max_settings_scroll: f32,
     pub theme_menu_open: bool,
     pub starship_menu_open: bool,
+    /// First visible row and viewport size of the open dropdown menu.
+    pub dropdown_scroll: usize,
+    pub dropdown_visible: usize,
+    pub dropdown_total: usize,
+    /// Screen rect of the currently painted dropdown menu, for touch/wheel
+    /// scrolling. Cleared when the settings panel is not drawn.
+    pub dropdown_menu_rect: Option<Rect>,
     /// Small status line at the bottom of the settings body: (text, is_error).
     pub settings_notice: Option<(String, bool)>,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -585,6 +615,14 @@ pub struct UiState {
     pub tab_list_scroll: usize,
     /// Number of rows that fit in the overflow tab list (set while drawing).
     pub tab_list_visible: usize,
+    /// First visible row in the command palette.
+    pub palette_scroll: usize,
+    /// Number of palette rows that fit (set while drawing).
+    pub palette_visible: usize,
+    /// First visible row in the snippets / SSH / Unicode list overlay.
+    pub list_scroll: usize,
+    /// Number of list-overlay rows that fit (set while drawing).
+    pub list_visible: usize,
     /// Last-drawn key bar rect (used for swipe gestures).
     pub keybar_rect: Option<Rect>,
     /// Whether the Android soft keyboard is currently requested.

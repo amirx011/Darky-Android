@@ -35,30 +35,51 @@ pub(crate) fn flow_control_transition(data: &[u8], ixon: bool) -> Option<bool> {
     }
 }
 
-pub(crate) fn finish_notice_messages(title: &str, code: Option<i32>) -> (String, String) {
-    let title = format!("Command finished in {title}");
+pub(crate) fn finish_notice_messages(
+    lang: Lang,
+    title: &str,
+    code: Option<i32>,
+) -> (String, String) {
+    let msg = messages(lang);
+    let title = fmt_arg(msg.finish_notice_title, title);
     let body = match code {
-        Some(code) => format!("Exit code {code}"),
-        None => "Command finished".to_string(),
+        Some(code) => fmt_arg(
+            msg.finish_notice_exit,
+            &fmt_num(lang, &code.to_string()),
+        ),
+        None => msg.finish_notice_done.to_string(),
     };
     (title, body)
 }
 
-pub(crate) fn bell_notification_messages(title: &str) -> (String, String) {
-    (format!("Bell in {title}"), "The terminal rang the bell".to_string())
-}
-
-pub(crate) fn activity_notification_messages(title: &str) -> (String, String) {
+pub(crate) fn bell_notification_messages(lang: Lang, title: &str) -> (String, String) {
+    let msg = messages(lang);
     (
-        format!("Activity in {title}"),
-        "New output arrived in a monitored tab".to_string(),
+        fmt_arg(msg.bell_notice_title, title),
+        msg.bell_notice_body.to_string(),
     )
 }
 
-pub(crate) fn silence_notification_messages(title: &str, secs: u64) -> (String, String) {
+pub(crate) fn activity_notification_messages(lang: Lang, title: &str) -> (String, String) {
+    let msg = messages(lang);
     (
-        format!("Tab '{title}' has been silent for {secs}s"),
-        "Monitored tab produced no output".to_string(),
+        fmt_arg(msg.activity_notice_title, title),
+        msg.activity_notice_body.to_string(),
+    )
+}
+
+pub(crate) fn silence_notification_messages(
+    lang: Lang,
+    title: &str,
+    secs: u64,
+) -> (String, String) {
+    let msg = messages(lang);
+    (
+        fmt_args(
+            msg.silence_notice_title,
+            &[title, &fmt_num(lang, &secs.to_string())],
+        ),
+        msg.silence_notice_body.to_string(),
     )
 }
 

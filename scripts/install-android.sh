@@ -51,9 +51,12 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$APK" ]; then
-    APK="$(find "$ROOT/packaging/out" -maxdepth 1 -type f \
-        -name 'darky-android-*.apk' -printf '%T@ %p\n' 2>/dev/null |
-        sort -nr | head -n 1 | cut -d' ' -f2-)"
+    for candidate in "$ROOT"/packaging/out/darky-android-*.apk; do
+        [ -f "$candidate" ] || continue
+        if [ -z "$APK" ] || [ "$candidate" -nt "$APK" ]; then
+            APK="$candidate"
+        fi
+    done
     if [ -z "$APK" ]; then
         echo "install-android: no APK in packaging/out; build one first" >&2
         exit 1

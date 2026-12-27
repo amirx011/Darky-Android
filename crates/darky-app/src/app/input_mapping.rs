@@ -702,6 +702,51 @@ pub(crate) fn cursor_icon_for_pointer_shape(shape: PointerShape) -> CursorIcon {
     }
 }
 
+/// Encode committed IME text with Kitty modifier latches applied to every
+/// character in the commit. Multi-character commits (gesture typing,
+/// clipboard suggestions) must not drop latched modifiers after the first
+/// character.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn encode_ime_commit(terminal: &Terminal, text: &str, mods: u8) -> Vec<u8> {
+    let alt = (mods & KITTY_MOD_ALT) != 0;
+    let mut bytes = Vec::new();
+    for ch in text.chars() {
+        let lower = ch.to_lowercase().next().unwrap_or(ch);
+        let shift_only = (mods & KITTY_MOD_SHIFT) != 0
+            && (mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT | KITTY_MOD_SUPER)) == 0;
+        let shifted_char = if (mods & KITTY_MOD_SHIFT) != 0 {
+            ch.to_uppercase().next().filter(|&up| up != lower)
+        } else {
+            None
+        };
+        let emitted_text = if shift_only {
+            ch.to_uppercase().to_string()
+        } else {
+            ch.to_string()
+        };
+        let input = KeyInput {
+            code: lower as u32,
+            shifted: shifted_char.map(|ch| ch as u32),
+            base_layout: None,
+            text: Some(emitted_text),
+            mods,
+            event_type: KeyEventType::Press,
+            keypad: false,
+        };
+        let encoded = terminal.encode_key(&input);
+        if !encoded.is_empty() {
+            bytes.extend_from_slice(&encoded);
+        } else {
+            if alt {
+                bytes.push(0x1b);
+            }
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    bytes
+}
+
 /// Map Android `KeyEvent` metaState bits onto Kitty modifier bits.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn ime_meta_mods(meta_state: i32) -> u8 {

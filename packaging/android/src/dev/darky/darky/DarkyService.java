@@ -1,6 +1,7 @@
 package dev.darky.darky;
 
 import android.app.Notification;
+import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
@@ -22,6 +23,7 @@ public class DarkyService extends Service {
     private static volatile DarkyService activeInstance;
     private PowerManager.WakeLock wakeLock;
     private boolean wakeLockRequested;
+    private boolean foreground;
 
     static boolean isRunning() {
         return running;
@@ -68,6 +70,7 @@ public class DarkyService extends Service {
         String action = intent != null ? intent.getAction() : ACTION_START;
         if (ACTION_EXIT.equals(action)) {
             setWakeLock(false);
+            foreground = false;
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -90,6 +93,24 @@ public class DarkyService extends Service {
     private boolean enterForeground() {
         Notification notification =
                 DarkyNotifications.buildSessionNotification(this, wakeLockRequested);
+        if (foreground) {
+            // The service is already foreground. On Android 14-16 calling
+            // startForeground() again while the app is backgrounded can throw
+            // ForegroundServiceStartNotAllowedException and previously caused
+            // stopSelf() when toggling the wake lock from the notification.
+            // Updating the existing notification in place is always safe.
+            try {
+                NotificationManager manager =
+                        getSystemService(NotificationManager.class);
+                if (manager != null) {
+                    manager.notify(
+                            DarkyNotifications.NOTIFICATION_SESSION, notification);
+                }
+            } catch (RuntimeException ignored) {
+                // Notification service unavailable; keep the service alive.
+            }
+            return true;
+        }
         try {
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(
@@ -99,6 +120,7 @@ public class DarkyService extends Service {
             } else {
                 startForeground(DarkyNotifications.NOTIFICATION_SESSION, notification);
             }
+            foreground = true;
             return true;
         } catch (RuntimeException err) {
             // ForegroundServiceStartNotAllowedException / SecurityException:
@@ -130,6 +152,7 @@ public class DarkyService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        foreground = false;
         if (activeInstance == this) {
             activeInstance = null;
         }

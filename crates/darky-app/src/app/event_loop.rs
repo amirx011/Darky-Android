@@ -6,9 +6,7 @@ impl ApplicationHandler for App {
         {
             self.suspended_background = false;
             crate::android::start_session_service();
-            if self.window.is_some() && self.tabs.is_empty() {
-                self.add_tab();
-            }
+            self.ensure_initial_tab();
         }
     }
 
@@ -231,11 +229,11 @@ impl ApplicationHandler for App {
                     layout.cell_h.round().max(1.0) as u32,
                 );
                 self.last_pad = layout.pad;
+                self.last_cell_w = cell_w;
+                self.last_cell_h = cell_h;
             }
         }
-        if self.tabs.is_empty() && !self.restore_session() {
-            self.add_tab();
-        }
+        self.ensure_initial_tab();
         #[cfg(not(target_os = "android"))]
         {
             self.next_cwd_poll = Instant::now() + Duration::from_millis(450);
@@ -246,12 +244,17 @@ impl ApplicationHandler for App {
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         #[cfg(target_os = "android")]
         {
+            if !self.background_suspended() {
+                self.ensure_initial_tab();
+            }
             for event in crate::android::take_ime_events() {
                 match event {
                     crate::android::ImeEvent::Commit(text) => {
                         self.ui.preedit.clear();
                         self.handle_ime_commit(&text);
-                        self.request_redraw();
+                        if !self.background_suspended() {
+                            self.request_redraw();
+                        }
                     }
                     crate::android::ImeEvent::Preedit(text) => {
                         self.handle_ime_preedit(&text);
@@ -271,11 +274,13 @@ impl ApplicationHandler for App {
                 }
             }
             crate::android::handle_network_change();
+            self.refresh_lang_from_system();
             if crate::android::take_settings_reload() {
+                let msg = messages(self.lang);
                 if self.reload_config_from_disk() {
-                    self.show_toast("Settings reloaded", false);
+                    self.show_toast(msg.settings_reloaded, false);
                 } else {
-                    self.show_toast("Settings file not found", true);
+                    self.show_toast(msg.settings_not_found, true);
                 }
             }
             if crate::android::take_exit_requested() {
@@ -305,11 +310,19 @@ impl ApplicationHandler for App {
                 .as_mut()
                 .is_some_and(|renderer| renderer.poll_system_fonts())
             {
-                self.request_redraw();
+                self.measure = MeasureCache::default();
+                if !self.background_suspended() {
+                    self.request_redraw();
+                }
             }
         }
-        self.request_redraw();
-        if self.config.close_on_exit && self.tabs.is_empty() {
+        if !self.background_suspended() {
+            self.request_redraw();
+        }
+        if self.config.close_on_exit
+            && self.tabs.is_empty()
+            && !self.initial_tab_deferred()
+        {
             #[cfg(target_os = "android")]
             {
                 self.flush_save();
@@ -404,7 +417,11 @@ impl ApplicationHandler for App {
                     if self.touch.is_some() {
                         self.handle_touch_moved(finger_id, position.x as f32, position.y as f32);
                     } else {
-                        self.handle_pointer_moved(position.x as f32, position.y as f32);
+                        self.handle_pointer_moved_with_hover(
+                            position.x as f32,
+                            position.y as f32,
+                            false,
+                        );
                     }
                 }
                 #[cfg(target_os = "android")]
@@ -416,13 +433,20 @@ impl ApplicationHandler for App {
                             position.y as f32,
                         );
                     } else {
-                        self.handle_pointer_moved(position.x as f32, position.y as f32);
+                        self.handle_pointer_moved_with_hover(
+                            position.x as f32,
+                            position.y as f32,
+                            false,
+                        );
                     }
                 }
                 _ => self.handle_pointer_moved(position.x as f32, position.y as f32),
             },
             WindowEvent::PointerEntered { position, kind, .. } => {
-                if !matches!(kind, winit::event::PointerKind::Touch(_)) {
+                let touch = matches!(kind, winit::event::PointerKind::Touch(_))
+                    || (cfg!(target_os = "android")
+                        && matches!(kind, winit::event::PointerKind::Unknown));
+                if !touch {
                     self.handle_pointer_moved(position.x as f32, position.y as f32);
                 }
             }
@@ -451,6 +475,9 @@ impl ApplicationHandler for App {
                 self.selection_drag = false;
                 self.selection_drag_keep = false;
                 self.selection_handle_drag = None;
+                if self.ui.drag_slider.take().is_some() {
+                    self.request_redraw();
+                }
             }
             WindowEvent::PointerButton {
                 state,
@@ -574,7 +601,7 @@ impl ApplicationHandler for App {
             if let Some(tab) = self.tabs.get_mut(index) {
                 tab.silence_notified = true;
             }
-            let (alert_title, body) = silence_notification_messages(&title, secs);
+            let (alert_title, body) = silence_notification_messages(self.lang, &title, secs);
             self.show_toast(alert_title.clone(), false);
             self.post_tab_alert(&alert_title, &body);
             self.request_redraw();

@@ -15,8 +15,40 @@ impl App {
         self.save_session();
     }
 
+    /// True while the restored session is waiting for Android rootfs setup.
+    pub(crate) fn initial_tab_deferred(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.tabs.is_empty() && !crate::android::guest_setup_view().ready
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            false
+        }
+    }
+
+    /// Create the initial tab once the window and Android guest rootfs are
+    /// ready, restoring the saved session when available.
+    pub(crate) fn ensure_initial_tab(&mut self) {
+        if !self.tabs.is_empty() || self.window.is_none() {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if !crate::android::guest_setup_view().ready {
+            return;
+        }
+        if !self.restore_session() {
+            self.add_tab();
+        }
+    }
+
     pub(crate) fn save_session(&self) {
         if !self.config.restore_session || self.tabs.is_empty() {
+            // Do not wipe the saved session while Android is still extracting
+            // the rootfs; tab restoration is deferred until setup is ready.
+            if self.config.restore_session && self.initial_tab_deferred() {
+                return;
+            }
             if let Err(err) = app_config::remove_session() {
                 eprintln!("darky: could not clear session: {err}");
             }

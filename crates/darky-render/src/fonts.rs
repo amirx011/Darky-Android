@@ -11,6 +11,8 @@ use glyphon::fontdb;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "android")]
+use std::sync::{Arc, OnceLock};
 #[cfg(any(target_os = "android", test))]
 use unicode_script::Script;
 
@@ -72,14 +74,15 @@ pub fn font_priority(path: &Path) -> u8 {
 }
 
 /// Enumerate readable, supported system font files within limits, ordered by
-/// fallback importance. Symlinks and special files are ignored.
+/// fallback importance. Symlinks to regular font files are followed (Android
+/// ships emoji/CJK faces as symlinks), with canonical-path deduplication and
+/// cycle protection; special files and broken/cyclic links are ignored.
 pub fn collect_font_files(
     dirs: &[PathBuf],
     max_total: u64,
     max_files: usize,
 ) -> Vec<(PathBuf, u64)> {
-    let mut candidates: Vec<(u8, String, PathBuf, u64)> = Vec::new();
-    let mut seen = HashSet::new();
+    let mut candidates: Vec<(u8, String, PathBuf, PathBuf, u64)> = Vec::new();
     for dir in dirs {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
@@ -89,33 +92,36 @@ pub fn collect_font_files(
             if !is_supported_font_path(&path) {
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+            let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
-            if !meta.file_type().is_file() {
+            if !meta.is_file() {
                 continue;
             }
             let size = meta.len();
             if size == 0 || size > MAX_SINGLE_FONT_BYTES {
                 continue;
             }
-            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if !seen.insert(canonical) {
+            let Ok(canonical) = fs::canonicalize(&path) else {
                 continue;
-            }
+            };
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or_default()
                 .to_string();
-            candidates.push((font_priority(&path), name, path, size));
+            candidates.push((font_priority(&path), name, path, canonical, size));
         }
     }
     candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let mut seen = HashSet::new();
     let mut files = Vec::new();
     let mut total = 0u64;
     let mut per_priority = [0usize; 6];
-    for (priority, _, path, size) in candidates {
+    for (priority, _, path, canonical, size) in candidates {
+        if !seen.insert(canonical) {
+            continue;
+        }
         let slot = usize::from(priority.min(5));
         if files.len() >= max_files
             || per_priority[slot] >= MAX_FILES_PER_PRIORITY
@@ -209,6 +215,7 @@ fn prioritized_families<I: IntoIterator<Item = String>>(names: I) -> Vec<String>
 /// Ordered fallback families handed to cosmic-text. `Fallback` needs
 /// `'static` slices, so the names are leaked once for the app's lifetime.
 #[cfg(any(target_os = "android", test))]
+#[derive(Clone)]
 pub struct OrderedFallback {
     families: &'static [&'static str],
 }
@@ -275,7 +282,7 @@ fn system_locale() -> String {
 /// caller swaps the resulting bytes into a fresh `FontSystem` after the first
 /// frame so cold start never blocks on slow `/system/fonts` partitions.
 #[cfg(target_os = "android")]
-pub fn load_android_system_font_data() -> Vec<Vec<u8>> {
+fn read_android_system_font_data() -> Vec<Vec<u8>> {
     let dirs: Vec<PathBuf> = ANDROID_FONT_DIRS.iter().map(PathBuf::from).collect();
     let files = collect_font_files(&dirs, MAX_TOTAL_FONT_BYTES, MAX_FONT_FILES);
     let mut loaded = Vec::with_capacity(files.len());
@@ -302,9 +309,68 @@ pub fn load_android_system_font_data() -> Vec<Vec<u8>> {
 }
 
 #[cfg(target_os = "android")]
-fn build_android_font_system(
-    extra: impl IntoIterator<Item = Vec<u8>>,
-) -> glyphon::FontSystem {
+type SharedFontBytes = Arc<Vec<u8>>;
+
+#[cfg(target_os = "android")]
+static ANDROID_SYSTEM_FONT_BYTES: OnceLock<Vec<SharedFontBytes>> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+static ANDROID_EMBEDDED_FONT_DB: OnceLock<(fontdb::Database, OrderedFallback)> =
+    OnceLock::new();
+
+#[cfg(target_os = "android")]
+static ANDROID_FULL_FONT_DB: OnceLock<(fontdb::Database, OrderedFallback)> = OnceLock::new();
+
+/// Shared handle to the bounded system fallback font bytes. The disk read is
+/// performed once per process and reused across renderer recreations, while
+/// the font database references the same allocations.
+#[cfg(target_os = "android")]
+fn cached_android_system_font_bytes() -> &'static [SharedFontBytes] {
+    ANDROID_SYSTEM_FONT_BYTES
+        .get_or_init(|| {
+            read_android_system_font_data()
+                .into_iter()
+                .map(Arc::new)
+                .collect()
+        })
+        .as_slice()
+}
+
+/// Read (or return the already-cached) bounded Android system fallback fonts.
+#[cfg(target_os = "android")]
+pub fn load_android_system_font_data() -> Vec<Vec<u8>> {
+    cached_android_system_font_bytes()
+        .iter()
+        .map(|bytes| bytes.as_ref().clone())
+        .collect()
+}
+
+/// Load/cache Android system fallback bytes in the background and return the
+/// number of fonts loaded.
+#[cfg(target_os = "android")]
+pub(crate) fn cache_android_system_font_data() -> usize {
+    cached_android_system_font_bytes().len()
+}
+
+/// Whether system font bytes have already been loaded (or probed once), so a
+/// new renderer can use the cached database without spawning another loader.
+#[cfg(target_os = "android")]
+pub fn android_system_fonts_cached() -> bool {
+    ANDROID_SYSTEM_FONT_BYTES.get().is_some()
+}
+
+#[cfg(target_os = "android")]
+struct SharedFontSource(SharedFontBytes);
+
+#[cfg(target_os = "android")]
+impl AsRef<[u8]> for SharedFontSource {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+#[cfg(target_os = "android")]
+fn build_android_font_database(system_fonts: &[SharedFontBytes]) -> (fontdb::Database, OrderedFallback) {
     const EMBEDDED_FONTS: &[&[u8]] = &[
         include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.otf"),
         include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.otf"),
@@ -317,32 +383,73 @@ fn build_android_font_system(
     for data in EMBEDDED_FONTS {
         db.load_font_data(data.to_vec());
     }
-    for data in extra {
-        db.load_font_data(data);
+    for bytes in system_fonts {
+        // Share the cached allocation instead of copying up to 64MB again.
+        db.load_font_source(fontdb::Source::Binary(Arc::new(SharedFontSource(
+            Arc::clone(bytes),
+        ))));
     }
     db.set_monospace_family("JetBrains Mono");
     db.set_sans_serif_family("Vazirmatn");
     db.set_serif_family("Vazirmatn");
     let fallback = OrderedFallback::from_db(&db);
+    (db, fallback)
+}
+
+#[cfg(target_os = "android")]
+fn android_font_system_from_cached(
+    cached: &(fontdb::Database, OrderedFallback),
+) -> glyphon::FontSystem {
     glyphon::FontSystem::new_with_locale_and_db_and_fallback(
         system_locale(),
-        db,
-        fallback,
+        cached.0.clone(),
+        cached.1.clone(),
     )
 }
 
+#[cfg(target_os = "android")]
+fn full_android_font_database() -> &'static (fontdb::Database, OrderedFallback) {
+    ANDROID_FULL_FONT_DB.get_or_init(|| {
+        build_android_font_database(cached_android_system_font_bytes())
+    })
+}
+
+/// Derive a font system from the cached database and fallback names. The
+/// `Box::leak` inside `OrderedFallback::from_db` happens at most once per
+/// cached database (embedded and full), never on every renderer recreation.
+#[cfg(target_os = "android")]
+fn build_android_font_system(system_fonts_loaded: bool) -> glyphon::FontSystem {
+    let cached = if system_fonts_loaded {
+        full_android_font_database()
+    } else {
+        ANDROID_EMBEDDED_FONT_DB.get_or_init(|| build_android_font_database(&[]))
+    };
+    android_font_system_from_cached(cached)
+}
+
 /// Initial Android font database with only the APK-bundled faces so the first
-/// frame can render immediately; system fallbacks are merged in later.
+/// frame can render immediately; system fallbacks are merged in later. Once
+/// system fonts have been loaded (or probed) this returns the cached full
+/// database so renderer recreations never re-read `/system/fonts`.
 #[cfg(target_os = "android")]
 pub fn android_font_system() -> glyphon::FontSystem {
-    build_android_font_system(std::iter::empty())
+    build_android_font_system(ANDROID_SYSTEM_FONT_BYTES.get().is_some())
 }
 
 /// Rebuild the Android font database with the background-loaded fallback
 /// faces included.
 #[cfg(target_os = "android")]
 pub fn android_font_system_with_extra(extra: Vec<Vec<u8>>) -> glyphon::FontSystem {
-    build_android_font_system(extra)
+    let shared: Vec<SharedFontBytes> = extra.into_iter().map(Arc::new).collect();
+    let _ = ANDROID_SYSTEM_FONT_BYTES.set(shared);
+    build_android_font_system(true)
+}
+
+/// Font system using the cached system-font bytes after the background loader
+/// reports completion (no extra copies or disk reads).
+#[cfg(target_os = "android")]
+pub(crate) fn android_font_system_with_cached_extra() -> glyphon::FontSystem {
+    build_android_font_system(true)
 }
 
 #[cfg(test)]
@@ -476,6 +583,31 @@ mod tests {
         let collected = collect_font_files(&[dir.clone()], 1024, 16);
         assert_eq!(collected.len(), MAX_FILES_PER_PRIORITY);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_fonts_are_followed_and_deduplicated() {
+        use std::os::unix::fs::symlink;
+
+        let target_dir = temp_dir("symlink-target");
+        let fonts_dir = temp_dir("symlink-fonts");
+        let real = target_dir.join("NotoColorEmoji-Real.ttf");
+        fs::write(&real, vec![0u8; 12]).expect("write real font");
+        symlink(&real, fonts_dir.join("NotoColorEmoji.ttf")).expect("emoji symlink");
+        symlink(&real, fonts_dir.join("ZDuplicate.ttf")).expect("duplicate symlink");
+        symlink(fonts_dir.join("missing.ttf"), fonts_dir.join("Broken.ttf"))
+            .expect("broken symlink");
+        symlink(&fonts_dir, fonts_dir.join("CycleDir.ttf")).expect("directory/cycle symlink");
+
+        let collected = collect_font_files(&[fonts_dir.clone()], 1024, 16);
+        assert_eq!(collected.len(), 1);
+        assert_eq!(
+            collected[0].0.file_name().unwrap(),
+            "NotoColorEmoji.ttf"
+        );
+        let _ = fs::remove_dir_all(fonts_dir);
+        let _ = fs::remove_dir_all(target_dir);
     }
 
     #[test]

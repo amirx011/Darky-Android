@@ -1,5 +1,13 @@
 use super::*;
-use crate::rootfs_util::{format_storage_size, is_volatile_rootfs_path, rootfs_disk_usage};
+use crate::rootfs_util::{
+    format_storage_size, is_volatile_rootfs_path, rewrite_backup_symlink_target,
+    rewrite_restored_symlink_target, rootfs_disk_usage,
+};
+use std::ffi::OsStr;
+use std::io::Seek;
+use std::os::unix::ffi::OsStrExt;
+
+const BACKUP_HOME_PREFIX: &str = ".darky-backup-home";
 
 pub fn guest_setup_view() -> GuestSetupView {
     match GUEST_SETUP.lock() {
@@ -72,7 +80,7 @@ pub(crate) fn write_launch_wrapper(paths: &AndroidGuestPaths) -> Result<(), Stri
     let probe_lock = shell_quote(&paths.host_runtime.join(".darky-proot-seccomp.lock"));
     let rootfs = shell_quote(&paths.rootfs);
     let script = format!(
-        "#!/system/bin/sh\nREADY={ready}\nFAIL={fail}\nwhile [ ! -f \"$READY\" ]; do\n  if [ -f \"$FAIL\" ]; then\n    printf 'Darky Android guest setup failed:\\n' >&2\n    cat \"$FAIL\" >&2\n    exit 1\n  fi\n  sleep 1\ndone\nPROBE_OK={probe_ok}\nPROBE_OFF={probe_off}\nPROBE_LOCK={probe_lock}\nif [ ! -f \"$PROBE_OK\" ] && [ ! -f \"$PROBE_OFF\" ]; then\n  if mkdir \"$PROBE_LOCK\" 2>/dev/null; then\n    rm -f \"$PROBE_OK\" \"$PROBE_OFF\"\n    if \"$1\" --kill-on-exit --root-id --rootfs={rootfs} --cwd=/ /bin/sh -c ':' >/dev/null 2>&1; then\n      : > \"$PROBE_OK\"\n    else\n      : > \"$PROBE_OFF\"\n    fi\n    rmdir \"$PROBE_LOCK\" 2>/dev/null || true\n  else\n    i=0\n    while [ ! -f \"$PROBE_OK\" ] && [ ! -f \"$PROBE_OFF\" ] && [ \"$i\" -lt 10 ]; do\n      sleep 1\n      i=$((i+1))\n    done\n  fi\nfi\nif [ -f \"$PROBE_OFF\" ]; then export PROOT_NO_SECCOMP=1; fi\nexec \"$@\"\n",
+        "#!/system/bin/sh\nREADY={ready}\nFAIL={fail}\nwhile [ ! -f \"$READY\" ]; do\n  if [ -f \"$FAIL\" ]; then\n    printf 'Darky Android guest setup failed:\\n' >&2\n    cat \"$FAIL\" >&2\n    exit 1\n  fi\n  sleep 1\ndone\nPROBE_OK={probe_ok}\nPROBE_OFF={probe_off}\nPROBE_LOCK={probe_lock}\nif [ ! -f \"$PROBE_OK\" ] && [ ! -f \"$PROBE_OFF\" ]; then\n  if mkdir \"$PROBE_LOCK\" 2>/dev/null; then\n    trap 'rmdir \"$PROBE_LOCK\" 2>/dev/null || true' EXIT INT TERM\n    rm -f \"$PROBE_OK\" \"$PROBE_OFF\"\n    if \"$1\" --kill-on-exit --root-id --rootfs={rootfs} --cwd=/ /usr/bin/env -i PATH=/usr/bin:/bin /bin/sh -c ':' >/dev/null 2>&1; then\n      : > \"$PROBE_OK\"\n    else\n      : > \"$PROBE_OFF\"\n    fi\n    rmdir \"$PROBE_LOCK\" 2>/dev/null || true\n    trap - EXIT INT TERM\n  else\n    i=0\n    while [ ! -f \"$PROBE_OK\" ] && [ ! -f \"$PROBE_OFF\" ] && [ \"$i\" -lt 10 ]; do\n      sleep 1\n      i=$((i+1))\n    done\n  fi\nfi\nif [ -f \"$PROBE_OFF\" ]; then export PROOT_NO_SECCOMP=1; fi\nexec \"$@\"\n",
         ready = shell_quote(&paths.ready_marker),
         fail = shell_quote(&paths.fail_marker),
         probe_ok = probe_ok,
@@ -245,24 +253,6 @@ pub(crate) fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
     paths
 }
 
-pub(crate) fn open_asset_bytes(
-    manager: &ndk::asset::AssetManager,
-    name: &str,
-    dest: &Path,
-) -> Result<(), String> {
-    let cname = CString::new(name).map_err(|_| format!("invalid asset name: {name}"))?;
-    let mut asset = manager
-        .open(&cname)
-        .ok_or_else(|| format!("missing APK asset: {name}"))?;
-    let mut file =
-        File::create(dest).map_err(|err| format!("could not create {}: {err}", dest.display()))?;
-    std::io::copy(&mut asset, &mut file)
-        .map_err(|err| format!("could not copy asset {name}: {err}"))?;
-    file.flush()
-        .map_err(|err| format!("could not flush {}: {err}", dest.display()))?;
-    Ok(())
-}
-
 pub(crate) fn read_asset_string(manager: &ndk::asset::AssetManager, name: &str) -> Result<String, String> {
     let cname = CString::new(name).map_err(|_| format!("invalid asset name: {name}"))?;
     let mut asset = manager
@@ -296,13 +286,16 @@ pub(crate) fn encode_mode(mode: u32) -> fs::Permissions {
     fs::Permissions::from_mode(sanitize_file_mode(mode))
 }
 
-pub(crate) fn safe_relative(name: &str) -> Option<PathBuf> {
+fn safe_relative_bytes(name: &[u8]) -> Option<PathBuf> {
+    if name.starts_with(b"/") || name.contains(&0) {
+        return None;
+    }
     let mut out = PathBuf::new();
-    for component in Path::new(name).components() {
+    for component in name.split(|byte| *byte == b'/') {
         match component {
-            Component::Normal(part) => out.push(part),
-            Component::CurDir => {}
-            Component::RootDir | Component::ParentDir | Component::Prefix(_) => return None,
+            b"" | b"." => {}
+            b".." => return None,
+            part => out.push(OsStr::from_bytes(part)),
         }
     }
     if out.as_os_str().is_empty() {
@@ -448,44 +441,131 @@ pub(crate) fn install_darky_terminfo(rootfs: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn add_rootfs_directory(
+fn archive_entry_name(prefix: &[u8], relative: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    if !prefix.is_empty() {
+        out.extend_from_slice(prefix);
+    }
+    for component in relative.components() {
+        if let Component::Normal(part) = component {
+            if !out.is_empty() {
+                out.push(b'/');
+            }
+            out.extend_from_slice(part.as_bytes());
+        }
+    }
+    out
+}
+
+fn is_not_found(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
+}
+
+fn add_backup_directory(
     zip: &mut zip::ZipWriter<File>,
-    root: &Path,
+    host_root: &Path,
     relative: &Path,
+    archive_prefix: &[u8],
+    skip_volatile: bool,
+    backup_roots: (&Path, &Path),
+    total: &mut u64,
 ) -> Result<(), String> {
-    let directory = root.join(relative);
-    let mut entries = fs::read_dir(&directory)
-        .map_err(|err| format!("could not read {}: {err}", directory.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("could not list {}: {err}", directory.display()))?;
+    let directory = host_root.join(relative);
+    let raw_entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(err) if is_not_found(&err) => return Ok(()),
+        Err(err) => return Err(format!("could not read {}: {err}", directory.display())),
+    };
+    let mut entries = Vec::new();
+    for entry in raw_entries {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(err) if is_not_found(&err) => continue,
+            Err(err) => {
+                return Err(format!(
+                    "could not list {}: {err}",
+                    directory.display()
+                ))
+            }
+        }
+    }
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
-        let child_rel = relative.join(entry.file_name());
-        if is_volatile_rootfs_path(&child_rel) {
-            continue;
+        let file_name = entry.file_name();
+        let child_rel = relative.join(&file_name);
+        if skip_volatile {
+            if is_volatile_rootfs_path(&child_rel) {
+                continue;
+            }
+            if relative.as_os_str().is_empty()
+                && file_name.as_bytes() == BACKUP_HOME_PREFIX.as_bytes()
+            {
+                continue;
+            }
         }
         let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|err| format!("could not inspect {}: {err}", path.display()))?;
-        let name = child_rel.to_string_lossy().replace('\\', "/");
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(err) if is_not_found(&err) => continue,
+            Err(err) => return Err(format!("could not inspect {}: {err}", path.display())),
+        };
+        let mut name = archive_entry_name(archive_prefix, &child_rel);
+        let display_name = String::from_utf8_lossy(&name).into_owned();
         let mode = metadata.permissions().mode() & 0o777;
         if metadata.file_type().is_symlink() {
-            let target = fs::read_link(&path)
-                .map_err(|err| format!("could not read symlink {}: {err}", path.display()))?;
-            let options = zip::write::SimpleFileOptions::default().unix_permissions(0o777);
-            zip.add_symlink(&name, target.to_string_lossy(), options)
-                .map_err(|err| format!("could not archive symlink {name}: {err}"))?;
+            let target = match fs::read_link(&path) {
+                Ok(target) => target,
+                Err(err) if is_not_found(&err) => continue,
+                Err(err) => {
+                    return Err(format!("could not read symlink {}: {err}", path.display()))
+                }
+            };
+            let target = rewrite_backup_symlink_target(
+                target.as_os_str().as_bytes(),
+                backup_roots.0,
+                backup_roots.1,
+            );
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .external_attributes((0o120000 | mode) << 16)
+                .name(&name);
+            zip.start_file_with_options(options).map_err(|err| {
+                format!("could not archive symlink {display_name}: {err}")
+            })?;
+            zip.write_all(&target)
+                .map_err(|err| format!("could not write symlink {display_name}: {err}"))?;
         } else if metadata.is_dir() {
-            let options = zip::write::SimpleFileOptions::default().unix_permissions(mode);
-            zip.add_directory(format!("{name}/"), options)
-                .map_err(|err| format!("could not archive directory {name}: {err}"))?;
-            add_rootfs_directory(zip, root, &child_rel)?;
+            name.push(b'/');
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .external_attributes((0o040000 | mode) << 16)
+                .name(&name);
+            zip.start_file_with_options(options).map_err(|err| {
+                format!("could not archive directory {display_name}: {err}")
+            })?;
+            add_backup_directory(
+                zip,
+                host_root,
+                &child_rel,
+                archive_prefix,
+                skip_volatile,
+                backup_roots,
+                total,
+            )?;
         } else if metadata.is_file() {
-            let options = zip::write::SimpleFileOptions::default().unix_permissions(mode);
-            zip.start_file(name.clone(), options)
-                .map_err(|err| format!("could not archive {name}: {err}"))?;
-            let mut source = File::open(&path)
-                .map_err(|err| format!("could not open {}: {err}", path.display()))?;
+            let mut source = match File::open(&path) {
+                Ok(source) => source,
+                Err(err) if is_not_found(&err) => continue,
+                Err(err) => {
+                    return Err(format!("could not open {}: {err}", path.display()))
+                }
+            };
+            *total = total.saturating_add(metadata.len());
+            let options = zip::write::SimpleFileOptions::default()
+                .external_attributes((0o100000 | mode) << 16)
+                .name(&name);
+            zip.start_file_with_options(options)
+                .map_err(|err| format!("could not archive {display_name}: {err}"))?;
             std::io::copy(&mut source, zip)
                 .map_err(|err| format!("could not read {}: {err}", path.display()))?;
         }
@@ -493,8 +573,43 @@ fn add_rootfs_directory(
     Ok(())
 }
 
-/// Archive the Debian rootfs while excluding bind-mounted/volatile paths.
-/// Symlinks and Unix permission bits are stored in the zip entries.
+fn add_backup_home(
+    zip: &mut zip::ZipWriter<File>,
+    host_home: &Path,
+    backup_roots: (&Path, &Path),
+) -> Result<(), String> {
+    let metadata = match fs::symlink_metadata(host_home) {
+        Ok(metadata) => metadata,
+        Err(err) if is_not_found(&err) => return Ok(()),
+        Err(err) => return Err(format!("could not inspect {}: {err}", host_home.display())),
+    };
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    let mut marker = BACKUP_HOME_PREFIX.as_bytes().to_vec();
+    marker.push(b'/');
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .external_attributes((0o040000 | (metadata.permissions().mode() & 0o777)) << 16)
+        .name(&marker);
+    zip.start_file_with_options(options)
+        .map_err(|err| format!("could not archive guest home: {err}"))?;
+    let mut ignored = 0u64;
+    add_backup_directory(
+        zip,
+        host_home,
+        Path::new(""),
+        BACKUP_HOME_PREFIX.as_bytes(),
+        false,
+        backup_roots,
+        &mut ignored,
+    )
+}
+
+/// Archive the Debian rootfs while excluding bind-mounted/volatile paths, plus
+/// the bind-mounted guest home (`/root`). Symlinks and Unix permission bits are
+/// stored in the zip entries; live-removed files are skipped instead of failing
+/// the backup.
 pub(crate) fn backup_guest_rootfs(paths: &AndroidGuestPaths) -> Result<u64, String> {
     if !paths.rootfs.join("etc/debian_version").is_file() {
         return Err("Debian rootfs is not installed yet".to_string());
@@ -507,8 +622,19 @@ pub(crate) fn backup_guest_rootfs(paths: &AndroidGuestPaths) -> Result<u64, Stri
     let file = File::create(&tmp)
         .map_err(|err| format!("could not create backup archive: {err}"))?;
     let mut zip = zip::ZipWriter::new(file);
+    let mut rootfs_bytes = 0u64;
     let result = (|| -> Result<(), String> {
-        add_rootfs_directory(&mut zip, &paths.rootfs, Path::new(""))?;
+        let roots = (paths.rootfs.as_path(), paths.host_home.as_path());
+        add_backup_directory(
+            &mut zip,
+            &paths.rootfs,
+            Path::new(""),
+            b"",
+            true,
+            roots,
+            &mut rootfs_bytes,
+        )?;
+        add_backup_home(&mut zip, &paths.host_home, roots)?;
         zip.finish()
             .map_err(|err| format!("could not finish backup archive: {err}"))?;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
@@ -520,16 +646,21 @@ pub(crate) fn backup_guest_rootfs(paths: &AndroidGuestPaths) -> Result<u64, Stri
         let _ = fs::remove_file(&tmp);
     }
     result?;
-    rootfs_disk_usage(&paths.rootfs)
+    Ok(rootfs_bytes)
 }
 
 pub(crate) fn rootfs_backup_exists(paths: &AndroidGuestPaths) -> bool {
     paths.base.join(ROOTFS_BACKUP_FILE).is_file()
 }
 
-fn swap_rootfs_only(paths: &AndroidGuestPaths) -> Result<(), String> {
+fn swap_restored_rootfs(
+    paths: &AndroidGuestPaths,
+    home_staging: Option<&Path>,
+) -> Result<(), String> {
     let old_rootfs = paths.base.join("rootfs-old");
+    let old_home = paths.base.join("home-old");
     let _ = fs::remove_dir_all(&old_rootfs);
+    let _ = fs::remove_dir_all(&old_home);
     if paths.rootfs.exists() {
         fs::rename(&paths.rootfs, &old_rootfs)
             .map_err(|err| format!("could not move old rootfs aside: {err}"))?;
@@ -540,7 +671,30 @@ fn swap_rootfs_only(paths: &AndroidGuestPaths) -> Result<(), String> {
         }
         return Err(format!("could not install restored rootfs: {err}"));
     }
+    let rollback_rootfs = || {
+        let _ = fs::remove_dir_all(&paths.rootfs);
+        if old_rootfs.exists() {
+            let _ = fs::rename(&old_rootfs, &paths.rootfs);
+        }
+    };
+    if let Some(home_staging) = home_staging {
+        if paths.host_home.exists() {
+            if let Err(err) = fs::rename(&paths.host_home, &old_home) {
+                rollback_rootfs();
+                return Err(format!("could not move old guest home aside: {err}"));
+            }
+        }
+        if let Err(err) = fs::rename(home_staging, &paths.host_home) {
+            if old_home.exists() && !paths.host_home.exists() {
+                let _ = fs::rename(&old_home, &paths.host_home);
+            }
+            rollback_rootfs();
+            return Err(format!("could not install restored guest home: {err}"));
+        }
+        let _ = fs::set_permissions(&paths.host_home, fs::Permissions::from_mode(0o700));
+    }
     let _ = fs::remove_dir_all(&old_rootfs);
+    let _ = fs::remove_dir_all(&old_home);
     Ok(())
 }
 
@@ -549,43 +703,58 @@ fn restore_guest_rootfs(
     archive: &Path,
     version: &str,
 ) -> Result<(), String> {
+    let home_staging = paths.base.join("home-staging");
     let _ = fs::remove_dir_all(&paths.rootfs_staging);
+    let _ = fs::remove_dir_all(&home_staging);
     fs::create_dir_all(&paths.rootfs_staging)
         .map_err(|err| format!("could not create restore staging directory: {err}"))?;
+    fs::create_dir_all(&home_staging)
+        .map_err(|err| format!("could not create home restore staging directory: {err}"))?;
     let result = (|| -> Result<(), String> {
         set_guest_setup_progress(0.08);
-        extract_rootfs_backup_zip(archive, &paths.rootfs_staging, |frac| {
-            set_guest_setup_progress(0.08 + frac * 0.65);
-        })?;
+        let has_home = extract_rootfs_backup_zip(
+            archive,
+            &paths.rootfs_staging,
+            &home_staging,
+            &paths.rootfs,
+            &paths.host_home,
+            |frac| {
+                set_guest_setup_progress(0.08 + frac * 0.65);
+            },
+        )?;
         apply_runtime_overrides(
             &paths.rootfs_staging,
             Some(&paths.host_runtime),
             version,
         )?;
         set_guest_setup_progress(0.80);
-        swap_rootfs_only(paths)?;
+        swap_restored_rootfs(paths, if has_home { Some(&home_staging) } else { None })?;
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&paths.rootfs_staging);
     }
+    let _ = fs::remove_dir_all(&home_staging);
     result
 }
 
-fn extract_archive_zip<F>(
-    archive_path: &Path,
+fn extract_archive_zip_reader<R, F>(
+    reader: R,
+    archive_label: &str,
     dest: &Path,
     preserve_modes: bool,
+    home_dest: Option<&Path>,
+    restore_roots: Option<(&Path, &Path)>,
     mut on_progress: F,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
+    R: Read + Seek,
     F: FnMut(f32),
 {
-    let file = File::open(archive_path)
-        .map_err(|err| format!("could not open {}: {err}", archive_path.display()))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|err| format!("invalid zip {}: {err}", archive_path.display()))?;
+    let mut archive = zip::ZipArchive::new(reader)
+        .map_err(|err| format!("invalid zip {archive_label}: {err}"))?;
     let total = archive.len().max(1);
+    let mut home_seen = false;
     // Directory permissions are restored after extraction so a read-only
     // directory does not block extracting its children.
     let mut directory_modes: Vec<(PathBuf, u32)> = Vec::new();
@@ -598,30 +767,58 @@ where
         }
         let mut entry = archive
             .by_index(index)
-            .map_err(|err| format!("corrupt zip entry in {}: {err}", archive_path.display()))?;
-        let raw_name = entry
-            .name()
-            .map_err(|err| format!("invalid zip entry name: {err}"))?
-            .into_owned();
-        let clean_name = raw_name.trim_start_matches("./").to_string();
-        let Some(relative) = safe_relative(&clean_name) else {
-            return Err(format!(
-                "unsafe path in {}: {raw_name}",
-                archive_path.display()
-            ));
+            .map_err(|err| format!("corrupt zip entry in {archive_label}: {err}"))?;
+        // Use the raw entry name so non-UTF-8 filenames survive backup and
+        // restore byte-for-byte instead of being passed through cp437/lossy
+        // text conversion.
+        let mut raw_name: &[u8] = entry.name_raw();
+        while let Some(rest) = raw_name.strip_prefix(b"./") {
+            raw_name = rest;
+        }
+        let display_name = String::from_utf8_lossy(raw_name).into_owned();
+        let (entry_dest, relative, in_home) = if let Some(home_dest) = home_dest {
+            if raw_name.strip_suffix(b"/").unwrap_or(raw_name) == BACKUP_HOME_PREFIX.as_bytes() {
+                home_seen = true;
+                continue;
+            }
+            if let Some(rest) = raw_name
+                .strip_prefix(BACKUP_HOME_PREFIX.as_bytes())
+                .and_then(|rest| rest.strip_prefix(b"/"))
+            {
+                home_seen = true;
+                let Some(relative) = safe_relative_bytes(rest) else {
+                    return Err(format!("unsafe path in {archive_label}: {display_name}"));
+                };
+                (home_dest, relative, true)
+            } else {
+                let Some(relative) = safe_relative_bytes(raw_name) else {
+                    return Err(format!("unsafe path in {archive_label}: {display_name}"));
+                };
+                (dest, relative, false)
+            }
+        } else {
+            let Some(relative) = safe_relative_bytes(raw_name) else {
+                return Err(format!("unsafe path in {archive_label}: {display_name}"));
+            };
+            (dest, relative, false)
+        };
+        let clean_name = display_name.clone();
+        let logical_relative = if in_home {
+            Path::new("root").join(&relative)
+        } else {
+            relative.clone()
         };
         let mode = entry.unix_mode().unwrap_or(0o100644);
         let kind = mode & 0o170000;
         let is_dir = entry.is_dir() || kind == 0o040000;
         if !matches!(kind, 0 | 0o040000 | 0o100000 | 0o120000) && !entry.is_dir() {
             return Err(format!(
-                "unsafe entry type {mode:#o} in {}: {raw_name}",
-                archive_path.display()
+                "unsafe entry type {mode:#o} in {archive_label}: {display_name}"
             ));
         }
-        let target = dest.join(&relative);
+        let target = entry_dest.join(&relative);
         if is_dir {
-            ensure_zip_parent(dest, &relative)?;
+            ensure_zip_parent(entry_dest, &relative)?;
             match fs::symlink_metadata(&target) {
                 Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                     return Err(format!(
@@ -655,7 +852,7 @@ where
             }
             continue;
         }
-        ensure_zip_parent(dest, &relative)?;
+        ensure_zip_parent(entry_dest, &relative)?;
         if let Ok(meta) = fs::symlink_metadata(&target) {
             if meta.is_dir() {
                 return Err(format!(
@@ -671,14 +868,23 @@ where
             entry
                 .read_to_end(&mut link_target)
                 .map_err(|err| format!("could not read symlink {}: {err}", target.display()))?;
-            let link_target = std::ffi::OsString::from_vec(link_target);
-            if !safe_zip_symlink_target(&relative, Path::new(&link_target)) {
+            let guest_target = std::ffi::OsString::from_vec(link_target);
+            if !safe_zip_symlink_target(&logical_relative, Path::new(&guest_target)) {
                 return Err(format!(
                     "unsafe symlink target for {}: {}",
                     target.display(),
-                    link_target.to_string_lossy()
+                    guest_target.to_string_lossy()
                 ));
             }
+            let link_target = if let Some((rootfs, home)) = restore_roots {
+                std::ffi::OsString::from_vec(rewrite_restored_symlink_target(
+                    guest_target.as_bytes(),
+                    rootfs,
+                    home,
+                ))
+            } else {
+                guest_target
+            };
             symlink(&link_target, &target)
                 .map_err(|err| format!("could not create symlink {}: {err}", target.display()))?;
             continue;
@@ -718,32 +924,55 @@ where
             .map_err(|err| format!("could not chmod {}: {err}", path.display()))?;
         }
     }
-    Ok(())
+    Ok(home_seen)
 }
 
-pub(crate) fn extract_zip<F>(
-    archive_path: &Path,
+/// Extract a bundled zip asset directly from the APK without copying the
+/// whole archive to app storage first.
+pub(crate) fn extract_asset_zip<F>(
+    manager: &ndk::asset::AssetManager,
+    name: &str,
     dest: &Path,
     on_progress: F,
 ) -> Result<(), String>
 where
     F: FnMut(f32),
 {
-    extract_archive_zip(archive_path, dest, false, on_progress)
+    let cname = CString::new(name).map_err(|_| format!("invalid asset name: {name}"))?;
+    let asset = manager
+        .open(&cname)
+        .ok_or_else(|| format!("missing APK asset: {name}"))?;
+    extract_archive_zip_reader(asset, name, dest, false, None, None, on_progress)?;
+    Ok(())
 }
 
 /// Extract a user rootfs backup preserving the archived Unix mode bits and
 /// symlinks. The archive is still checked for unsafe paths and symlink
-/// escape just like the bundled rootfs archive.
+/// escape just like the bundled rootfs archive. Home (`/root`) entries are
+/// routed to `home_dest`; returns whether the backup contained a home tree.
 fn extract_rootfs_backup_zip<F>(
     archive_path: &Path,
     dest: &Path,
+    home_dest: &Path,
+    rootfs: &Path,
+    home: &Path,
     on_progress: F,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     F: FnMut(f32),
 {
-    extract_archive_zip(archive_path, dest, true, on_progress)
+    let file = File::open(archive_path)
+        .map_err(|err| format!("could not open {}: {err}", archive_path.display()))?;
+    let label = archive_path.display().to_string();
+    extract_archive_zip_reader(
+        file,
+        &label,
+        dest,
+        true,
+        Some(home_dest),
+        Some((rootfs, home)),
+        on_progress,
+    )
 }
 
 pub(crate) fn write_guest_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
@@ -865,11 +1094,12 @@ pub(crate) fn apply_runtime_overrides(
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o1777));
     }
 
-    write_guest_file(
-        &staging.join("etc/apt/sources.list.d/debian.sources"),
-        APT_SOURCES,
-        0o644,
-    )?;
+    // Preserve user customizations (mirrors) and only seed defaults when the
+    // files are absent. Darky-owned configs are still refreshed on update.
+    let sources_path = staging.join("etc/apt/sources.list.d/debian.sources");
+    if fs::symlink_metadata(&sources_path).is_err() {
+        write_guest_file(&sources_path, APT_SOURCES, 0o644)?;
+    }
     write_guest_file(
         &staging.join("etc/apt/apt.conf.d/99-darky"),
         APT_CONF,
@@ -887,11 +1117,10 @@ pub(crate) fn apply_runtime_overrides(
         0o644,
     )?;
     write_guest_file(&staging.join("etc/hostname"), "darky\n", 0o644)?;
-    write_guest_file(
-        &staging.join("etc/hosts"),
-        "127.0.0.1 localhost\n::1 localhost\n",
-        0o644,
-    )?;
+    let hosts_path = staging.join("etc/hosts");
+    if fs::symlink_metadata(&hosts_path).is_err() {
+        write_guest_file(&hosts_path, "127.0.0.1 localhost\n::1 localhost\n", 0o644)?;
+    }
 
     // The guest reports its working directory through OSC 7 because proot
     // keeps the traced shell's kernel cwd at the launch directory. Write the
@@ -1079,45 +1308,46 @@ pub(crate) fn extract_android_assets(
             // queued restore, refresh runtime.zip first so apply_runtime_overrides
             // installs the current guest helper.
             if !runtime_ready || !version_matches {
-                let runtime_tmp = paths.base.join(".darky-guest-runtime.zip");
                 let runtime_result = (|| -> Result<(), String> {
                     let _ = fs::remove_dir_all(&paths.runtime_staging);
                     fs::create_dir_all(&paths.runtime_staging).map_err(|err| {
                         format!("could not create runtime staging directory: {err}")
                     })?;
-                    open_asset_bytes(manager, &format!("android/{abi}/runtime.zip"), &runtime_tmp)?;
-                    extract_zip(&runtime_tmp, &paths.runtime_staging, |_| {})?;
+                    extract_asset_zip(
+                        manager,
+                        &format!("android/{abi}/runtime.zip"),
+                        &paths.runtime_staging,
+                        |_| {},
+                    )?;
                     swap_runtime_tree(paths)?;
                     Ok(())
                 })();
-                let _ = fs::remove_file(&runtime_tmp);
                 let _ = fs::remove_dir_all(&paths.runtime_staging);
                 if let Err(err) = runtime_result {
                     log::warn!("could not refresh Android runtime before restore: {err}");
                 }
             }
-            match restore_guest_rootfs(paths, &backup, &version) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&restore_marker);
-                    seed_guest_home(paths);
-                    let _ = write_guest_network_config(paths);
-                    configure_guest_fastfetch();
-                    if guest_setup_cancelled() {
-                        return Err("guest setup cancelled".to_string());
-                    }
-                    set_guest_setup_progress(0.98);
-                    fs::write(&paths.ready_marker, "ready\n")
-                        .map_err(|err| format!("could not write ready marker: {err}"))?;
-                    return Ok(());
-                }
-                Err(err) => {
-                    log::warn!("could not restore Android guest rootfs backup: {err}");
-                    let _ = fs::remove_file(&restore_marker);
-                }
-            }
-        } else {
-            log::warn!("restore requested but no rootfs backup exists");
+            restore_guest_rootfs(paths, &backup, &version).map_err(|err| {
+                // Keep the restore marker so a retry can finish restoring the
+                // backup, and surface the failure instead of silently booting
+                // the old rootfs.
+                log::warn!("could not restore Android guest rootfs backup: {err}");
+                format!("could not restore rootfs backup: {err}")
+            })?;
             let _ = fs::remove_file(&restore_marker);
+            seed_guest_home(paths);
+            let _ = write_guest_network_config(paths);
+            configure_guest_fastfetch();
+            if guest_setup_cancelled() {
+                return Err("guest setup cancelled".to_string());
+            }
+            set_guest_setup_progress(0.98);
+            fs::write(&paths.ready_marker, "ready\n")
+                .map_err(|err| format!("could not write ready marker: {err}"))?;
+            return Ok(());
+        } else {
+            let _ = fs::remove_file(&restore_marker);
+            return Err("restore requested but no rootfs backup exists".to_string());
         }
     }
     let action = guest_update_action(rootfs_ready, runtime_ready, version_matches);
@@ -1135,18 +1365,21 @@ pub(crate) fn extract_android_assets(
         // system changes) across app updates; only refresh the host runtime,
         // helper binary and Darky-managed config/hooks in place.
         log::info!("updating Debian guest runtime for {abi} without replacing rootfs");
-        let runtime_tmp = paths.base.join(".darky-guest-runtime.zip");
         let result = (|| -> Result<(), String> {
             let _ = fs::remove_dir_all(&paths.runtime_staging);
             fs::create_dir_all(&paths.runtime_staging).map_err(|err| {
                 format!("could not create runtime staging directory: {err}")
             })?;
             set_guest_setup_progress(0.15);
-            open_asset_bytes(manager, &format!("android/{abi}/runtime.zip"), &runtime_tmp)?;
             set_guest_setup_progress(0.25);
-            extract_zip(&runtime_tmp, &paths.runtime_staging, |frac| {
-                set_guest_setup_progress(0.25 + frac * 0.35);
-            })?;
+            extract_asset_zip(
+                manager,
+                &format!("android/{abi}/runtime.zip"),
+                &paths.runtime_staging,
+                |frac| {
+                    set_guest_setup_progress(0.25 + frac * 0.35);
+                },
+            )?;
             set_guest_setup_progress(0.62);
             swap_runtime_tree(paths)?;
             set_guest_setup_progress(0.72);
@@ -1154,7 +1387,6 @@ pub(crate) fn extract_android_assets(
             set_guest_setup_progress(0.88);
             Ok(())
         })();
-        let _ = fs::remove_file(&runtime_tmp);
         let _ = fs::remove_dir_all(&paths.runtime_staging);
         result?;
         seed_guest_home(paths);
@@ -1178,26 +1410,25 @@ pub(crate) fn extract_android_assets(
         .map_err(|err| format!("could not create rootfs staging directory: {err}"))?;
     fs::create_dir_all(&paths.runtime_staging)
         .map_err(|err| format!("could not create runtime staging directory: {err}"))?;
-    let rootfs_tmp = paths.base.join(".darky-guest-rootfs.zip");
-    let runtime_tmp = paths.base.join(".darky-guest-runtime.zip");
-    let cleanup = |paths: &AndroidGuestPaths, rootfs: &Path, runtime: &Path| {
-        let _ = fs::remove_file(rootfs);
-        let _ = fs::remove_file(runtime);
-        let _ = fs::remove_dir_all(&paths.rootfs_staging);
-        let _ = fs::remove_dir_all(&paths.runtime_staging);
-    };
     let result = (|| -> Result<(), String> {
         set_guest_setup_progress(0.06);
-        open_asset_bytes(manager, &format!("android/{abi}/rootfs.zip"), &rootfs_tmp)?;
-        set_guest_setup_progress(0.10);
-        extract_zip(&rootfs_tmp, &paths.rootfs_staging, |frac| {
-            set_guest_setup_progress(0.10 + frac * 0.62);
-        })?;
+        extract_asset_zip(
+            manager,
+            &format!("android/{abi}/rootfs.zip"),
+            &paths.rootfs_staging,
+            |frac| {
+                set_guest_setup_progress(0.10 + frac * 0.62);
+            },
+        )?;
         set_guest_setup_progress(0.74);
-        open_asset_bytes(manager, &format!("android/{abi}/runtime.zip"), &runtime_tmp)?;
-        extract_zip(&runtime_tmp, &paths.runtime_staging, |frac| {
-            set_guest_setup_progress(0.76 + frac * 0.08);
-        })?;
+        extract_asset_zip(
+            manager,
+            &format!("android/{abi}/runtime.zip"),
+            &paths.runtime_staging,
+            |frac| {
+                set_guest_setup_progress(0.76 + frac * 0.08);
+            },
+        )?;
         if guest_setup_cancelled() {
             return Err("guest setup cancelled".to_string());
         }
@@ -1215,7 +1446,10 @@ pub(crate) fn extract_android_assets(
         seed_guest_home(paths);
         Ok(())
     })();
-    cleanup(paths, &rootfs_tmp, &runtime_tmp);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&paths.rootfs_staging);
+        let _ = fs::remove_dir_all(&paths.runtime_staging);
+    }
     result?;
     let _ = write_guest_network_config(paths);
     configure_guest_fastfetch();
@@ -1244,54 +1478,60 @@ pub(crate) fn spawn_guest_package_repair() {
     let spawn = thread::Builder::new()
         .name("darky-guest-repair".into())
         .spawn(|| {
-            if guest_setup_cancelled() {
-                return;
-            }
-            let dpkg = darky_core::pty::guest_to_host("/usr/bin/dpkg");
-            if !dpkg.is_file() {
-                return;
-            }
-            match run_guest_package_command(&["/usr/bin/dpkg", "--audit"]) {
-                Ok(output) if output.status.success() && output.stdout.is_empty() => return,
-                Ok(output) if !output.status.success() => {
-                    log::warn!("guest package audit failed with status {}", output.status);
+            with_guest_package_lock(|| {
+                if guest_setup_cancelled() {
                     return;
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    log::warn!("guest package audit failed: {err}");
+                let dpkg = darky_core::pty::guest_to_host("/usr/bin/dpkg");
+                if !dpkg.is_file() {
                     return;
                 }
-            }
-            if guest_setup_cancelled() {
-                return;
-            }
-            let need_apt = match run_guest_package_command(&["/usr/bin/dpkg", "--configure", "-a"]) {
-                Ok(output) if output.status.success() => false,
-                Ok(output) => {
-                    log::warn!("guest dpkg configure failed with status {}", output.status);
-                    true
+                match run_guest_package_command(&["/usr/bin/dpkg", "--audit"]) {
+                    Ok(output) if output.status.success() && output.stdout.is_empty() => return,
+                    Ok(output) if !output.status.success() => {
+                        log::warn!("guest package audit failed with status {}", output.status);
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        log::warn!("guest package audit failed: {err}");
+                        return;
+                    }
                 }
-                Err(err) => {
-                    log::warn!("guest package repair failed: {err}");
-                    true
+                if guest_setup_cancelled() {
+                    return;
                 }
-            };
-            if need_apt && !guest_setup_cancelled() {
-                match run_guest_package_command(&[
-                    "/usr/bin/apt-get",
-                    "--fix-broken",
-                    "--yes",
-                    "install",
-                ]) {
-                    Ok(output) if output.status.success() => {}
-                    Ok(output) => log::warn!(
-                        "guest apt package repair failed with status {}",
-                        output.status
-                    ),
-                    Err(err) => log::warn!("guest apt package repair failed: {err}"),
+                let need_apt =
+                    match run_guest_package_command(&["/usr/bin/dpkg", "--configure", "-a"]) {
+                        Ok(output) if output.status.success() => false,
+                        Ok(output) => {
+                            log::warn!(
+                                "guest dpkg configure failed with status {}",
+                                output.status
+                            );
+                            true
+                        }
+                        Err(err) => {
+                            log::warn!("guest package repair failed: {err}");
+                            true
+                        }
+                    };
+                if need_apt && !guest_setup_cancelled() {
+                    match run_guest_package_command(&[
+                        "/usr/bin/apt-get",
+                        "--fix-broken",
+                        "--yes",
+                        "install",
+                    ]) {
+                        Ok(output) if output.status.success() => {}
+                        Ok(output) => log::warn!(
+                            "guest apt package repair failed with status {}",
+                            output.status
+                        ),
+                        Err(err) => log::warn!("guest apt package repair failed: {err}"),
+                    }
                 }
-            }
+            });
         });
     if let Err(err) = spawn {
         log::warn!("could not start guest package repair thread: {err}");
@@ -1581,16 +1821,21 @@ pub fn request_guest_restore() -> bool {
 }
 
 fn finish_rootfs_task(outcome: RootfsTaskOutcome) {
-    if let Ok(mut slot) = ROOTFS_TASK_RESULT.lock() {
-        *slot = Some(outcome);
+    let is_backup = matches!(outcome, RootfsTaskOutcome::Backup(_));
+    if let Ok(mut queue) = ROOTFS_TASK_RESULT.lock() {
+        queue.push_back(outcome);
     }
-    ROOTFS_TASK_ACTIVE.store(false, Ordering::SeqCst);
+    if is_backup {
+        ROOTFS_BACKUP_ACTIVE.store(false, Ordering::SeqCst);
+    } else {
+        ROOTFS_USAGE_ACTIVE.store(false, Ordering::SeqCst);
+    }
     wake_event_loop();
 }
 
 /// Archive the guest rootfs on a worker thread for the Settings UI.
 pub fn start_rootfs_backup() -> bool {
-    if ROOTFS_TASK_ACTIVE
+    if ROOTFS_BACKUP_ACTIVE
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
@@ -1601,7 +1846,7 @@ pub fn start_rootfs_backup() -> bool {
         .ok()
         .and_then(|guard| guard.as_ref().cloned())
     else {
-        ROOTFS_TASK_ACTIVE.store(false, Ordering::SeqCst);
+        ROOTFS_BACKUP_ACTIVE.store(false, Ordering::SeqCst);
         return false;
     };
     let spawn = thread::Builder::new()
@@ -1611,7 +1856,7 @@ pub fn start_rootfs_backup() -> bool {
             finish_rootfs_task(RootfsTaskOutcome::Backup(outcome));
         });
     if spawn.is_err() {
-        ROOTFS_TASK_ACTIVE.store(false, Ordering::SeqCst);
+        ROOTFS_BACKUP_ACTIVE.store(false, Ordering::SeqCst);
         return false;
     }
     true
@@ -1619,7 +1864,7 @@ pub fn start_rootfs_backup() -> bool {
 
 /// Measure rootfs disk usage without following symlinks on a worker thread.
 pub fn start_rootfs_usage() -> bool {
-    if ROOTFS_TASK_ACTIVE
+    if ROOTFS_USAGE_ACTIVE
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
@@ -1630,7 +1875,7 @@ pub fn start_rootfs_usage() -> bool {
         .ok()
         .and_then(|guard| guard.as_ref().cloned())
     else {
-        ROOTFS_TASK_ACTIVE.store(false, Ordering::SeqCst);
+        ROOTFS_USAGE_ACTIVE.store(false, Ordering::SeqCst);
         return false;
     };
     let spawn = thread::Builder::new()
@@ -1640,7 +1885,7 @@ pub fn start_rootfs_usage() -> bool {
             finish_rootfs_task(RootfsTaskOutcome::Usage(outcome));
         });
     if spawn.is_err() {
-        ROOTFS_TASK_ACTIVE.store(false, Ordering::SeqCst);
+        ROOTFS_USAGE_ACTIVE.store(false, Ordering::SeqCst);
         return false;
     }
     true
@@ -1650,11 +1895,11 @@ pub fn poll_rootfs_task() -> Option<RootfsTaskOutcome> {
     ROOTFS_TASK_RESULT
         .lock()
         .ok()
-        .and_then(|mut slot| slot.take())
+        .and_then(|mut queue| queue.pop_front())
 }
 
-pub fn rootfs_task_running() -> bool {
-    ROOTFS_TASK_ACTIVE.load(Ordering::SeqCst)
+pub fn rootfs_backup_running() -> bool {
+    ROOTFS_BACKUP_ACTIVE.load(Ordering::SeqCst)
 }
 
 pub fn rootfs_backup_available() -> bool {

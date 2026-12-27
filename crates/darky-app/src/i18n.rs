@@ -7,6 +7,19 @@ pub enum Lang {
     Fa,
 }
 
+pub fn lang_from_locale(locale: &str) -> Lang {
+    let lower = locale.trim().to_ascii_lowercase();
+    let is_fa = lower == "fa"
+        || lower.starts_with("fa-")
+        || lower.starts_with("fa_")
+        || lower.starts_with("fa.");
+    if is_fa {
+        Lang::Fa
+    } else {
+        Lang::En
+    }
+}
+
 pub fn detect_lang() -> Lang {
     for key in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
         if let Ok(value) = std::env::var(key) {
@@ -14,11 +27,7 @@ pub fn detect_lang() -> Lang {
             if value.is_empty() {
                 continue;
             }
-            let lower = value.to_ascii_lowercase();
-            if lower.starts_with("fa") {
-                return Lang::Fa;
-            }
-            return Lang::En;
+            return lang_from_locale(value);
         }
     }
     Lang::En
@@ -211,6 +220,64 @@ pub struct Msg {
     pub flow_paused_banner: &'static str,
     pub broadcast_label: &'static str,
     pub profiles: &'static str,
+    pub selection_block: &'static str,
+    pub hint_open: &'static str,
+    pub zoom_label: &'static str,
+    pub list_snippets_title: &'static str,
+    pub list_snippets_placeholder: &'static str,
+    pub list_ssh_title: &'static str,
+    pub list_ssh_placeholder: &'static str,
+    pub list_unicode_title: &'static str,
+    pub list_unicode_placeholder: &'static str,
+    pub no_hints: &'static str,
+    pub export_failed: &'static str,
+    pub exported_to: &'static str,
+    pub open_url: &'static str,
+    pub select_output: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub share: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub shared_selection: &'static str,
+    pub no_profiles: &'static str,
+    pub profile_switched: &'static str,
+    pub silence_monitor_on: &'static str,
+    pub silence_monitor_off: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub settings_reloaded: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub settings_not_found: &'static str,
+    pub finish_notice_title: &'static str,
+    pub finish_notice_exit: &'static str,
+    pub finish_notice_done: &'static str,
+    pub bell_notice_title: &'static str,
+    pub bell_notice_body: &'static str,
+    pub activity_notice_title: &'static str,
+    pub activity_notice_body: &'static str,
+    pub silence_notice_title: &'static str,
+    pub silence_notice_body: &'static str,
+    pub key_hints: &'static str,
+    pub key_zoom: &'static str,
+    pub key_broadcast: &'static str,
+    pub key_read_only: &'static str,
+    pub zmodem_download: &'static str,
+    pub zmodem_upload: &'static str,
+    pub zmodem_failed: &'static str,
+    pub zmodem_finished: &'static str,
+    pub zmodem_exit_code: &'static str,
+    pub zmodem_terminated: &'static str,
+    pub zmodem_picker_failed: &'static str,
+    pub zmodem_no_file: &'static str,
+    pub zmodem_upload_started: &'static str,
+    pub zmodem_upload_start_failed: &'static str,
+    pub zmodem_error: &'static str,
+    pub zmodem_download_started: &'static str,
+    pub zmodem_download_start_failed: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub zmodem_choose_file: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub zmodem_picker_open_failed: &'static str,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub zmodem_upload_needs_file: &'static str,
 }
 
 static EN: Msg = Msg {
@@ -352,6 +419,57 @@ static EN: Msg = Msg {
     flow_paused_banner: "Output paused by Ctrl+S — Tap to resume (Ctrl+Q)",
     broadcast_label: "BROADCAST",
     profiles: "Profiles",
+    selection_block: "Block",
+    hint_open: "Open",
+    zoom_label: "ZOOM",
+    list_snippets_title: "Snippets",
+    list_snippets_placeholder: "Search snippets...",
+    list_ssh_title: "SSH manager",
+    list_ssh_placeholder: "Search SSH hosts...",
+    list_unicode_title: "Unicode / Emoji",
+    list_unicode_placeholder: "Search name or U+2713...",
+    no_hints: "No hints on screen",
+    export_failed: "Export failed: {}",
+    exported_to: "Exported to {}",
+    open_url: "Open URL",
+    select_output: "Select Output",
+    share: "Share",
+    shared_selection: "Shared selection",
+    no_profiles: "No profiles configured",
+    profile_switched: "Profile: {}",
+    silence_monitor_on: "Silence monitor: {}s",
+    silence_monitor_off: "Silence monitor off",
+    settings_reloaded: "Settings reloaded",
+    settings_not_found: "Settings file not found",
+    finish_notice_title: "Command finished in {}",
+    finish_notice_exit: "Exit code {}",
+    finish_notice_done: "Command finished",
+    bell_notice_title: "Bell in {}",
+    bell_notice_body: "The terminal rang the bell",
+    activity_notice_title: "Activity in {}",
+    activity_notice_body: "New output arrived in a monitored tab",
+    silence_notice_title: "Tab '{}' has been silent for {}s",
+    silence_notice_body: "Monitored tab produced no output",
+    key_hints: "Hints",
+    key_zoom: "Zoom",
+    key_broadcast: "Bcast",
+    key_read_only: "RO",
+    zmodem_download: "download",
+    zmodem_upload: "upload",
+    zmodem_failed: "ZModem {} failed ({}): {}",
+    zmodem_finished: "ZModem {} finished: {}",
+    zmodem_exit_code: "exit code {}",
+    zmodem_terminated: "terminated by signal",
+    zmodem_picker_failed: "ZModem: file picker failed",
+    zmodem_no_file: "ZModem: no file picked",
+    zmodem_upload_started: "ZModem upload started",
+    zmodem_upload_start_failed: "ZModem upload failed to start",
+    zmodem_error: "ZModem: {}",
+    zmodem_download_started: "ZModem download started: {}",
+    zmodem_download_start_failed: "ZModem download failed to start",
+    zmodem_choose_file: "ZModem: choose a file to send",
+    zmodem_picker_open_failed: "ZModem: could not open file picker",
+    zmodem_upload_needs_file: "ZModem upload needs a selected file",
 };
 
 static FA: Msg = Msg {
@@ -493,11 +611,91 @@ static FA: Msg = Msg {
     flow_paused_banner: "خروجی با Ctrl+S متوقف شد — برای ادامه ضربه بزنید (Ctrl+Q)",
     broadcast_label: "پخش همگانی",
     profiles: "پروفایل‌ها",
+    selection_block: "بلوک",
+    hint_open: "باز کردن",
+    zoom_label: "بزرگ‌نمایی",
+    list_snippets_title: "قطعه‌کدها",
+    list_snippets_placeholder: "جستجو در قطعه‌کدها...",
+    list_ssh_title: "مدیریت SSH",
+    list_ssh_placeholder: "جستجو در میزبان‌های SSH...",
+    list_unicode_title: "یونیکد / ایموجی",
+    list_unicode_placeholder: "جستجوی نام یا U+2713...",
+    no_hints: "هیچ راهنمایی روی صفحه نیست",
+    export_failed: "خروجی گرفتن ناموفق بود: {}",
+    exported_to: "در {} ذخیره شد",
+    open_url: "باز کردن نشانی",
+    select_output: "انتخاب خروجی",
+    share: "اشتراک‌گذاری",
+    shared_selection: "انتخاب به اشتراک گذاشته شد",
+    no_profiles: "هیچ پروفایلی پیکربندی نشده",
+    profile_switched: "پروفایل: {}",
+    silence_monitor_on: "پایش سکوت: {} ثانیه",
+    silence_monitor_off: "پایش سکوت خاموش است",
+    settings_reloaded: "تنظیمات دوباره بارگذاری شد",
+    settings_not_found: "فایل تنظیمات پیدا نشد",
+    finish_notice_title: "دستور در {} تمام شد",
+    finish_notice_exit: "کد خروج {}",
+    finish_notice_done: "دستور تمام شد",
+    bell_notice_title: "زنگ در {}",
+    bell_notice_body: "ترمینال زنگ زد",
+    activity_notice_title: "فعالیت در {}",
+    activity_notice_body: "خروجی تازه در یک تب پایش‌شده رسید",
+    silence_notice_title: "تب «{}» برای {} ثانیه ساکت بوده",
+    silence_notice_body: "تب پایش‌شده خروجی تولید نکرد",
+    key_hints: "راهنما",
+    key_zoom: "بزرگ‌نمایی",
+    key_broadcast: "همگانی",
+    key_read_only: "فقط‌خواندنی",
+    zmodem_download: "دانلود",
+    zmodem_upload: "بارگذاری",
+    zmodem_failed: "ZModem {} ناموفق بود ({}): {}",
+    zmodem_finished: "ZModem {} پایان یافت: {}",
+    zmodem_exit_code: "کد خروج {}",
+    zmodem_terminated: "با سیگنال خاتمه یافت",
+    zmodem_picker_failed: "ZModem: انتخابگر فایل ناموفق بود",
+    zmodem_no_file: "ZModem: فایلی انتخاب نشد",
+    zmodem_upload_started: "بارگذاری ZModem آغاز شد",
+    zmodem_upload_start_failed: "آغاز بارگذاری ZModem ناموفق بود",
+    zmodem_error: "ZModem: {}",
+    zmodem_download_started: "دانلود ZModem آغاز شد: {}",
+    zmodem_download_start_failed: "آغاز دانلود ZModem ناموفق بود",
+    zmodem_choose_file: "ZModem: فایلی برای ارسال انتخاب کنید",
+    zmodem_picker_open_failed: "ZModem: باز کردن انتخابگر فایل ممکن نشد",
+    zmodem_upload_needs_file: "بارگذاری ZModem به فایل انتخاب‌شده نیاز دارد",
 };
 
 /// Replace the single `{}` placeholder in a localized template.
 pub fn fmt_arg(template: &str, arg: &str) -> String {
     template.replacen("{}", arg, 1)
+}
+
+/// Replace each `{}` placeholder in a localized template in order.
+pub fn fmt_args(template: &str, args: &[&str]) -> String {
+    let mut out = template.to_string();
+    for arg in args {
+        if let Some(index) = out.find("{}") {
+            out.replace_range(index..index + 2, arg);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locale_and_format_helpers_handle_persian_and_multiple_args() {
+        assert_eq!(lang_from_locale("fa"), Lang::Fa);
+        assert_eq!(lang_from_locale("fa-IR"), Lang::Fa);
+        assert_eq!(lang_from_locale("fa_IR.UTF-8"), Lang::Fa);
+        assert_eq!(lang_from_locale("en-US"), Lang::En);
+        assert_eq!(lang_from_locale("fat"), Lang::En);
+        assert_eq!(fmt_args("{} / {} / {}", &["a", "b", "c"]), "a / b / c");
+        assert_eq!(fmt_args("no placeholder", &["a"]), "no placeholder");
+    }
 }
 
 /// Localized command palette labels keyed by action id.

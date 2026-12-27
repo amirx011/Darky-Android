@@ -41,14 +41,14 @@ pub(crate) fn html_escape(text: &str) -> String {
 /// self-contained HTML document.
 pub(crate) fn export_scrollback(term: &Terminal, format: ExportFormat) -> String {
     let lines = term.searchable_lines();
+    let default_bg = term.theme_default_bg();
+    let default_fg = term.theme_default_fg();
     let mut html = String::new();
     if format == ExportFormat::Html {
-        let bg = term.theme_default_bg();
-        let fg = term.theme_default_fg();
         html.push_str("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\n<title>Darky export</title>\n<style>");
         html.push_str(&format!(
             "body{{background:#{:02x}{:02x}{:02x};color:#{:02x}{:02x}{:02x};margin:24px;}}pre{{font-family:ui-monospace,'JetBrains Mono',monospace;white-space:pre;line-height:1.35;}}",
-            bg[0], bg[1], bg[2], fg[0], fg[1], fg[2]
+            default_bg[0], default_bg[1], default_bg[2], default_fg[0], default_fg[1], default_fg[2]
         ));
         html.push_str("</style></head><body><pre>");
     }
@@ -91,7 +91,7 @@ pub(crate) fn export_scrollback(term: &Terminal, format: ExportFormat) -> String
                     if !style.is_default() {
                         html_row.push_str(&format!(
                             "<span style=\"{}\">{}</span>",
-                            style.css(),
+                            style.css(default_fg, default_bg),
                             html_escape(&text)
                         ));
                     } else {

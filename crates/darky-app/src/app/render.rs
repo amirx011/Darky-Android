@@ -73,7 +73,12 @@ impl App {
     pub(crate) fn draw(&mut self) {
         #[cfg(target_os = "android")]
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.poll_system_fonts();
+            if renderer.poll_system_fonts() {
+                // UI text measurements taken before the Android system fonts
+                // arrived used fallback metrics; drop them so layout reflows
+                // with the final font database.
+                self.measure = MeasureCache::default();
+            }
         }
         let Some(window) = self.window.clone() else {
             return;
@@ -109,6 +114,7 @@ impl App {
         }
         let scale = window.scale_factor() as f32;
         let now = Instant::now();
+        self.refresh_selection_extras();
         let rtl = i18n::is_rtl(self.lang);
         let insets = self.surface_insets(size.width, size.height);
         #[cfg(target_os = "android")]
@@ -148,6 +154,8 @@ impl App {
         self.last_panes = pane_rects.clone();
         self.last_term_area = term_area;
         self.last_pad = layout.pad;
+        self.last_cell_w = layout.cell_w.max(1.0);
+        self.last_cell_h = layout.cell_h.max(1.0);
         let active_geom = self.resize_panes(&pane_rects, &layout);
         if let Some((rect, cols, rows)) = active_geom {
             self.last_cols = cols;
@@ -245,10 +253,17 @@ impl App {
         } else {
             None
         };
-        let active_selection = self
-            .tabs
-            .get(self.active)
-            .and_then(|tab| view_selection(&tab.terminal, tab.selection));
+        let active_selection = self.tabs.get(self.active).and_then(|tab| {
+            let selection = tab.selection?;
+            let visible = view_selection(&tab.terminal, Some(selection))?;
+            let (start_visible, end_visible) =
+                selection_handle_visibility(&tab.terminal, selection);
+            Some(SelectionOverlay {
+                selection: visible,
+                start_visible,
+                end_visible,
+            })
+        });
         let broadcast_ids: HashSet<usize> = if matches!(self.broadcast, BroadcastMode::Off) {
             HashSet::new()
         } else {
@@ -285,11 +300,10 @@ impl App {
         let list_overlay = self.list_mode.map(|mode| {
             let msg = messages(self.lang);
             let (title, placeholder) = match mode {
-                ListMode::Snippets => ("Snippets", "Search snippets..."),
-                ListMode::SshHosts => ("SSH manager", "Search SSH hosts..."),
-                ListMode::Unicode => ("Unicode / Emoji", "Search name or U+2713..."),
+                ListMode::Snippets => (msg.list_snippets_title, msg.list_snippets_placeholder),
+                ListMode::SshHosts => (msg.list_ssh_title, msg.list_ssh_placeholder),
+                ListMode::Unicode => (msg.list_unicode_title, msg.list_unicode_placeholder),
             };
-            let _ = msg;
             ListOverlay {
                 title: title.to_string(),
                 query: self.list_query.clone(),
@@ -305,7 +319,7 @@ impl App {
                 selected: self.list_selected,
             }
         });
-        let selection_extras = self.selection_extras_for();
+        let selection_extras = &self.selection_extras;
         let overlays = FrameOverlays {
             search: search_overlay,
             palette: palette_overlay,
@@ -319,7 +333,7 @@ impl App {
             },
             split_handles: &self.last_handles,
             selection: active_selection,
-            selection_extras: &selection_extras,
+            selection_extras,
             hints: hints_overlay,
             list: list_overlay,
             broadcast: !matches!(self.broadcast, BroadcastMode::Off),

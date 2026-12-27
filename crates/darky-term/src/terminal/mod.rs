@@ -26,7 +26,7 @@ use crate::grid::{
 use crate::kitty_graphics::KittyGraphics;
 use crate::parser::Parser;
 use crate::sixel::decode_sixel;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const KITTY_MOD_SHIFT: u8 = 0x01;
 pub const KITTY_MOD_ALT: u8 = 0x02;
@@ -519,18 +519,22 @@ impl Terminal {
         if cols == self.cols && rows == self.rows {
             return;
         }
-        let pen = self.active_screen().pen;
+        let primary_pen = self.primary.pen;
+        let alt_pen = self.alt.pen;
         let old_rows = self.rows;
+        let old_scrolled = self.scrolled_lines;
         let cols_changed = cols != self.cols;
-        if !self.alt_active && cols_changed {
-            let old_scrolled = self.scrolled_lines;
+        if cols_changed {
+            // Reflow the underlying primary screen even while an alt-screen
+            // application (vim/htop/tmux) owns the display, otherwise its
+            // wrapped shell lines are truncated on rotation.
             let outcome = reflow_primary(
                 &mut self.scrollback,
                 &mut self.primary,
                 self.scrolled_lines,
                 cols,
                 rows,
-                &pen,
+                &primary_pen,
             );
             let new_oldest = outcome
                 .scrolled_lines
@@ -567,44 +571,50 @@ impl Terminal {
                     }
                 }
             }
-            self.alt.resize(cols, rows, &pen);
         } else {
-            if !self.alt_active {
-                if rows < old_rows {
-                    let mut excess = old_rows - rows;
-                    // Blank lines below the cursor go first.
-                    while excess > 0
-                        && self.primary.lines.len() > self.primary.cursor_y + 1
-                        && self.primary.lines.last().is_some_and(line_is_blank)
-                    {
-                        self.primary.lines.pop();
-                        excess -= 1;
+            // Row-only resizes adjust the hidden primary screen too, so
+            // leaving the alt screen after a rotation does not lose shell
+            // output.
+            if rows < old_rows {
+                let mut excess = old_rows - rows;
+                // Blank lines below the cursor go first.
+                while excess > 0
+                    && self.primary.lines.len() > self.primary.cursor_y + 1
+                    && self.primary.lines.last().is_some_and(line_is_blank)
+                {
+                    self.primary.lines.pop();
+                    excess -= 1;
+                }
+                // The rest scrolls off the top into the scrollback.
+                for _ in 0..excess {
+                    if self.primary.lines.len() <= 1 {
+                        break;
                     }
-                    // The rest scrolls off the top into the scrollback.
-                    for _ in 0..excess {
-                        if self.primary.lines.len() <= 1 {
-                            break;
-                        }
-                        let line = self.primary.lines.remove(0);
-                        self.scrollback.push(line);
-                        self.scrolled_lines += 1;
-                        self.primary.cursor_y = self.primary.cursor_y.saturating_sub(1);
-                    }
-                } else if rows > old_rows {
-                    // Pull history back so the prompt stays at the bottom.
-                    for _ in 0..(rows - old_rows) {
-                        let Some(mut line) = self.scrollback.lines.pop_back() else {
-                            break;
-                        };
-                        line.resize(cols, &pen);
-                        self.primary.lines.insert(0, line);
-                        self.primary.cursor_y += 1;
-                        self.scrolled_lines = self.scrolled_lines.saturating_sub(1);
-                    }
+                    let line = self.primary.lines.remove(0);
+                    self.scrollback.push(line);
+                    self.scrolled_lines += 1;
+                    self.primary.cursor_y = self.primary.cursor_y.saturating_sub(1);
+                }
+            } else if rows > old_rows {
+                // Pull history back so the prompt stays at the bottom.
+                for _ in 0..(rows - old_rows) {
+                    let Some(mut line) = self.scrollback.lines.pop_back() else {
+                        break;
+                    };
+                    line.resize(cols, &primary_pen);
+                    self.primary.lines.insert(0, line);
+                    self.primary.cursor_y += 1;
+                    self.scrolled_lines = self.scrolled_lines.saturating_sub(1);
                 }
             }
-            self.primary.resize(cols, rows, &pen);
-            self.alt.resize(cols, rows, &pen);
+        }
+        self.primary.resize(cols, rows, &primary_pen);
+        self.alt.resize(cols, rows, &alt_pen);
+        if !cols_changed {
+            let delta = self.scrolled_lines as i64 - old_scrolled as i64;
+            if delta != 0 {
+                self.shift_alt_placements(delta);
+            }
         }
         self.cols = cols;
         self.rows = rows;
@@ -1015,6 +1025,9 @@ impl Terminal {
             self.append_combining(ch);
             return;
         }
+        if self.can_join_previous(ch) && self.join_previous_cluster(ch) {
+            return;
+        }
         let slot = {
             let s = self.active_screen_mut();
             s.single_shift.take().unwrap_or(s.gl)
@@ -1100,35 +1113,150 @@ impl Terminal {
         self.mark_row(y);
     }
 
-    fn append_combining(&mut self, ch: char) {
-        let (target_x, y) = {
-            let s = self.active_screen();
-            let y = s.cursor_y;
-            let candidate = if s.wrap_next {
-                s.cursor_x.min(self.cols.saturating_sub(1))
-            } else {
-                s.cursor_x.saturating_sub(1)
-            };
-            let tx = if s
-                .lines
-                .get(y)
-                .and_then(|l| l.cells.get(candidate))
-                .is_some_and(Cell::is_spacer)
-                && candidate > 0
-            {
-                candidate - 1
-            } else {
-                candidate
-            };
-            (tx, y)
+    fn previous_cell_target(&self) -> Option<(usize, usize)> {
+        let s = self.active_screen();
+        if !s.wrap_next && s.cursor_x == 0 {
+            // No cell has been printed to the left on this row.
+            return None;
+        }
+        let y = s.cursor_y;
+        let candidate = if s.wrap_next {
+            s.cursor_x.min(self.cols.saturating_sub(1))
+        } else {
+            s.cursor_x.saturating_sub(1)
         };
-        let screen = self.active_screen_mut();
-        if let Some(line) = screen.lines.get_mut(y) {
-            if let Some(cell) = line.cells.get_mut(target_x) {
-                cell.append_extra(ch);
+        let cell = s.lines.get(y)?.cells.get(candidate)?;
+        let x = if cell.is_spacer() && candidate > 0 {
+            candidate - 1
+        } else {
+            candidate
+        };
+        let cell = s.lines.get(y)?.cells.get(x)?;
+        (cell.width != 0).then_some((x, y))
+    }
+
+    fn can_join_previous(&self, ch: char) -> bool {
+        if !self.unicode_core {
+            return false;
+        }
+        let Some((x, y)) = self.previous_cell_target() else {
+            return false;
+        };
+        let Some(cell) = self
+            .active_screen()
+            .lines
+            .get(y)
+            .and_then(|line| line.cells.get(x))
+        else {
+            return false;
+        };
+        if cell.ch == ' ' && cell.extra.is_none() {
+            return false;
+        }
+        if is_skin_tone_modifier(ch) {
+            return true;
+        }
+        if cell
+            .extra
+            .as_deref()
+            .is_some_and(|extra| extra.ends_with('\u{200d}'))
+        {
+            // A zero-width joiner joins the next base symbol into the cluster.
+            return true;
+        }
+        is_regional_indicator(ch)
+            && is_regional_indicator(cell.ch)
+            && cell.extra.is_none()
+    }
+
+    fn join_previous_cluster(&mut self, ch: char) -> bool {
+        let Some((x, y)) = self.previous_cell_target() else {
+            return false;
+        };
+        self.append_to_cell(x, y, ch, true);
+        true
+    }
+
+    fn append_to_cell(&mut self, x: usize, y: usize, ch: char, adjust_width: bool) {
+        let cols = self.cols;
+        let (left_m, right_m) = self.horizontal_margins();
+        let auto_wrap = self.auto_wrap;
+        let pen = self.active_screen().pen;
+        let old_width = match self
+            .active_screen()
+            .lines
+            .get(y)
+            .and_then(|line| line.cells.get(x))
+        {
+            Some(cell) if cell.width != 0 => cell.width as usize,
+            _ => return,
+        };
+        let new_width = if adjust_width {
+            let mut combined = self.active_screen().lines[y].cells[x].text();
+            combined.push(ch);
+            let desired = combined.width().clamp(1, 2);
+            if desired == 2 && old_width == 1 {
+                if x + 2 <= right_m && x + 1 < cols {
+                    2
+                } else {
+                    1
+                }
+            } else if desired == 1 && old_width == 2 {
+                1
+            } else {
+                old_width
+            }
+        } else {
+            old_width
+        };
+        {
+            let screen = self.active_screen_mut();
+            let Some(line) = screen.lines.get_mut(y) else {
+                return;
+            };
+            let Some(cell) = line.cells.get_mut(x) else {
+                return;
+            };
+            cell.append_extra(ch);
+            if new_width != old_width {
+                cell.width = new_width as u8;
+            }
+            if new_width != old_width {
+                if new_width == 2 {
+                    if let Some(next) = line.cells.get_mut(x + 1) {
+                        let mut spacer = Cell::from_pen(&pen);
+                        spacer.ch = ' ';
+                        spacer.width = 0;
+                        *next = spacer;
+                    }
+                } else if line
+                    .cells
+                    .get(x + 1)
+                    .is_some_and(Cell::is_spacer)
+                {
+                    line.cells[x + 1] = Cell::blank(&pen);
+                }
+                let next_x = x + new_width;
+                if next_x >= right_m {
+                    screen.cursor_x = right_m
+                        .saturating_sub(1)
+                        .min(cols.saturating_sub(1))
+                        .max(left_m);
+                    screen.wrap_next = auto_wrap;
+                } else {
+                    screen.cursor_x = next_x;
+                    screen.wrap_next = false;
+                }
             }
         }
         self.mark_row(y);
+    }
+
+    fn append_combining(&mut self, ch: char) {
+        let Some((target_x, y)) = self.previous_cell_target() else {
+            return;
+        };
+        self.append_to_cell(target_x, y, ch, self.unicode_core);
     }
 
     fn wrap_pending(&self, _width: usize) -> bool {
@@ -1202,10 +1330,59 @@ impl Terminal {
         }
     }
 
+    /// Keep alt-screen image anchors tied to their rows when the absolute
+    /// scrollback base (`scrolled_lines`) moves.
+    fn shift_alt_placements(&mut self, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        for placement in &mut self.graphics.placements {
+            if placement.alt_screen {
+                let shifted = placement.abs_row as i64 + delta;
+                placement.abs_row = shifted.max(0) as u64;
+            }
+        }
+    }
+
+    /// Move alt-screen image anchors with a scroll inside `top..=bottom`.
+    fn scroll_alt_placements(&mut self, top: usize, bottom: usize, count: usize, up: bool) {
+        if count == 0 || top > bottom {
+            return;
+        }
+        let height = bottom - top + 1;
+        let count = count.min(height) as u64;
+        let base = self.scrolled_lines;
+        let top_abs = base.saturating_add(top as u64);
+        let bottom_abs = base.saturating_add(bottom as u64);
+        self.graphics.placements.retain_mut(|placement| {
+            if !placement.alt_screen
+                || placement.abs_row < top_abs
+                || placement.abs_row > bottom_abs
+            {
+                return true;
+            }
+            if up {
+                if placement.abs_row < top_abs.saturating_add(count) {
+                    return false;
+                }
+                placement.abs_row -= count;
+                true
+            } else {
+                let shifted = placement.abs_row.saturating_add(count);
+                if shifted > bottom_abs {
+                    return false;
+                }
+                placement.abs_row = shifted;
+                true
+            }
+        });
+    }
+
     fn scroll_up(&mut self, count: usize) {
         let rows = self.rows;
         let cols = self.cols;
         let alt = self.alt_active;
+        let old_scrolled = self.scrolled_lines;
         let top = self.active_screen().scroll_top.min(rows - 1);
         let bottom = self.active_screen().scroll_bottom.min(rows - 1).max(top);
         let count = count.min(bottom - top + 1);
@@ -1216,6 +1393,7 @@ impl Terminal {
         let pen = self.erase_pen();
         if alt {
             scroll_region_up(&mut self.alt.lines, top, bottom, count, &pen, left, right);
+            self.scroll_alt_placements(top, bottom, count, true);
         } else {
             for _ in 0..count {
                 if top == 0
@@ -1235,6 +1413,10 @@ impl Terminal {
                     scroll_region_up(&mut self.primary.lines, top, bottom, 1, &pen, left, right);
                 }
             }
+            let delta = self.scrolled_lines as i64 - old_scrolled as i64;
+            if delta != 0 {
+                self.shift_alt_placements(delta);
+            }
         }
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
         self.mark_all_dirty();
@@ -1253,6 +1435,7 @@ impl Terminal {
         let pen = self.erase_pen();
         if alt {
             scroll_region_down(&mut self.alt.lines, top, bottom, count, &pen, left, right);
+            self.scroll_alt_placements(top, bottom, count, false);
         } else {
             for _ in 0..count {
                 scroll_region_down(&mut self.primary.lines, top, bottom, 1, &pen, left, right);
@@ -1379,6 +1562,25 @@ impl Terminal {
         let _ = &mut x;
     }
 
+    /// Place the cursor using physical screen coordinates, without applying
+    /// DECOM origin-mode translation a second time. Used by graphics cursor
+    /// advancement, which already computes physical rows.
+    fn set_cursor_physical(&mut self, x: usize, y: usize) {
+        let cols = self.cols;
+        let rows = self.rows;
+        let (left_m, right_m) = self.horizontal_margins();
+        let nx = if self.slrm_enabled {
+            x.clamp(left_m, right_m.saturating_sub(1))
+        } else {
+            x.min(cols - 1)
+        };
+        let ny = y.min(rows - 1);
+        let s = self.active_screen_mut();
+        s.cursor_x = nx;
+        s.cursor_y = ny;
+        s.wrap_next = false;
+    }
+
     fn move_cursor_rel(&mut self, dx: i32, dy: i32) {
         let (x, y) = self.cursor_position();
         let cols = self.cols;
@@ -1391,13 +1593,18 @@ impl Terminal {
         } else {
             (x as i32 + dx).clamp(0, cols.saturating_sub(1) as i32) as usize
         };
-        let mut ny = (y as i32 + dy).clamp(0, rows.saturating_sub(1) as i32) as usize;
-        if ny < top {
-            ny = top;
-        }
-        if ny > bottom {
-            ny = bottom;
-        }
+        let ny = if dy == 0 {
+            y
+        } else {
+            let raw = (y as i32 + dy).clamp(0, rows.saturating_sub(1) as i32) as usize;
+            if dy < 0 {
+                if y >= top { raw.max(top) } else { 0 }
+            } else if y <= bottom {
+                raw.min(bottom)
+            } else {
+                rows.saturating_sub(1)
+            }
+        };
         let s = self.active_screen_mut();
         s.cursor_x = nx;
         s.cursor_y = ny;
@@ -1485,31 +1692,44 @@ impl Terminal {
         let pen = self.erase_pen();
         let screen = self.active_screen_mut();
         if let Some(line) = screen.lines.get_mut(y) {
+            let full_line = start == 0 && end == cols;
             if selective {
                 let len = line.cells.len();
+                let mut kept_protected = false;
                 for i in start..end {
                     if line.cells[i].attrs.protected {
+                        kept_protected = true;
                         continue;
                     }
                     if line.cells[i].is_spacer()
                         && i > 0
                         && line.cells[i - 1].attrs.protected
                     {
+                        kept_protected = true;
                         continue;
                     }
                     if line.cells[i].width == 2
                         && i + 1 < len
                         && line.cells[i + 1].attrs.protected
                     {
+                        kept_protected = true;
                         continue;
                     }
                     line.cells[i] = Cell::blank(&pen);
+                }
+                if full_line && !kept_protected {
+                    line.wrapped = false;
+                    line.size_attr = LineSize::Normal;
                 }
             } else {
                 for cell in &mut line.cells[start..end] {
                     *cell = Cell::blank(&pen);
                 }
                 normalize_wide(line, &pen);
+                if full_line {
+                    line.wrapped = false;
+                    line.size_attr = LineSize::Normal;
+                }
             }
         }
         self.mark_row(y);
@@ -1559,9 +1779,7 @@ impl Terminal {
                     .placements
                     .retain(|p| p.alt_screen || p.abs_row >= removed);
                 for placement in &mut self.graphics.placements {
-                    if !placement.alt_screen {
-                        placement.abs_row -= removed;
-                    }
+                    placement.abs_row = placement.abs_row.saturating_sub(removed);
                 }
                 self.prompt_markers.retain(|&m| m >= removed);
                 for marker in &mut self.prompt_markers {
@@ -2150,6 +2368,14 @@ fn shift_line_left(line: &mut Line, left: usize, right: usize, pen: &Pen) {
     }
     line.cells[right - 1] = Cell::blank(pen);
     normalize_wide(line, pen);
+}
+
+fn is_regional_indicator(ch: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch)
+}
+
+fn is_skin_tone_modifier(ch: char) -> bool {
+    ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch)
 }
 
 fn scroll_region_up(

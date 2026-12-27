@@ -275,6 +275,69 @@ pub(crate) fn rebase_selection_after_scrolled_reset(
     })
 }
 
+/// Whether an absolute row is currently inside the terminal viewport.
+pub(crate) fn terminal_row_in_viewport(term: &Terminal, abs_row: usize) -> bool {
+    let top = term
+        .scrolled_lines
+        .saturating_sub(term.scroll_offset as u64);
+    let bottom = top.saturating_add(term.rows.saturating_sub(1) as u64);
+    let row = abs_row as u64;
+    row >= top && row <= bottom
+}
+
+/// Whether the start and end selection handles correspond to endpoints that
+/// are currently inside the viewport. Handles for off-screen endpoints are
+/// hidden and cannot be dragged, so selecting part of a long range never
+/// truncates the off-screen portion.
+pub(crate) fn selection_handle_visibility(term: &Terminal, selection: Selection) -> (bool, bool) {
+    let ((start_row, _), (end_row, _)) = selection.normalized();
+    (
+        terminal_row_in_viewport(term, start_row),
+        terminal_row_in_viewport(term, end_row),
+    )
+}
+
+/// Move one endpoint of a selection to `(abs_row, col)`.
+///
+/// Linear selections compare positions row-major. Block selections keep their
+/// row and column bounds independent so dragging one corner cannot collapse
+/// the other axis with a lexicographic tuple comparison.
+pub(crate) fn update_selection_handle(
+    selection: Selection,
+    kind: SelectionHandle,
+    abs_row: usize,
+    col: usize,
+) -> Selection {
+    let ((start_row, start_col), (end_row, end_col)) = selection.normalized();
+    let (anchor, head) = match kind {
+        SelectionHandle::Start => {
+            if selection.mode == SelectionMode::Block {
+                (
+                    (abs_row.min(end_row), col.min(end_col)),
+                    (end_row, end_col),
+                )
+            } else {
+                ((abs_row, col).min((end_row, end_col)), (end_row, end_col))
+            }
+        }
+        SelectionHandle::End => {
+            if selection.mode == SelectionMode::Block {
+                (
+                    (start_row, start_col),
+                    (abs_row.max(start_row), col.max(start_col)),
+                )
+            } else {
+                ((start_row, start_col), (abs_row, col).max((start_row, start_col)))
+            }
+        }
+    };
+    Selection {
+        anchor,
+        head,
+        mode: selection.mode,
+    }
+}
+
 pub(crate) fn view_selection(term: &Terminal, selection: Option<Selection>) -> Option<Selection> {
     let selection = selection?;
     let mode = selection.mode;

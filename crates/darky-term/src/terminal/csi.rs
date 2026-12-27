@@ -177,9 +177,16 @@ impl Terminal {
                 let bottom = self.active_screen().scroll_bottom.min(self.rows - 1);
                 let (left, right) = self.horizontal_margins();
                 let pen = self.erase_pen();
-                let screen = self.active_screen_mut();
-                if y >= top && y <= bottom {
-                    scroll_region_down(&mut screen.lines, y, bottom, count, &pen, left, right);
+                let alt = self.alt_active;
+                let scrolled = y >= top && y <= bottom;
+                {
+                    let screen = self.active_screen_mut();
+                    if scrolled {
+                        scroll_region_down(&mut screen.lines, y, bottom, count, &pen, left, right);
+                    }
+                }
+                if alt && scrolled {
+                    self.scroll_alt_placements(y, bottom, count, false);
                 }
                 self.active_screen_mut().cursor_x = left;
                 self.active_screen_mut().wrap_next = false;
@@ -197,9 +204,16 @@ impl Terminal {
                 let bottom = self.active_screen().scroll_bottom.min(self.rows - 1);
                 let (left, right) = self.horizontal_margins();
                 let pen = self.erase_pen();
-                let screen = self.active_screen_mut();
-                if y >= top && y <= bottom {
-                    scroll_region_up(&mut screen.lines, y, bottom, count, &pen, left, right);
+                let alt = self.alt_active;
+                let scrolled = y >= top && y <= bottom;
+                {
+                    let screen = self.active_screen_mut();
+                    if scrolled {
+                        scroll_region_up(&mut screen.lines, y, bottom, count, &pen, left, right);
+                    }
+                }
+                if alt && scrolled {
+                    self.scroll_alt_placements(y, bottom, count, true);
                 }
                 self.active_screen_mut().cursor_x = left;
                 self.active_screen_mut().wrap_next = false;
@@ -456,14 +470,11 @@ impl Terminal {
                         let cols = self.cols;
                         self.push_response(format!("\x1b[9;{rows};{cols}t").as_bytes());
                     }
-                    20 => {
-                        let icon = self.icon_title.clone();
-                        self.push_response(format!("\x1b]L{}\x1b\\", icon).as_bytes());
-                    }
-                    21 => {
-                        let title = self.title.clone();
-                        self.push_response(format!("\x1b]l{}\x1b\\", title).as_bytes());
-                    }
+                    // Title reporting (CSI 20/21 t) is disabled for security
+                    // (matching Kitty/Alacritty/XTerm defaults): untrusted
+                    // terminal output could otherwise inject shell commands.
+                    20 | 21 => {}
+
                     22 => {
                         if ps <= 2 {
                             if self.title_stack.len() >= 32 {
@@ -480,8 +491,8 @@ impl Terminal {
                     23 => {
                         if ps <= 2 {
                             if let Some((icon, title)) = self.title_stack.pop() {
-                                let kind = self.title_stack_kinds.pop().unwrap_or(0);
-                                match kind {
+                                let _ = self.title_stack_kinds.pop();
+                                match ps {
                                     0 => {
                                         self.icon_title = icon;
                                         self.title = title;
@@ -911,6 +922,7 @@ impl Terminal {
             5 => on(self.reverse_video),
             6 => on(self.active_screen().origin_mode),
             45 => on(self.reverse_wraparound),
+            66 => on(self.app_keypad),
             67 => on(self.backarrow_bs),
             69 => on(self.slrm_enabled),
             7 => on(self.auto_wrap),
@@ -977,6 +989,7 @@ impl Terminal {
             }
             7 => self.auto_wrap = on,
             45 => self.reverse_wraparound = on,
+            66 => self.app_keypad = on,
             67 => self.backarrow_bs = on,
             69 => {
                 self.slrm_enabled = on;
@@ -1010,36 +1023,37 @@ impl Terminal {
             }
             1004 => self.focus_reporting = on,
             1005 => {
-                self.sgr_pixel_mouse = false;
-                self.mouse_encoding = if on {
-                    MouseEncoding::Utf8
-                } else {
-                    MouseEncoding::X10
+                if on {
+                    self.sgr_pixel_mouse = false;
+                    self.mouse_encoding = MouseEncoding::Utf8;
+                } else if self.mouse_encoding == MouseEncoding::Utf8 {
+                    self.mouse_encoding = MouseEncoding::X10;
                 }
             }
             1006 => {
-                self.sgr_pixel_mouse = false;
-                self.mouse_encoding = if on {
-                    MouseEncoding::Sgr
-                } else {
-                    MouseEncoding::X10
+                if on {
+                    self.sgr_pixel_mouse = false;
+                    self.mouse_encoding = MouseEncoding::Sgr;
+                } else if self.mouse_encoding == MouseEncoding::Sgr {
+                    self.mouse_encoding = MouseEncoding::X10;
                 }
             }
             1007 => self.alternate_scroll = on,
             1015 => {
-                self.sgr_pixel_mouse = false;
-                self.mouse_encoding = if on {
-                    MouseEncoding::Urxvt
-                } else {
-                    MouseEncoding::X10
+                if on {
+                    self.sgr_pixel_mouse = false;
+                    self.mouse_encoding = MouseEncoding::Urxvt;
+                } else if self.mouse_encoding == MouseEncoding::Urxvt {
+                    self.mouse_encoding = MouseEncoding::X10;
                 }
             }
             1016 => {
-                self.sgr_pixel_mouse = on;
-                self.mouse_encoding = if on {
-                    MouseEncoding::SgrPixel
-                } else {
-                    MouseEncoding::X10
+                if on {
+                    self.sgr_pixel_mouse = true;
+                    self.mouse_encoding = MouseEncoding::SgrPixel;
+                } else if self.mouse_encoding == MouseEncoding::SgrPixel {
+                    self.sgr_pixel_mouse = false;
+                    self.mouse_encoding = MouseEncoding::X10;
                 }
             }
             1036 => self.meta_sends_escape = on,
@@ -1237,8 +1251,10 @@ pub(crate) fn apply_dec_attr(attrs: &mut crate::color::Attrs, code: u16, sub: u1
 pub(crate) fn push_sgr_color(parts: &mut Vec<String>, color: Color, fg_base: u16, ext: u16) {
     match color {
         Color::Default => {}
-        Color::Indexed(n) if n < 8 => parts.push((fg_base + n as u16).to_string()),
-        Color::Indexed(n) if n < 16 => {
+        Color::Indexed(n) if ext != 58 && n < 8 => {
+            parts.push((fg_base + n as u16).to_string())
+        }
+        Color::Indexed(n) if ext != 58 && n < 16 => {
             parts.push((fg_base + 52 + (n - 8) as u16).to_string())
         }
         Color::Indexed(n) => {

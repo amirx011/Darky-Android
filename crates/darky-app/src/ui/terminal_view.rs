@@ -1,6 +1,7 @@
 use super::*;
 use darky_render::ShapeTag;
 use std::cell::Cell;
+use unicode_width::UnicodeWidthStr;
 
 #[inline]
 fn mix_style(mut hash: u64, value: u64) -> u64 {
@@ -9,7 +10,7 @@ fn mix_style(mut hash: u64, value: u64) -> u64 {
     hash.rotate_left(13)
 }
 
-fn terminal_base_style_generation(
+pub(crate) fn terminal_base_style_generation(
     term: &Terminal,
     sel: Option<Selection>,
     sel_bg: darky_term::Rgb,
@@ -21,6 +22,7 @@ fn terminal_base_style_generation(
 ) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     h = mix_style(h, term.palette_generation());
+    h = mix_style(h, term.alt_active() as u64);
     h = mix_style(h, font_generation);
     h = mix_style(h, rgb_bits(sel_bg));
     h = mix_style(h, rgb_bits(sel_fg));
@@ -146,13 +148,8 @@ impl<'a> FrameBuilder<'a> {
         let sel = selection;
         let scroll = term.scroll_offset;
         let term_cursor = term.cursor_position();
-        let preedit_chars = if focused {
-            self.ui.preedit.chars().count()
-        } else {
-            0
-        };
-        let preedit_cols = if preedit_chars > 0 {
-            preedit_chars.min(cols.saturating_sub(term_cursor.0).max(1))
+        let preedit_cols = if focused {
+            preedit_columns(&self.ui.preedit, term_cursor.0, cols)
         } else {
             0
         };
@@ -388,7 +385,7 @@ impl<'a> FrameBuilder<'a> {
                          clip: Rect,
                          cell_h: f32| {
             let Some(run) = run.take() else { return };
-            if run.text.is_empty() {
+            if run.spans.iter().all(|span| span.text.is_empty()) {
                 return;
             }
             let x = ox + run.start as f32 * advance;
@@ -417,12 +414,7 @@ impl<'a> FrameBuilder<'a> {
                 font_size: font_px,
                 line_height,
                 family: FontFamily::Mono,
-                spans: vec![TextSpan {
-                    text: run.text,
-                    color: run.color,
-                    bold: run.bold,
-                    italic: run.italic,
-                }],
+                spans: run.spans,
                 width: None,
                 clip: Some(clip_rect.tuple()),
                 shape_tag,
@@ -758,7 +750,9 @@ impl<'a> FrameBuilder<'a> {
                     if row_rtl_mask.get(col_i).copied().unwrap_or(false) {
                         if let Some(prev) = &mut run {
                             if prev.kind == RunKind::Rtl {
-                                prev.text.push(' ');
+                                if let Some(last) = prev.spans.last_mut() {
+                                    last.text.push(' ');
+                                }
                                 prev.end = col_i + span;
                                 continue;
                             }
@@ -843,9 +837,10 @@ impl<'a> FrameBuilder<'a> {
                     Some(prev) => {
                         kind != RunKind::Cell
                             && prev.kind == kind
-                            && prev.color == text_color
-                            && prev.bold == bold
-                            && prev.italic == italic
+                            && (kind == RunKind::Rtl
+                                || (prev.spans[0].color == text_color
+                                    && prev.spans[0].bold == bold
+                                    && prev.spans[0].italic == italic))
                     }
                     None => false,
                 };
@@ -866,14 +861,36 @@ impl<'a> FrameBuilder<'a> {
                         start: col_i,
                         end: col_i + span,
                         kind,
-                        text: glyph,
-                        color: text_color,
-                        bold,
-                        italic,
+                        spans: vec![TextSpan {
+                            text: glyph,
+                            color: text_color,
+                            bold,
+                            italic,
+                        }],
                     });
                 } else if let Some(prev) = &mut run {
-                    prev.text.push_str(&glyph);
                     prev.end = col_i + span;
+                    if prev.kind == RunKind::Rtl {
+                        // Keep one shaping buffer for the whole contiguous
+                        // BiDi run; style/selection changes only split spans.
+                        if let Some(last) = prev.spans.last_mut() {
+                            if last.color == text_color
+                                && last.bold == bold
+                                && last.italic == italic
+                            {
+                                last.text.push_str(&glyph);
+                            } else {
+                                prev.spans.push(TextSpan {
+                                    text: glyph,
+                                    color: text_color,
+                                    bold,
+                                    italic,
+                                });
+                            }
+                        }
+                    } else {
+                        prev.spans[0].text.push_str(&glyph);
+                    }
                 }
             }
             flush_run(
@@ -1004,7 +1021,12 @@ pub(crate) fn draw_prompt_gutter(
     }
     let s = builder.s();
     let pill_w = (3.0 * s).max(1.0);
-    let gutter_x = term_rect.x + (pad - pill_w).max(0.0) * 0.5;
+    // The pills live entirely in the left padding. With zero (or too little)
+    // padding there is no room for them without covering terminal column 0.
+    if pad < pill_w {
+        return;
+    }
+    let gutter_x = term_rect.x + (pad - pill_w) * 0.5;
     // Leave a little extra vertical breathing room between consecutive pills.
     let pill_h = (cell_h - 5.5 * s).max(2.0);
     for (index, mark) in marks.iter().enumerate() {
@@ -1039,10 +1061,17 @@ pub(crate) struct TermRun {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) kind: RunKind,
-    pub(crate) text: String,
-    pub(crate) color: [f32; 4],
-    pub(crate) bold: bool,
-    pub(crate) italic: bool,
+    pub(crate) spans: Vec<TextSpan>,
+}
+
+/// Display columns reserved for the IME preedit string starting at
+/// `cursor_col`, clamped to the remaining row width.
+pub(crate) fn preedit_columns(preedit: &str, cursor_col: usize, cols: usize) -> usize {
+    if preedit.is_empty() {
+        return 0;
+    }
+    let avail = cols.saturating_sub(cursor_col).max(1);
+    UnicodeWidthStr::width(preedit).max(1).min(avail)
 }
 
 /// Arabic, Hebrew, Syriac, Thaana, NKo and the Arabic presentation forms.

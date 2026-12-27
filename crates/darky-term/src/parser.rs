@@ -51,7 +51,7 @@ impl Default for Parser {
     }
 }
 
-const MAX_OSC: usize = 1024 * 1024; // OSC 52 payloads
+const MAX_OSC: usize = 6 * 1024 * 1024; // OSC 52 / Kitty OSC 5522 payloads
 const MAX_DCS: usize = 8 * 1024 * 1024; // Sixel, DECRQSS and large DCS payloads
 const MAX_APC: usize = 8 * 1024 * 1024; // one kitty-graphics chunk
 const MAX_CSI_PARAMS: usize = 256;

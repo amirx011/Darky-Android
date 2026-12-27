@@ -158,10 +158,31 @@ impl App {
         }
     }
 
+    pub(crate) fn ensure_palette_selection_visible(&mut self) {
+        let visible = self.ui.palette_visible.max(1);
+        self.ui.palette_scroll = scroll_selection_into_view(
+            self.ui.palette_scroll,
+            self.palette_selected,
+            visible,
+            self.palette_filtered.len(),
+        );
+    }
+
+    pub(crate) fn ensure_list_selection_visible(&mut self) {
+        let visible = self.ui.list_visible.max(1);
+        self.ui.list_scroll = scroll_selection_into_view(
+            self.ui.list_scroll,
+            self.list_selected,
+            visible,
+            self.list_entries.len(),
+        );
+    }
+
     pub(crate) fn refresh_palette(&mut self) {
         if self.palette_rename {
             self.palette_filtered.clear();
             self.palette_selected = 0;
+            self.ui.palette_scroll = 0;
             return;
         }
         let needle = self.palette_query.to_lowercase();
@@ -187,6 +208,8 @@ impl App {
         } else {
             self.palette_selected = self.palette_selected.min(self.palette_filtered.len() - 1);
         }
+        self.ui.palette_scroll = 0;
+        self.ensure_palette_selection_visible();
     }
 
     pub(crate) fn open_palette(&mut self) {
@@ -205,6 +228,8 @@ impl App {
         self.list_selected = 0;
         self.palette_query.clear();
         self.palette_selected = 0;
+        self.ui.palette_scroll = 0;
+        self.ui.palette_visible = 0;
         self.refresh_palette();
         #[cfg(target_os = "android")]
         self.set_soft_keyboard(true);
@@ -215,6 +240,8 @@ impl App {
         self.palette_open = false;
         self.palette_rename = false;
         self.palette_query.clear();
+        self.ui.palette_scroll = 0;
+        self.ui.palette_visible = 0;
         #[cfg(target_os = "android")]
         self.set_soft_keyboard(false);
         self.request_redraw();
@@ -277,6 +304,7 @@ impl App {
                 let n = self.palette_filtered.len();
                 if n > 0 {
                     self.palette_selected = (self.palette_selected + n - 1) % n;
+                    self.ensure_palette_selection_visible();
                 }
                 self.request_redraw();
                 return;
@@ -285,6 +313,7 @@ impl App {
                 let n = self.palette_filtered.len();
                 if n > 0 {
                     self.palette_selected = (self.palette_selected + 1) % n;
+                    self.ensure_palette_selection_visible();
                 }
                 self.request_redraw();
                 return;
@@ -295,6 +324,7 @@ impl App {
             let n = self.palette_filtered.len();
             if n > 0 {
                 self.palette_selected = (self.palette_selected + 1) % n;
+                self.ensure_palette_selection_visible();
                 self.request_redraw();
             }
             return;
@@ -303,6 +333,7 @@ impl App {
             let n = self.palette_filtered.len();
             if n > 0 {
                 self.palette_selected = (self.palette_selected + n - 1) % n;
+                self.ensure_palette_selection_visible();
                 self.request_redraw();
             }
             return;
@@ -340,7 +371,7 @@ impl App {
             #[cfg(target_os = "android")]
             self.set_soft_keyboard(false);
         } else {
-            self.show_toast("No hints on screen", true);
+            self.show_toast(messages(self.lang).no_hints, true);
         }
         self.request_redraw();
     }
@@ -488,6 +519,8 @@ impl App {
         self.list_mode = Some(mode);
         self.list_query.clear();
         self.list_selected = 0;
+        self.ui.list_scroll = 0;
+        self.ui.list_visible = 0;
         self.refresh_list_entries();
         #[cfg(target_os = "android")]
         self.set_soft_keyboard(true);
@@ -502,6 +535,8 @@ impl App {
         self.list_query.clear();
         self.list_entries.clear();
         self.list_selected = 0;
+        self.ui.list_scroll = 0;
+        self.ui.list_visible = 0;
         #[cfg(target_os = "android")]
         self.set_soft_keyboard(false);
         self.request_redraw();
@@ -510,6 +545,7 @@ impl App {
     pub(crate) fn refresh_list_entries(&mut self) {
         let Some(mode) = self.list_mode else {
             self.list_entries.clear();
+            self.ui.list_scroll = 0;
             return;
         };
         let (data, ssh_config_hosts) = match mode {
@@ -523,6 +559,8 @@ impl App {
         } else {
             self.list_selected = self.list_selected.min(self.list_entries.len() - 1);
         }
+        self.ui.list_scroll = 0;
+        self.ensure_list_selection_visible();
     }
 
     pub(crate) fn handle_list_key(&mut self, event: &KeyEvent) {
@@ -565,12 +603,14 @@ impl App {
             Key::Named(NamedKey::ArrowUp) => {
                 let n = self.list_entries.len();
                 self.list_selected = list_selection_step(self.list_selected, n, -1);
+                self.ensure_list_selection_visible();
                 self.request_redraw();
                 return;
             }
             Key::Named(NamedKey::ArrowDown) => {
                 let n = self.list_entries.len();
                 self.list_selected = list_selection_step(self.list_selected, n, 1);
+                self.ensure_list_selection_visible();
                 self.request_redraw();
                 return;
             }
@@ -579,6 +619,7 @@ impl App {
                 if n > 0 {
                     self.list_selected = self.list_selected.saturating_sub(8);
                 }
+                self.ensure_list_selection_visible();
                 self.request_redraw();
                 return;
             }
@@ -587,16 +628,19 @@ impl App {
                 if n > 0 {
                     self.list_selected = (self.list_selected + 8).min(n - 1);
                 }
+                self.ensure_list_selection_visible();
                 self.request_redraw();
                 return;
             }
             Key::Named(NamedKey::Home) => {
                 self.list_selected = 0;
+                self.ensure_list_selection_visible();
                 self.request_redraw();
                 return;
             }
             Key::Named(NamedKey::End) => {
                 self.list_selected = self.list_entries.len().saturating_sub(1);
+                self.ensure_list_selection_visible();
                 self.request_redraw();
                 return;
             }
@@ -647,7 +691,10 @@ impl App {
         );
         let group = self.next_group_id;
         self.next_group_id += 1;
-        let mut profile = Profile::new(label);
+        // Keep the SSH host label as display-only tab title; profile_name
+        // stays empty so config updates (scrollback_lines, theme, etc.) still
+        // apply to this tab like any other non-profile pane.
+        let mut profile = Profile::new("");
         profile.command = Some(argv);
         let Some(index) =
             self.add_tab_at_profile(None, cols, rows, group, true, Some(&profile))
@@ -724,6 +771,7 @@ impl App {
     }
 
     pub(crate) fn export_active_scrollback(&mut self, format: ExportFormat) {
+        let msg = messages(self.lang);
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
@@ -754,17 +802,47 @@ impl App {
         };
         if let Some(parent) = path.parent() {
             if let Err(err) = std::fs::create_dir_all(parent) {
-                self.show_toast(format!("Export failed: {err}"), true);
+                self.show_toast(fmt_arg(msg.export_failed, &err.to_string()), true);
                 return;
             }
         }
         match std::fs::write(&path, text.as_bytes()) {
-            Ok(()) => self.show_toast(format!("Exported to {}", path.display()), false),
-            Err(err) => self.show_toast(format!("Export failed: {err}"), true),
+            Ok(()) => {
+                #[cfg(target_os = "android")]
+                {
+                    let scan_path = path.to_string_lossy();
+                    let _ = crate::android::media_scan(&scan_path);
+                }
+                let shown = if cfg!(target_os = "android") {
+                    darky_core::pty::host_to_guest(&path)
+                } else {
+                    path.display().to_string()
+                };
+                self.show_toast(fmt_arg(msg.exported_to, &shown), false)
+            }
+            Err(err) => self.show_toast(fmt_arg(msg.export_failed, &err.to_string()), true),
         }
     }
 
-    pub(crate) fn selection_extras_for(&self) -> Vec<(String, HitAction)> {
+    /// Refresh the cached selection-metadata actions only when the active
+    /// tab's selection key changes. `App::draw()` calls this every frame; the
+    /// full `selection_text_for()` scan (which can copy the entire scrollback
+    /// on Select All) must not run per frame.
+    pub(crate) fn refresh_selection_extras(&mut self) {
+        let key = self.tabs.get(self.active).and_then(|tab| {
+            tab.selection
+                .map(|selection| (tab.id, selection, self.lang))
+        });
+        if key == self.selection_extras_key {
+            return;
+        }
+        let extras = self.compute_selection_extras();
+        self.selection_extras = extras;
+        self.selection_extras_key = key;
+    }
+
+    fn compute_selection_extras(&self) -> Vec<(String, HitAction)> {
+        let msg = messages(self.lang);
         let mut extras = Vec::new();
         let Some(tab) = self.tabs.get(self.active) else {
             return extras;
@@ -789,20 +867,20 @@ impl App {
                 tab.terminal.hyperlinks.get(&id).cloned()
             });
         if let Some(url) = url {
-            extras.push(("Open URL".to_string(), HitAction::SelectionOpenUrl(url)));
+            extras.push((
+                msg.open_url.to_string(),
+                HitAction::SelectionOpenUrl(url),
+            ));
         }
         let marks = tab.terminal.shell_marks();
         if command_output_range(marks, start_row as i64).is_some()
             || command_output_range(marks, end_row as i64).is_some()
         {
-            extras.push((
-                "Select Output".to_string(),
-                HitAction::SelectionOutputBlock,
-            ));
+            extras.push((msg.select_output.to_string(), HitAction::SelectionOutputBlock));
         }
         #[cfg(target_os = "android")]
         if selected_text.as_deref().is_some_and(|text| !text.is_empty()) {
-            extras.push(("Share".to_string(), HitAction::SelectionShare));
+            extras.push((msg.share.to_string(), HitAction::SelectionShare));
         }
         extras
     }
@@ -848,7 +926,7 @@ impl App {
         };
         #[cfg(target_os = "android")]
         if crate::android::share_text(&text) {
-            self.show_toast("Shared selection", false);
+            self.show_toast(msg.shared_selection, false);
             return;
         }
         if self.clipboard_store(text) {

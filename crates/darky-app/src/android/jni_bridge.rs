@@ -12,6 +12,16 @@ pub(crate) fn with_activity_checked<R>(
 ) -> Option<jni::errors::Result<R>> {
     let guard = APP.read().ok()?;
     let app = guard.as_ref()?;
+    with_activity_ref_checked(app, f)
+}
+
+/// Like [`with_activity_checked`], but targets the Activity owned by `app`
+/// instead of the globally registered one. Used during recreation, when the
+/// global slot may not hold the freshly created Activity yet.
+pub(crate) fn with_activity_ref_checked<R>(
+    app: &AndroidApp,
+    f: impl FnOnce(&mut jni::Env<'_>, &JObject<'_>) -> jni::errors::Result<R>,
+) -> Option<jni::errors::Result<R>> {
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr() as jni::sys::jobject;
     let result = vm.attach_current_thread(|env| -> jni::errors::Result<R> {
@@ -121,19 +131,16 @@ pub(crate) fn android_timezone() -> Option<String> {
 /// falling back to winit's Android input method when JNI is unavailable.
 pub fn show_soft_keyboard() {
     let java_result = with_activity_checked(|env, activity| {
-        let shown = env
-            .call_method(
-                activity,
-                jni_str!("showIme"),
-                jni_sig!("()Z"),
-                &[],
-            )?
-            .z()?;
-        Ok(shown)
+        env.call_method(
+            activity,
+            jni_str!("showIme"),
+            jni_sig!("()V"),
+            &[],
+        )?;
+        Ok(())
     });
     match java_result {
-        Some(Ok(true)) => return,
-        Some(Ok(false)) => log::debug!("DarkyActivity.showIme() returned false; using winit fallback"),
+        Some(Ok(())) => return,
         Some(Err(err)) => log::warn!("DarkyActivity.showIme() failed: {err:?}"),
         None => {}
     }
@@ -179,6 +186,22 @@ pub fn set_immersive(enabled: bool) {
         Some(Ok(())) => {}
         Some(Err(err)) => log::warn!("could not toggle Android immersive mode: {err:?}"),
         None => log::warn!("could not toggle Android immersive mode: Activity unavailable"),
+    }
+}
+
+/// Toggle light/dark system-bar icon appearance to match the resolved theme.
+pub fn set_system_bars_light(light: bool) {
+    let result = with_activity_checked(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("setSystemBarsLight"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(light)],
+        )?;
+        Ok(())
+    });
+    if let Some(Err(err)) = result {
+        log::debug!("DarkyActivity.setSystemBarsLight() failed: {err:?}");
     }
 }
 
@@ -628,22 +651,16 @@ pub fn move_task_to_back() {
 pub fn clipboard_store(text: &str) -> bool {
     let result = with_activity_checked(|env, activity| {
         let value = env.new_string(text)?;
-        let stored = env
-            .call_method(
-                activity,
-                jni_str!("clipboardStoreText"),
-                jni_sig!("(Ljava/lang/String;)Z"),
-                &[JValue::Object(value.as_ref())],
-            )?
-            .z()?;
-        Ok(stored)
+        env.call_method(
+            activity,
+            jni_str!("clipboardStoreText"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(value.as_ref())],
+        )?;
+        Ok(())
     });
     match result {
-        Some(Ok(true)) => true,
-        Some(Ok(false)) => {
-            log::warn!("could not write Android clipboard");
-            false
-        }
+        Some(Ok(())) => true,
         Some(Err(err)) => {
             log::warn!("could not write Android clipboard: {err:?}");
             false

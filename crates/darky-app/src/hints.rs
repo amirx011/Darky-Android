@@ -55,18 +55,22 @@ pub const LABEL_ALPHABET: &[char] = &[
 ];
 
 pub fn hint_labels(count: usize) -> Vec<String> {
+    let base = LABEL_ALPHABET.len();
+    let mut width = 1usize;
+    let mut capacity = base;
+    while capacity < count {
+        capacity = capacity.saturating_mul(base);
+        width += 1;
+    }
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
-        let mut label = String::new();
+        let mut digits = vec![' '; width];
         let mut n = index;
-        loop {
-            label.insert(0, LABEL_ALPHABET[n % LABEL_ALPHABET.len()]);
-            if n < LABEL_ALPHABET.len() {
-                break;
-            }
-            n /= LABEL_ALPHABET.len();
+        for slot in digits.iter_mut().rev() {
+            *slot = LABEL_ALPHABET[n % base];
+            n /= base;
         }
-        out.push(label);
+        out.push(digits.into_iter().collect());
     }
     out
 }
@@ -96,11 +100,55 @@ fn ipv4_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap())
 }
 
-fn ipv6_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\b").unwrap()
-    })
+/// Locate standalone IPv6 literals, validated by the standard parser so values
+/// like `::1` and `fe80::` match while times such as `12:34:56` do not.
+fn find_ipv6_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let is_candidate = |b: u8| b.is_ascii_hexdigit() || b == b':' || b == b'.';
+    let boundary_ok = |start: usize, end: usize| {
+        if text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+        {
+            return false;
+        }
+        let mut after = text[end..].chars();
+        match after.next() {
+            Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == ':' => return false,
+            Some('.') if after.next().is_some_and(|n| n.is_ascii_alphanumeric() || n == '_' || n == ':') => {
+                return false
+            }
+            _ => {}
+        }
+        true
+    };
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i;
+        while end < bytes.len() && is_candidate(bytes[end]) {
+            end += 1;
+        }
+        let mut trimmed_end = end;
+        while trimmed_end > start && bytes[trimmed_end - 1] == b'.' {
+            trimmed_end -= 1;
+        }
+        let candidate = &text[start..trimmed_end];
+        if candidate.contains(':')
+            && candidate.parse::<std::net::Ipv6Addr>().is_ok()
+            && boundary_ok(start, trimmed_end)
+        {
+            spans.push((start, trimmed_end));
+        }
+        i = end;
+    }
+    spans
 }
 
 fn trim_url_span(text: &str, start: usize, mut end: usize) -> usize {
@@ -207,12 +255,15 @@ pub fn scan_viewport(term: &Terminal) -> Vec<HintMatch> {
     let mut found: Vec<HintMatch> = Vec::new();
     let lines = collect_logical_lines(term);
 
-    // OSC 8 hyperlinks: contiguous cells sharing a link id on one physical row.
+    // OSC 8 hyperlinks: contiguous cells sharing a link id, merged across
+    // soft-wrapped rows so a wrapped link stays one hint.
     let scroll = term.scroll_offset;
+    let mut last_segment_on_row: Option<(usize, u32)> = None;
     for row in 0..term.rows {
         let Some(line) = term.view_line(row, scroll) else {
             break;
         };
+        let mut segments: Vec<(usize, usize, u32, String)> = Vec::new();
         let mut col = 0usize;
         while col < line.cells.len() {
             if line.cells[col].is_spacer() {
@@ -228,20 +279,44 @@ pub fn scan_viewport(term: &Terminal) -> Vec<HintMatch> {
                 col += 1;
             }
             if let Some(uri) = term.hyperlinks.get(&id) {
-                let abs = term.absolute_row(row);
-                found.push(HintMatch {
-                    label: String::new(),
-                    kind: HintKind::Hyperlink,
-                    start_row: row,
-                    start_col: start,
-                    end_row: row,
-                    end_col: col,
-                    abs_start: abs,
-                    abs_end: abs,
-                    value: uri.clone(),
-                });
+                segments.push((start, col, id, uri.clone()));
             }
         }
+        let next_last = segments.last().map(|(_, _, id, _)| (row, *id));
+        for (index, (start, end, id, uri)) in segments.into_iter().enumerate() {
+            let abs = term.absolute_row(row);
+            let continues = index == 0
+                && start == 0
+                && last_segment_on_row.is_some_and(|(prev_row, prev_id)| {
+                    prev_row + 1 == row
+                        && prev_id == id
+                        && term
+                            .view_line(prev_row, scroll)
+                            .is_some_and(|prev| prev.wrapped)
+                });
+            if continues {
+                if let Some(hint) = found.last_mut() {
+                    if hint.kind == HintKind::Hyperlink {
+                        hint.end_row = row;
+                        hint.end_col = end;
+                        hint.abs_end = abs;
+                        continue;
+                    }
+                }
+            }
+            found.push(HintMatch {
+                label: String::new(),
+                kind: HintKind::Hyperlink,
+                start_row: row,
+                start_col: start,
+                end_row: row,
+                end_col: end,
+                abs_start: abs,
+                abs_end: abs,
+                value: uri,
+            });
+        }
+        last_segment_on_row = next_last;
     }
 
     for logical in &lines {
@@ -266,11 +341,8 @@ pub fn scan_viewport(term: &Terminal) -> Vec<HintMatch> {
                 special.push((m.start(), m.end(), HintKind::Ipv4, m.as_str().to_string()));
             }
         }
-        for m in ipv6_regex().find_iter(text) {
-            if m.as_str().matches(':').count() >= 2 && m.as_str().chars().any(|c| c.is_ascii_hexdigit())
-            {
-                special.push((m.start(), m.end(), HintKind::Ipv6, m.as_str().to_string()));
-            }
+        for (start, end) in find_ipv6_spans(text) {
+            special.push((start, end, HintKind::Ipv6, text[start..end].to_string()));
         }
         for caps in path_regex().captures_iter(text) {
             let Some(m) = caps.get(1) else { continue };
@@ -349,13 +421,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn labels_follow_home_row_then_two_char_combinations() {
+    fn labels_are_prefix_free_at_every_alphabet_size() {
+        let singles = hint_labels(30);
+        assert_eq!(&singles[..4], &["a", "s", "d", "f"]);
+        assert_eq!(singles[29], "/");
+
         let labels = hint_labels(32);
-        assert_eq!(&labels[..4], &["a", "s", "d", "f"]);
-        assert_eq!(labels[29], "/");
+        assert_eq!(labels[0], "aa");
+        assert_eq!(labels[29], "a/");
         assert_eq!(labels[30], "sa");
         assert_eq!(labels[31], "ss");
-        assert!(labels.iter().all(|label| label.len() >= 1));
+        for count in [30, 31, 32, 900, 901] {
+            let labels = hint_labels(count);
+            assert_eq!(labels.len(), count);
+            for (i, label) in labels.iter().enumerate() {
+                assert!(
+                    labels
+                        .iter()
+                        .enumerate()
+                        .all(|(j, other)| i == j || !other.starts_with(label.as_str())),
+                    "label {label:?} prefixes another in {count}-label set"
+                );
+            }
+        }
     }
 
     #[test]
@@ -401,6 +489,39 @@ mod tests {
             head: (link.abs_end, 9),
             mode: crate::SelectionMode::Linear,
         });
+    }
+
+    #[test]
+    fn ipv6_hints_validate_literals_and_reject_times() {
+        let mut term = Terminal::new(80, 4, 100);
+        term.feed(
+            b"loopback ::1 link-local fe80:: and 2001:db8::1\r\n\
+              clock 12:34:56 word foo::bar\r\n",
+        );
+        let hints = scan_viewport(&term);
+        let values: Vec<_> = hints
+            .iter()
+            .filter(|h| h.kind == HintKind::Ipv6)
+            .map(|h| h.value.as_str())
+            .collect();
+        assert_eq!(values, vec!["::1", "fe80::", "2001:db8::1"]);
+    }
+
+    #[test]
+    fn wrapped_osc8_hyperlink_merges_into_one_hint() {
+        let mut term = Terminal::new(8, 4, 100);
+        term.feed(b"\x1b]8;;https://kitty.dev/wrapped\x1b\\clickhere\x1b]8;;\x1b\\\r\n");
+        let hints = scan_viewport(&term);
+        let links: Vec<_> = hints
+            .iter()
+            .filter(|h| h.kind == HintKind::Hyperlink)
+            .collect();
+        assert_eq!(links.len(), 1);
+        let link = links[0];
+        assert_eq!(link.value, "https://kitty.dev/wrapped");
+        assert_eq!((link.start_row, link.start_col), (0, 0));
+        assert_eq!((link.end_row, link.end_col), (1, 1));
+        assert_eq!(link.selection().head, (link.abs_end, 0));
     }
 
     #[test]

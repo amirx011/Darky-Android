@@ -141,6 +141,15 @@ final class DarkyNotifications {
         postMessage(context, title, body, null, 1);
     }
 
+    /**
+     * Ask the user to open Darky after boot. Android 10+ blocks background
+     * activity launches from BOOT_COMPLETED receivers, so a user-tappable
+     * notification is the reliable path on modern releases.
+     */
+    static void postBootNotification(Context context) {
+        postMessage(context, "Darky", "Tap to open Darky", null, 1);
+    }
+
     static void postMessage(
             Context context,
             String title,

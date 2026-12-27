@@ -24,7 +24,7 @@ impl Terminal {
                 match input.code {
                     KITTY_KEY_ENTER => return b"\r".to_vec(),
                     KITTY_KEY_TAB => return b"\t".to_vec(),
-                    KITTY_KEY_BACKSPACE => return vec![0x7f],
+                    KITTY_KEY_BACKSPACE => return vec![self.backspace_byte()],
                     _ => {}
                 }
             }
@@ -35,20 +35,47 @@ impl Terminal {
                 return seq;
             }
         }
-        if let Some(text) = &input.text {
-            if !text.is_empty() && !(input.mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT) != 0) {
-                return text.as_bytes().to_vec();
-            }
-        }
+
+        let alt = input.mods & KITTY_MOD_ALT != 0;
+        let ctrl = input.mods & KITTY_MOD_CTRL != 0;
+        let meta = input.mods
+            & (KITTY_MOD_SUPER | KITTY_MOD_META | KITTY_MOD_HYPER)
+            != 0;
+        let meta_escape = (alt && self.alt_sends_escape)
+            || (meta && self.meta_sends_escape);
+
         // Legacy encoding.
         let code = input.code;
+        if input.keypad || is_numpad_keycode(code) {
+            if let Some(seq) = self.encode_keypad_legacy(input) {
+                return seq;
+            }
+        }
+        if code == KITTY_KEY_BACKSPACE && !ctrl {
+            let mut out = Vec::new();
+            if meta_escape {
+                out.push(0x1b);
+            }
+            out.push(self.backspace_byte());
+            return out;
+        }
         if let Some(seq) = legacy_special(code, self.app_cursor_keys, input.mods) {
             return seq;
         }
+        if let Some(text) = input.text.as_ref().filter(|text| !text.is_empty()) {
+            if !ctrl {
+                let mut out = Vec::new();
+                if meta_escape {
+                    out.push(0x1b);
+                }
+                out.extend_from_slice(text.as_bytes());
+                return out;
+            }
+        }
         if let Some(ch) = input.text.as_ref().and_then(|t| t.chars().next()) {
-            if input.mods & KITTY_MOD_CTRL != 0 {
+            if ctrl {
                 if let Some(byte) = ctrl_byte(ch) {
-                    return if input.mods & KITTY_MOD_ALT != 0 {
+                    return if meta_escape {
                         vec![0x1b, byte]
                     } else {
                         vec![byte]
@@ -56,7 +83,7 @@ impl Terminal {
                 }
             }
             let mut out = Vec::new();
-            if input.mods & KITTY_MOD_ALT != 0 {
+            if meta_escape {
                 out.push(0x1b);
             }
             let mut buf = [0u8; 4];
@@ -69,11 +96,148 @@ impl Terminal {
                 return ch.encode_utf8(&mut buf).as_bytes().to_vec();
             }
         }
-        if input.mods & KITTY_MOD_ALT != 0 {
-            vec![0x1b]
-        } else {
-            Vec::new()
+        Vec::new()
+    }
+
+    fn backspace_byte(&self) -> u8 {
+        if self.backarrow_bs { 0x08 } else { 0x7f }
+    }
+
+    /// Encode a numpad key in legacy/DEC keypad mode. Returns `None` when the
+    /// key is not identifiable as a keypad key or needs normal encoding.
+    fn encode_keypad_legacy(&self, input: &KeyInput) -> Option<Vec<u8>> {
+        let key = keypad_key(input)?;
+        if self.app_keypad {
+            let final_byte = match key {
+                KeypadKey::Digit(0) => b'p',
+                KeypadKey::Digit(1) => b'q',
+                KeypadKey::Digit(2) => b'r',
+                KeypadKey::Digit(3) => b's',
+                KeypadKey::Digit(4) => b't',
+                KeypadKey::Digit(5) => b'u',
+                KeypadKey::Digit(6) => b'v',
+                KeypadKey::Digit(7) => b'w',
+                KeypadKey::Digit(8) => b'x',
+                KeypadKey::Digit(9) => b'y',
+                KeypadKey::Decimal => b'n',
+                KeypadKey::Divide => b'o',
+                KeypadKey::Multiply => b'j',
+                KeypadKey::Subtract => b'm',
+                KeypadKey::Add => b'k',
+                KeypadKey::Enter => b'M',
+                KeypadKey::Equal => b'X',
+                KeypadKey::Comma => b'l',
+                KeypadKey::Digit(_) => unreachable!(),
+            };
+            if input.mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT | KITTY_MOD_SUPER | KITTY_MOD_META) == 0 {
+                return Some(vec![0x1b, b'O', final_byte]);
+            }
         }
+        if input.text.is_some() {
+            return None;
+        }
+        let text: Option<&[u8]> = match key {
+            KeypadKey::Digit(0) => Some(b"0"),
+            KeypadKey::Digit(1) => Some(b"1"),
+            KeypadKey::Digit(2) => Some(b"2"),
+            KeypadKey::Digit(3) => Some(b"3"),
+            KeypadKey::Digit(4) => Some(b"4"),
+            KeypadKey::Digit(5) => Some(b"5"),
+            KeypadKey::Digit(6) => Some(b"6"),
+            KeypadKey::Digit(7) => Some(b"7"),
+            KeypadKey::Digit(8) => Some(b"8"),
+            KeypadKey::Digit(9) => Some(b"9"),
+            KeypadKey::Decimal => Some(b"."),
+            KeypadKey::Divide => Some(b"/"),
+            KeypadKey::Multiply => Some(b"*"),
+            KeypadKey::Subtract => Some(b"-"),
+            KeypadKey::Add => Some(b"+"),
+            KeypadKey::Enter => Some(b"\r"),
+            KeypadKey::Equal => Some(b"="),
+            KeypadKey::Comma => Some(b","),
+            KeypadKey::Digit(_) => None,
+        };
+        let bytes = text?;
+        let mut out = Vec::new();
+        let alt = input.mods & KITTY_MOD_ALT != 0;
+        let meta = input.mods
+            & (KITTY_MOD_SUPER | KITTY_MOD_META | KITTY_MOD_HYPER)
+            != 0;
+        if (alt && self.alt_sends_escape) || (meta && self.meta_sends_escape) {
+            out.push(0x1b);
+        }
+        out.extend_from_slice(bytes);
+        Some(out)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeypadKey {
+    Digit(u8),
+    Decimal,
+    Divide,
+    Multiply,
+    Subtract,
+    Add,
+    Enter,
+    Equal,
+    Comma,
+}
+
+fn is_numpad_keycode(code: u32) -> bool {
+    (57399..=57416).contains(&code)
+}
+
+fn keypad_key(input: &KeyInput) -> Option<KeypadKey> {
+    let code = input.code;
+    let from_code = match code {
+        57399 => Some(KeypadKey::Digit(0)),
+        57400 => Some(KeypadKey::Digit(1)),
+        57401 => Some(KeypadKey::Digit(2)),
+        57402 => Some(KeypadKey::Digit(3)),
+        57403 => Some(KeypadKey::Digit(4)),
+        57404 => Some(KeypadKey::Digit(5)),
+        57405 => Some(KeypadKey::Digit(6)),
+        57406 => Some(KeypadKey::Digit(7)),
+        57407 => Some(KeypadKey::Digit(8)),
+        57408 => Some(KeypadKey::Digit(9)),
+        57409 => Some(KeypadKey::Decimal),
+        57410 => Some(KeypadKey::Divide),
+        57411 => Some(KeypadKey::Multiply),
+        57412 => Some(KeypadKey::Subtract),
+        57413 => Some(KeypadKey::Add),
+        57414 => Some(KeypadKey::Enter),
+        57415 => Some(KeypadKey::Equal),
+        57416 => Some(KeypadKey::Comma),
+        48..=57 if input.keypad => Some(KeypadKey::Digit((code - 48) as u8)),
+        46 if input.keypad => Some(KeypadKey::Decimal),
+        47 if input.keypad => Some(KeypadKey::Divide),
+        42 if input.keypad => Some(KeypadKey::Multiply),
+        45 if input.keypad => Some(KeypadKey::Subtract),
+        43 if input.keypad => Some(KeypadKey::Add),
+        KITTY_KEY_ENTER if input.keypad => Some(KeypadKey::Enter),
+        61 if input.keypad => Some(KeypadKey::Equal),
+        44 if input.keypad => Some(KeypadKey::Comma),
+        _ => None,
+    };
+    if from_code.is_some() {
+        return from_code;
+    }
+    let ch = input
+        .text
+        .as_ref()
+        .and_then(|text| text.chars().next())?;
+    match ch {
+        '0'..='9' => Some(KeypadKey::Digit((ch as u32 - '0' as u32) as u8)),
+        '.' => Some(KeypadKey::Decimal),
+        '/' => Some(KeypadKey::Divide),
+        '*' => Some(KeypadKey::Multiply),
+        '-' => Some(KeypadKey::Subtract),
+        '+' => Some(KeypadKey::Add),
+        '\r' | '\n' => Some(KeypadKey::Enter),
+        '=' => Some(KeypadKey::Equal),
+        ',' => Some(KeypadKey::Comma),
+        _ => None,
     }
 }
 
@@ -94,7 +258,7 @@ pub(crate) fn is_special_key(code: u32) -> bool {
             | KITTY_KEY_PAGE_DOWN
             | KITTY_KEY_HOME
             | KITTY_KEY_END
-    ) || (57364..=57375).contains(&code)
+    ) || (57358..=57453).contains(&code)
 }
 
 pub(crate) enum KittyFunctional {
@@ -114,6 +278,7 @@ pub(crate) fn kitty_functional_key(code: u32) -> Option<KittyFunctional> {
         KITTY_KEY_END => Final(b'F', 1),
         KITTY_KEY_F1 => Final(b'P', 1),
         KITTY_KEY_F2 => Final(b'Q', 1),
+        KITTY_KEY_F3 => Tilde(13),
         KITTY_KEY_F4 => Final(b'S', 1),
         KITTY_KEY_INSERT => Tilde(2),
         KITTY_KEY_DELETE => Tilde(3),
@@ -145,21 +310,6 @@ pub(crate) fn encode_kitty_key(input: &KeyInput, flags: u8) -> Vec<u8> {
         }
         field
     };
-
-    // F3 is special-cased so its unmodified press is not confused with a
-    // cursor position report (`CSI row ; col R`).
-    if input.code == KITTY_KEY_F3 {
-        if !needs_mods {
-            return b"\x1b[13~".to_vec();
-        }
-        let mut seq = String::from("\x1b[1");
-        if needs_mods {
-            seq.push(';');
-            seq.push_str(&modifier_field());
-        }
-        seq.push('R');
-        return seq.into_bytes();
-    }
 
     if let Some(functional) = kitty_functional_key(input.code) {
         return match functional {
@@ -301,7 +451,12 @@ pub(crate) fn legacy_special(code: u32, app_cursor: bool, mods: u8) -> Option<Ve
             format!("\x1b[{number};{modifier}~").into_bytes()
         });
     }
-    // SS3-style keys: F1..F4 and cursor/home/end in application mode.
+    // F3 uses the tilde form so modified presses (e.g. Shift+F3) cannot
+    // collide with a cursor position report (`CSI row ; col R`).
+    if code == KITTY_KEY_F3 && mods != 0 {
+        return Some(format!("\x1b[13;{modifier}~").into_bytes());
+    }
+    // SS3-style keys: F1..F4, cursor/home/end, and keypad commands.
     let final_byte = match code {
         57364 => b'P',
         57365 => b'Q',
@@ -313,7 +468,20 @@ pub(crate) fn legacy_special(code: u32, app_cursor: bool, mods: u8) -> Option<Ve
         KITTY_KEY_LEFT => b'D',
         KITTY_KEY_HOME => b'H',
         KITTY_KEY_END => b'F',
-        _ => return None,
+        _ => {
+            if is_special_key(code)
+                && !matches!(
+                    code,
+                    KITTY_KEY_ESCAPE | KITTY_KEY_ENTER | KITTY_KEY_TAB | KITTY_KEY_BACKSPACE
+                )
+            {
+                // Functional keys such as locks, media keys, F13-F35 and
+                // standalone modifiers have no legacy escape sequence; never
+                // fall through to char::from_u32() and emit raw PUA bytes.
+                return Some(Vec::new());
+            }
+            return None;
+        }
     };
     let is_function_key = (57364..=57367).contains(&code);
     if mods != 0 {

@@ -1,9 +1,52 @@
 use crate::*;
 
+/// Resolve a configured background image path to a host filesystem path.
+/// Android configs use guest paths (`/sdcard/...`, `/root/...`, `~/...`),
+/// while desktop configs may also use `~/...` relative to the host home.
+pub(crate) fn resolve_background_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if cfg!(target_os = "android") {
+        let guest = crate::helper_proto::expand_guest_path(trimmed);
+        darky_core::pty::guest_to_host(&guest)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        expand_tilde_path(trimmed, home.as_deref())
+    }
+}
+
+fn expand_tilde_path(raw: &str, home: Option<&std::path::Path>) -> String {
+    let Some(home) = home else {
+        return raw.to_string();
+    };
+    if raw == "~" {
+        return home.to_string_lossy().into_owned();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    raw.to_string()
+}
+
 impl App {
     pub(crate) fn request_redraw(&self) {
         if let Some(window) = &self.window {
             window.request_redraw();
+        }
+    }
+
+    pub(crate) fn background_suspended(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.suspended_background
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            false
         }
     }
 
@@ -47,6 +90,7 @@ impl App {
         };
         self.config = Config::from_json(&raw, &self.presets);
         self.apply_config();
+        self.set_lang(detect_lang());
         true
     }
 
@@ -115,7 +159,7 @@ impl App {
     /// Reload the PNG background when `backgroundImage` changes. Rendering
     /// lives in the renderer; this only keeps one decoded frame per path.
     pub(crate) fn sync_background(&mut self) {
-        let desired = self.config.background_image.trim().to_string();
+        let desired = resolve_background_path(&self.config.background_image);
         if desired == self.background_path {
             return;
         }
@@ -160,6 +204,8 @@ impl App {
         )
         .cloned();
         if let Some(theme) = theme {
+            #[cfg(target_os = "android")]
+            crate::android::set_system_bars_light(theme.light);
             let fg = theme_rgb(&theme.foreground);
             let bg = theme_rgb(&theme.background);
             let cursor = theme_rgb(&theme.cursor);
@@ -184,6 +230,25 @@ impl App {
         }
         self.sync_background();
         self.request_redraw();
+    }
+
+    pub(crate) fn set_lang(&mut self, lang: Lang) {
+        if lang == self.lang {
+            return;
+        }
+        self.lang = lang;
+        self.selection_extras_key = None;
+        if self.palette_open {
+            self.refresh_palette();
+        }
+        self.request_redraw();
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn refresh_lang_from_system(&mut self) {
+        if let Some(locale) = crate::android::take_locale_change() {
+            self.set_lang(crate::i18n::lang_from_locale(&locale));
+        }
     }
 
     pub(crate) fn update_system_light(&mut self, system_light: Option<bool>) {
@@ -215,5 +280,32 @@ impl App {
             self.window_icon_sources
                 .images(fg, bg, self.window_icon_generation),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn background_paths_expand_tilde_and_trim() {
+        let home = Path::new("/tmp/darky-home");
+        assert_eq!(
+            expand_tilde_path("~/Pictures/wall.png", Some(home)),
+            "/tmp/darky-home/Pictures/wall.png"
+        );
+        assert_eq!(expand_tilde_path("~", Some(home)), "/tmp/darky-home");
+        assert_eq!(
+            expand_tilde_path("/sdcard/wall.png", Some(home)),
+            "/sdcard/wall.png"
+        );
+        assert_eq!(
+            expand_tilde_path("~other/wall.png", Some(home)),
+            "~other/wall.png"
+        );
+        assert_eq!(expand_tilde_path("~/wall.png", None), "~/wall.png");
+        assert_eq!(resolve_background_path("   "), "");
+        assert_eq!(resolve_background_path(" /tmp/wall.png "), "/tmp/wall.png");
     }
 }

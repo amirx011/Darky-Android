@@ -100,10 +100,43 @@ pub fn load_keybar_layout() -> KeybarLayout {
     }
 }
 
+/// Join physical lines ending in an unescaped `\` into logical properties
+/// lines, matching Java `.properties` continuation behaviour. Leading
+/// whitespace on continuation lines is ignored.
+fn property_lines(text: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut pending: Option<String> = None;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim_start();
+        if pending.is_none() && (trimmed.starts_with('#') || trimmed.starts_with(';')) {
+            logical.push(raw_line.to_string());
+            continue;
+        }
+        let mut line = match pending.take() {
+            Some(mut continued) => {
+                continued.push_str(trimmed);
+                continued
+            }
+            None => raw_line.to_string(),
+        };
+        let trailing_backslashes = line.chars().rev().take_while(|&c| c == '\\').count();
+        if trailing_backslashes % 2 == 1 {
+            line.pop();
+            pending = Some(line);
+        } else {
+            logical.push(line);
+        }
+    }
+    if let Some(line) = pending {
+        logical.push(line);
+    }
+    logical
+}
+
 pub fn parse_keybar_properties(text: &str) -> Option<KeybarLayout> {
     let mut rows: Option<Vec<Vec<MobileKey>>> = None;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
+    for line in property_lines(text) {
+        let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
@@ -358,7 +391,8 @@ pub fn mobile_key_event(key: MobileKey) -> Option<(u32, Option<String>)> {
     Some((code, text))
 }
 
-/// Display label for a keybar key. Copy/Paste are localized by the caller.
+/// Display label for a keybar key. Copy/Paste and action keys are localized by
+/// the caller.
 pub fn mobile_key_label(key: MobileKey) -> String {
     match key {
         MobileKey::Esc => "Esc".into(),
@@ -479,6 +513,37 @@ mod tests {
                 MobileKey::Pipe,
             ]
         );
+    }
+
+    #[test]
+    fn parses_backslash_continued_lines() {
+        let layout = parse_keybar_properties(
+            "extra-keys = [['ESC','CTRL'], \\\n    ['HOME','END'], \\\n    ['COPY','PASTE']]\n",
+        )
+        .expect("layout");
+        assert_eq!(layout.pages.len(), 1);
+        assert_eq!(
+            layout.pages[0][0],
+            vec![MobileKey::Esc, MobileKey::Ctrl]
+        );
+        assert_eq!(
+            layout.pages[0][1],
+            vec![MobileKey::Home, MobileKey::End]
+        );
+        assert_eq!(
+            layout.pages[0][2],
+            vec![MobileKey::Copy, MobileKey::Paste]
+        );
+        // A comment ending in a backslash must not swallow the next line.
+        let layout = parse_keybar_properties(
+            "# comment \\\nextra-keys = [['ESC'],['TAB']]\n",
+        )
+        .expect("layout after comment");
+        assert_eq!(layout.pages[0][1], vec![MobileKey::Tab]);
+        // An escaped (doubled) trailing backslash is not a continuation.
+        assert!(property_lines("extra-keys = ['\\\\']\nextra-keys = [['ESC']]")
+            .iter()
+            .any(|line| line.contains("['\\\\']")));
     }
 
     #[test]

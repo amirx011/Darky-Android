@@ -259,7 +259,11 @@ struct LogicalLine {
 
 fn line_is_default_blank(line: &Line) -> bool {
     line.cells.iter().all(|c| {
-        c.ch == ' ' && c.extra.is_none() && c.bg == crate::color::Color::Default
+        c.ch == ' '
+            && c.extra.is_none()
+            && c.bg == crate::color::Color::Default
+            && c.width == 1
+            && c.scale_meta.is_none()
     })
 }
 
@@ -367,6 +371,27 @@ pub fn reflow_primary(
                 while offset < total {
                     let cell = &logical.cells[offset];
                     if cell.is_spacer() {
+                        if cell.scale_meta.is_some() {
+                            // OSC 66 covered cells have width 0 but own a
+                            // distinct grid column; keep them and their block
+                            // metadata so following cells do not shift under
+                            // the scaled text.
+                            if col >= new_cols {
+                                break;
+                            }
+                            let mut placed = cell.clone();
+                            if let Some(meta) = placed.scale_meta.as_mut() {
+                                meta.span_cols =
+                                    meta.span_cols.min(new_cols.min(u16::MAX as usize) as u16);
+                                meta.span_rows =
+                                    meta.span_rows.min(new_rows.min(u8::MAX as usize) as u8);
+                            }
+                            placed.width = 0;
+                            line.cells[col] = placed;
+                            col += 1;
+                            offset += 1;
+                            continue;
+                        }
                         offset += 1;
                         continue;
                     }
@@ -374,7 +399,7 @@ pub fn reflow_primary(
                     let has_spacer = logical
                         .cells
                         .get(offset + 1)
-                        .is_some_and(Cell::is_spacer);
+                        .is_some_and(|next| next.is_spacer() && next.scale_meta.is_none());
                     let mut w = if wide && new_cols >= 2 { 2 } else { 1 };
                     if col + w > new_cols {
                         if col == 0 {
@@ -385,6 +410,17 @@ pub fn reflow_primary(
                     }
                     let mut placed = cell.clone();
                     placed.width = w as u8;
+                    if let Some(meta) = placed.scale_meta.as_mut() {
+                        if meta.is_origin {
+                            let avail = new_cols.saturating_sub(col).max(1);
+                            meta.span_cols = meta.span_cols.min(avail as u16);
+                        } else {
+                            meta.span_cols =
+                                meta.span_cols.min(new_cols.min(u16::MAX as usize) as u16);
+                        }
+                        meta.span_rows =
+                            meta.span_rows.min(new_rows.min(u8::MAX as usize) as u8);
+                    }
                     line.cells[col] = placed;
                     if w == 2 && col + 1 < new_cols {
                         let mut spacer = if has_spacer {

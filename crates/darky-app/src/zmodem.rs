@@ -266,15 +266,24 @@ impl ZmodemBridge {
         self.done.load(Ordering::SeqCst)
     }
 
-    pub fn finish(mut self) {
+    pub fn finish(mut self) -> Option<std::process::ExitStatus> {
         self.stdin.take();
-        match self.child.try_wait() {
-            Ok(Some(_)) => {}
-            _ => {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+        // The relay reader sees stdout EOF as the tool exits; give the child
+        // a short grace period so its real exit status can be observed.
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(100);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => break,
             }
         }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        None
     }
 }
 

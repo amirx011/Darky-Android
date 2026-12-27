@@ -62,17 +62,41 @@ pub(crate) fn last_command_output_range(marks: &[ShellMark]) -> Option<(u64, u64
     last
 }
 
+/// Pick the next marker in `dir` relative to the viewport top. Forward jumps
+/// are capped at `max_forward` (the live-screen base when already at the
+/// bottom), because markers past that base all map to scroll offset zero and
+/// would otherwise be re-selected forever.
+pub(crate) fn select_jump_target<I>(
+    targets: I,
+    top_abs: u64,
+    max_forward: u64,
+    dir: i32,
+) -> Option<u64>
+where
+    I: IntoIterator<Item = u64>,
+{
+    if dir < 0 {
+        targets.into_iter().filter(|&line| line < top_abs).max()
+    } else {
+        targets
+            .into_iter()
+            .filter(|&line| line > top_abs && line <= max_forward)
+            .min()
+    }
+}
+
 /// Next non-zero exit code mark in `dir` relative to the viewport top.
-pub(crate) fn error_jump_target(marks: &[ShellMark], top_abs: u64, dir: i32) -> Option<u64> {
-    let mut errors = marks.iter().filter_map(|mark| {
+pub(crate) fn error_jump_target(
+    marks: &[ShellMark],
+    top_abs: u64,
+    max_forward: u64,
+    dir: i32,
+) -> Option<u64> {
+    let errors = marks.iter().filter_map(|mark| {
         (mark.kind == 'D' && matches!(mark.exit_code, Some(code) if code != 0))
             .then_some(mark.abs_row)
     });
-    if dir < 0 {
-        errors.filter(|&line| line < top_abs).max()
-    } else {
-        errors.find(|&line| line > top_abs)
-    }
+    select_jump_target(errors, top_abs, max_forward, dir)
 }
 
 /// Extract the text of the most recently finished command output.

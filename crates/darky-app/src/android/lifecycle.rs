@@ -96,6 +96,14 @@ pub fn take_settings_reload() -> bool {
     RELOAD_SETTINGS.swap(false, Ordering::SeqCst)
 }
 
+/// Take the latest locale tag reported by an Android configuration change.
+pub fn take_locale_change() -> Option<String> {
+    PENDING_LOCALE
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
 /// Whether Java asked the event loop to shut down cleanly.
 pub fn take_exit_requested() -> bool {
     EXIT_REQUESTED.swap(false, Ordering::SeqCst)
@@ -115,8 +123,13 @@ pub fn set_event_proxy(proxy: winit::event_loop::EventLoopProxy) {
             .lock()
             .map(|queue| !queue.is_empty())
             .unwrap_or(false)
+        || crate::rc::has_pending_requests()
         || NETWORK_CHANGED.load(Ordering::SeqCst)
         || RELOAD_SETTINGS.load(Ordering::SeqCst)
+        || PENDING_LOCALE
+            .lock()
+            .map(|slot| slot.is_some())
+            .unwrap_or(false)
         || EXIT_REQUESTED.load(Ordering::SeqCst);
     if let Ok(mut slot) = NOTIFICATION_PROXY.write() {
         *slot = Some(proxy.clone());
@@ -327,6 +340,31 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnUiModeChanged<
     wake_event_loop();
 }
 
+/// JNI entry point called by `DarkyActivity.nativeOnLocaleChanged`.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnLocaleChanged<'local>(
+    mut unowned_env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    locale: JString<'local>,
+) {
+    let _ = unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            if locale.as_raw().is_null() {
+                return Ok(());
+            }
+            let value = java_string(env, &locale)?;
+            if value.trim().is_empty() {
+                return Ok(());
+            }
+            if let Ok(mut slot) = PENDING_LOCALE.lock() {
+                *slot = Some(value);
+            }
+            wake_event_loop();
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
 /// JNI entry point called by `DarkyActivity.nativeOnImeCommit`.
 #[no_mangle]
 pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImeCommit<'local>(
@@ -430,6 +468,19 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImeState<'loca
 /// JNI entry point called by `DarkyActivity.nativeOnExitRequested`.
 #[no_mangle]
 pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnExitRequested<'local>(
+    _env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+) {
+    EXIT_REQUESTED.store(true, Ordering::SeqCst);
+    wake_event_loop();
+}
+
+/// JNI entry point called by `DarkyActivity.onDestroy` before the native
+/// Activity is torn down. winit does not forward `MainEvent::Destroy` to the
+/// application, so without this the old event loop would keep running and the
+/// Activity teardown would block forever waiting for `android_main` to return.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnActivityDestroyed<'local>(
     _env: jni::EnvUnowned<'local>,
     _this: JObject<'local>,
 ) {
@@ -596,6 +647,41 @@ pub(crate) fn set_wake_lock(enable: bool) {
     }
 }
 
+/// Tell the Activity that the event loop has flushed state, closed PTYs and
+/// finished its native teardown, so it may safely terminate the process.
+fn notify_teardown_complete() {
+    let result = with_activity_checked(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("onNativeTeardownComplete"),
+            jni_sig!("()V"),
+            &[],
+        )?;
+        Ok(())
+    });
+    if let Some(Err(err)) = result {
+        log::warn!("could not notify Android teardown completion: {err:?}");
+    }
+}
+
+/// Ask the current Activity to finish itself and launch a fresh-process copy.
+fn relaunch_fresh_process(app: &AndroidApp) {
+    let result = with_activity_ref_checked(app, |env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("relaunchFreshProcess"),
+            jni_sig!("()V"),
+            &[],
+        )?;
+        Ok(())
+    });
+    match result {
+        Some(Ok(())) => {}
+        Some(Err(err)) => log::error!("could not relaunch Android Activity: {err:?}"),
+        None => log::error!("could not relaunch Android Activity: JNI unavailable"),
+    }
+}
+
 /// Called by `android-activity` on the native main loop thread.
 ///
 /// May be invoked again if the Activity is destroyed and recreated.
@@ -606,13 +692,23 @@ pub fn android_main(app: AndroidApp) {
             .with_max_level(log::LevelFilter::Info)
             .with_tag("darky"),
     );
-    // winit only allows one EventLoop per process. The native loop clears
-    // EVENT_LOOP_ACTIVE before returning, so a second Activity entry while it
-    // is still set must not create another loop (and must not spin waiting).
+    // winit only allows one EventLoop per process. If a new Activity arrives
+    // while the previous loop is still active, ask that loop to save and exit,
+    // then relaunch in a fresh process instead of leaving the new Activity
+    // attached to a stale/destroyed jobject.
     if EVENT_LOOP_ACTIVE.load(Ordering::SeqCst) {
         log::warn!(
-            "Android Activity recreated while the previous event loop is active; keeping the existing session"
+            "Android Activity recreated while the previous event loop is active; restarting in a fresh process"
         );
+        EXIT_REQUESTED.store(true, Ordering::SeqCst);
+        wake_event_loop();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while EVENT_LOOP_ACTIVE.load(Ordering::SeqCst)
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        relaunch_fresh_process(&app);
         return;
     }
     if let Ok(mut slot) = APP.write() {
@@ -621,12 +717,23 @@ pub fn android_main(app: AndroidApp) {
     let paths = prepare_environment(&app);
     let event_loop = match EventLoop::builder().with_android_app(app.clone()).build() {
         Ok(event_loop) => event_loop,
-        Err(err) => {
-            log::error!("could not start Android event loop: {err}");
+        Err(winit::error::EventLoopError::RecreationAttempt) => {
+            log::warn!(
+                "Android event loop cannot be recreated in this process; restarting in a fresh process"
+            );
             if let Ok(mut slot) = APP.write() {
                 *slot = None;
             }
+            relaunch_fresh_process(&app);
+            return;
+        }
+        Err(err) => {
+            log::error!("could not start Android event loop: {err}");
             stop_session_service();
+            notify_teardown_complete();
+            if let Ok(mut slot) = APP.write() {
+                *slot = None;
+            }
             return;
         }
     };
@@ -647,6 +754,7 @@ pub fn android_main(app: AndroidApp) {
     if let Ok(mut slot) = NOTIFICATION_PROXY.write() {
         *slot = None;
     }
+    notify_teardown_complete();
     if let Ok(mut slot) = APP.write() {
         *slot = None;
     }

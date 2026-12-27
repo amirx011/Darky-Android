@@ -1,4 +1,38 @@
 use crate::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Allocate a unique guest-visible `/tmp` file path for the output pager.
+pub(crate) fn pager_output_guest_path() -> String {
+    static PAGER_OUTPUT_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PAGER_OUTPUT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "/tmp/darky-output-{}-{nanos}-{seq}.txt",
+        std::process::id()
+    )
+}
+
+/// Build the throwaway profile that runs a pager directly in the new pane.
+/// `less` is preferred (with ANSI colour passthrough), falling back to `more`
+/// or `cat` when the `dev` pack is not installed.
+pub(crate) fn pager_profile(guest_path: &str) -> Profile {
+    let mut profile = Profile::new("");
+    profile.command = Some(vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "if command -v less >/dev/null 2>&1; then less -R \"$1\"; \
+         elif command -v more >/dev/null 2>&1; then more \"$1\"; \
+         else cat \"$1\"; fi; \
+         status=$?; rm -f \"$1\"; exit $status"
+            .to_string(),
+        "darky-pager".to_string(),
+        guest_path.to_string(),
+    ]);
+    profile
+}
 
 impl App {
     pub(crate) fn compute_pane_rects(&mut self, term_area: Rect, scale: f32) -> Vec<(usize, Rect)> {
@@ -288,6 +322,9 @@ impl App {
             return false;
         };
         let configured = normalize_shortcut(value);
+        if configured.is_empty() {
+            return false;
+        }
         if configured == binding {
             return true;
         }
@@ -399,7 +436,7 @@ impl App {
                 if let Some(profile) = self.next_profile() {
                     self.add_tab_with_profile(&profile);
                 } else {
-                    self.show_toast("No profiles configured", true);
+                    self.show_toast(messages(self.lang).no_profiles, true);
                 }
             }
             "switch_profile" => {
@@ -417,10 +454,13 @@ impl App {
                                 .and_then(parse_hex_color)
                                 .or(tab.tab_color);
                         }
-                        self.show_toast(format!("Profile: {}", profile.name), false);
+                        self.show_toast(
+                            fmt_arg(messages(self.lang).profile_switched, &profile.name),
+                            false,
+                        );
                     }
                 } else {
-                    self.show_toast("No profiles configured", true);
+                    self.show_toast(messages(self.lang).no_profiles, true);
                 }
             }
             "toggle_read_only" => self.toggle_read_only(),
@@ -430,6 +470,7 @@ impl App {
                 self.palette_query.clear();
                 self.palette_filtered.clear();
                 self.palette_selected = 0;
+                self.ui.palette_scroll = 0;
                 #[cfg(target_os = "android")]
                 self.set_soft_keyboard(true);
             }
@@ -460,12 +501,13 @@ impl App {
                         tab.last_output_at = Instant::now();
                     }
                 }
+                let msg = messages(self.lang);
                 let message = match next {
-                    Some(secs) => format!(
-                        "Silence monitor: {}s",
-                        fmt_num(self.lang, &secs.to_string())
+                    Some(secs) => fmt_arg(
+                        msg.silence_monitor_on,
+                        &fmt_num(self.lang, &secs.to_string()),
                     ),
-                    None => "Silence monitor off".to_string(),
+                    None => msg.silence_monitor_off.to_string(),
                 };
                 self.show_toast(&message, false);
             }
@@ -506,9 +548,15 @@ impl App {
     }
 
     pub(crate) fn split_pane(&mut self, axis: SplitAxis) {
-        let Some(active_tab) = self.tabs.get(self.active) else {
-            return;
-        };
+        let _ = self.split_pane_with_profile(axis, None);
+    }
+
+    pub(crate) fn split_pane_with_profile(
+        &mut self,
+        axis: SplitAxis,
+        profile: Option<&Profile>,
+    ) -> Option<usize> {
+        let active_tab = self.tabs.get(self.active)?;
         let active_id = active_tab.id;
         let group = active_tab.group;
         let cwd = active_tab.cwd.clone();
@@ -520,10 +568,22 @@ impl App {
             None
         };
         // Create a new pane in the same tab group with the same directory.
-        let Some(new_index) =
-            self.add_tab_at(cwd_opt.as_deref(), cols.max(2), rows.max(2), group, false)
-        else {
-            return;
+        let new_index = match profile {
+            Some(profile) => self.add_tab_at_profile(
+                cwd_opt.as_deref(),
+                cols.max(2),
+                rows.max(2),
+                group,
+                false,
+                Some(profile),
+            )?,
+            None => self.add_tab_at(
+                cwd_opt.as_deref(),
+                cols.max(2),
+                rows.max(2),
+                group,
+                false,
+            )?,
         };
         let new_id = self.tabs[new_index].id;
         let replacement = SplitNode::Split {
@@ -542,8 +602,10 @@ impl App {
         }
         self.active = new_index;
         self.group_focus.insert(group, new_id);
+        self.zoomed_groups.remove(&group);
         self.save_session();
         self.request_redraw();
+        Some(new_index)
     }
 
     pub(crate) fn focus_pane_dir(&mut self, dx: i32, dy: i32) {
@@ -596,13 +658,20 @@ impl App {
         let top_abs = term
             .scrolled_lines
             .saturating_sub(term.scroll_offset as u64);
-        let markers = &term.prompt_markers;
-        let target = if dir < 0 {
-            markers.iter().copied().filter(|&m| m < top_abs).max()
+        // At scroll offset 0 any marker past the live-screen base maps to
+        // offset 0 again; capping the forward search prevents re-selecting
+        // the same marker forever.
+        let max_forward = if term.scroll_offset == 0 {
+            term.scrolled_lines
         } else {
-            markers.iter().copied().filter(|&m| m > top_abs).min()
+            u64::MAX
         };
-        let Some(target) = target else {
+        let Some(target) = select_jump_target(
+            term.prompt_markers.iter().copied(),
+            top_abs,
+            max_forward,
+            dir,
+        ) else {
             return;
         };
         let offset = term.scrolled_lines.saturating_sub(target) as usize;
@@ -619,7 +688,14 @@ impl App {
             return;
         }
         let top_abs = term.scrolled_lines.saturating_sub(term.scroll_offset as u64);
-        let Some(target) = error_jump_target(term.shell_marks(), top_abs, dir) else {
+        let max_forward = if term.scroll_offset == 0 {
+            term.scrolled_lines
+        } else {
+            u64::MAX
+        };
+        let Some(target) =
+            error_jump_target(term.shell_marks(), top_abs, max_forward, dir)
+        else {
             self.show_toast(messages(self.lang).no_error_mark, true);
             return;
         };
@@ -655,7 +731,8 @@ impl App {
             self.show_toast(msg.no_last_output, true);
             return;
         };
-        let host_path = darky_core::pty::guest_to_host("/tmp/darky-output.txt");
+        let guest_path = pager_output_guest_path();
+        let host_path = darky_core::pty::guest_to_host(&guest_path);
         if let Some(parent) = host_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -664,21 +741,13 @@ impl App {
             self.show_toast(msg.pager_failed, true);
             return;
         }
-        let before = self.tabs.len();
-        self.split_pane(SplitAxis::Columns);
-        if self.tabs.len() == before {
-            return;
+        let profile = pager_profile(&guest_path);
+        if self
+            .split_pane_with_profile(SplitAxis::Columns, Some(&profile))
+            .is_none()
+        {
+            let _ = std::fs::remove_file(&host_path);
         }
-        let command = "less -R /tmp/darky-output.txt\r";
-        if let Some(tab) = self.tabs.get(self.active) {
-            if let Some(pid) = tab.pty {
-                if let Err(err) = self.pty.write_bytes(pid, command.as_bytes()) {
-                    eprintln!("darky: could not start pager: {err}");
-                    self.show_toast(msg.pager_failed, true);
-                }
-            }
-        }
-        self.request_redraw();
     }
 
     pub(crate) fn select_command_output_at(&mut self, x: f32, y: f32) -> bool {
@@ -733,6 +802,23 @@ impl App {
         }
     }
 
+    /// Build the grid geometry of the currently active pane from the last
+    /// rendered pane rects, so wheel/mouse events handled right after a focus
+    /// switch (before the next frame rebuilds `ui.grid`) map to the right cell.
+    pub(crate) fn active_pane_grid(&self) -> Option<GridGeom> {
+        let tab = self.tabs.get(self.active)?;
+        let (_, rect) = self.last_panes.iter().find(|(id, _)| *id == tab.id)?;
+        Some(GridGeom {
+            origin_x: rect.x + self.last_pad,
+            origin_y: rect.y + self.last_pad,
+            cell_w: self.last_cell_w.max(1.0),
+            cell_h: self.last_cell_h.max(1.0),
+            cols: tab.terminal.cols,
+            rows: tab.terminal.rows,
+            clip: *rect,
+        })
+    }
+
     pub(crate) fn focus_pane_at(&mut self, x: f32, y: f32) -> bool {
         if self.last_panes.len() < 2 {
             return false;
@@ -753,5 +839,29 @@ impl App {
         }
         self.select_tab(index);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pager_profile_uses_unique_file_and_fallback_shell() {
+        let first = pager_output_guest_path();
+        let second = pager_output_guest_path();
+        assert_ne!(first, second);
+        assert!(first.starts_with("/tmp/darky-output-"));
+        assert!(first.ends_with(".txt"));
+
+        let profile = pager_profile(&first);
+        assert!(profile.name.is_empty());
+        let argv = profile.command.expect("pager command");
+        assert_eq!(argv[0], "/bin/sh");
+        assert_eq!(argv[1], "-c");
+        assert!(argv[2].contains("less -R"));
+        assert!(argv[2].contains("more"));
+        assert!(argv[2].contains("cat"));
+        assert_eq!(argv.last().map(String::as_str), Some(first.as_str()));
     }
 }

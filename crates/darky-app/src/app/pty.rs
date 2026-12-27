@@ -129,7 +129,7 @@ impl App {
             self.on_tab_bell(index);
         }
         if let Some((title, code)) = finish_notice {
-            let (title, body) = finish_notice_messages(&title, code);
+            let (title, body) = finish_notice_messages(self.lang, &title, code);
             self.show_toast(body.clone(), false);
             self.post_tab_alert(&title, &body);
             self.request_redraw();
@@ -161,7 +161,7 @@ impl App {
             let _ = mode;
         }
         if bell_notifies(self.focused) {
-            let (title, body) = bell_notification_messages(&title);
+            let (title, body) = bell_notification_messages(self.lang, &title);
             self.post_tab_alert(&title, &body);
         } else if active {
             self.request_redraw();
@@ -406,12 +406,33 @@ impl App {
         if let Some(bridge) = self.zmodem.take() {
             let detail = bridge.detail.clone();
             let kind = bridge.kind;
-            bridge.finish();
+            let status = bridge.finish();
+            let msg = messages(self.lang);
             let label = match kind {
-                zmodem::ZmodemKind::Download => "download",
-                zmodem::ZmodemKind::Upload => "upload",
+                zmodem::ZmodemKind::Download => msg.zmodem_download,
+                zmodem::ZmodemKind::Upload => msg.zmodem_upload,
             };
-            self.show_toast(format!("ZModem {label} finished: {detail}"), false);
+            match status {
+                Some(status) if !status.success() => {
+                    let reason = match status.code() {
+                        Some(code) => fmt_arg(
+                            msg.zmodem_exit_code,
+                            &fmt_num(self.lang, &code.to_string()),
+                        ),
+                        None => msg.zmodem_terminated.to_string(),
+                    };
+                    self.show_toast(
+                        fmt_args(msg.zmodem_failed, &[label, &reason, &detail]),
+                        true,
+                    );
+                }
+                _ => {
+                    self.show_toast(
+                        fmt_args(msg.zmodem_finished, &[label, &detail]),
+                        false,
+                    );
+                }
+            }
         }
     }
 
@@ -439,22 +460,28 @@ impl App {
             PickPoll::Empty => {}
             PickPoll::Disconnected => {
                 if let Some(pending) = self.zmodem_pick.take() {
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == pending.tab_id) {
+                        tab.zmodem_tail.clear();
+                    }
                     // Send standard ZModem cancel (5x CAN + 5x BS + CR) so remote rz exits.
                     let _ = self
                         .pty
                         .write_bytes(pending.pty_id, b"\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r");
                 }
-                self.show_toast("ZModem: file picker failed", true);
+                self.show_toast(messages(self.lang).zmodem_picker_failed, true);
             }
             PickPoll::Result(result) => {
                 let Some(pending) = self.zmodem_pick.take() else {
                     return;
                 };
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == pending.tab_id) {
+                    tab.zmodem_tail.clear();
+                }
                 let Some(guest_path) = result else {
                     let _ = self
                         .pty
                         .write_bytes(pending.pty_id, b"\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r");
-                    self.show_toast("ZModem: no file picked", true);
+                    self.show_toast(messages(self.lang).zmodem_no_file, true);
                     return;
                 };
                 let host_path = darky_core::pty::guest_to_host(&guest_path);
@@ -469,13 +496,19 @@ impl App {
                     Ok(mut bridge) => {
                         if bridge.send(&pending.protocol) {
                             self.zmodem = Some(bridge);
-                            self.show_toast("ZModem upload started", false);
+                            self.show_toast(messages(self.lang).zmodem_upload_started, false);
                         } else {
-                            bridge.finish();
-                            self.show_toast("ZModem upload failed to start", true);
+                            let _ = bridge.finish();
+                            self.show_toast(
+                                messages(self.lang).zmodem_upload_start_failed,
+                                true,
+                            );
                         }
                     }
-                    Err(err) => self.show_toast(format!("ZModem: {err}"), true),
+                    Err(err) => self.show_toast(
+                        fmt_arg(messages(self.lang).zmodem_error, &err.to_string()),
+                        true,
+                    ),
                 }
             }
         }
@@ -500,6 +533,40 @@ impl App {
                 // Bridge exited mid-chunk; clean up and let trailing shell output pass.
                 self.finish_zmodem_bridge();
             }
+        }
+        let upload_pick = self
+            .zmodem_pick
+            .as_ref()
+            .is_some_and(|pending| pending.tab_id == tab_id);
+        if upload_pick {
+            // Guest `rz` repeats ZRINIT headers while the file picker is open.
+            // Strip them so they never print as terminal garbage; hold a split
+            // header in zmodem_tail until its remaining bytes arrive.
+            const ZRINIT_FRAME_LEN: usize = 20;
+            let mut combined = std::mem::take(&mut self.tabs[index].zmodem_tail);
+            combined.extend_from_slice(&data);
+            let mut visible = Vec::with_capacity(combined.len());
+            let mut i = 0;
+            while i < combined.len() {
+                let rest = &combined[i..];
+                if rest.starts_with(zmodem::UPLOAD_MARKER) {
+                    if rest.len() < ZRINIT_FRAME_LEN {
+                        self.tabs[index].zmodem_tail.extend_from_slice(rest);
+                        break;
+                    }
+                    i += ZRINIT_FRAME_LEN;
+                    continue;
+                }
+                if rest.len() < zmodem::UPLOAD_MARKER.len()
+                    && zmodem::UPLOAD_MARKER.starts_with(rest)
+                {
+                    self.tabs[index].zmodem_tail.extend_from_slice(rest);
+                    break;
+                }
+                visible.push(combined[i]);
+                i += 1;
+            }
+            return visible;
         }
         if self.zmodem.is_some() || self.zmodem_pick.is_some() {
             return data;
@@ -545,16 +612,25 @@ impl App {
                                     let detail = bridge.detail.clone();
                                     self.zmodem = Some(bridge);
                                     self.show_toast(
-                                        format!("ZModem download started: {detail}"),
+                                        fmt_arg(
+                                            messages(self.lang).zmodem_download_started,
+                                            &detail,
+                                        ),
                                         false,
                                     );
                                     return prefix;
                                 }
-                                bridge.finish();
-                                self.show_toast("ZModem download failed to start", true);
+                                let _ = bridge.finish();
+                                self.show_toast(
+                                    messages(self.lang).zmodem_download_start_failed,
+                                    true,
+                                );
                             }
                             Err(err) => {
-                                self.show_toast(format!("ZModem: {err}"), true);
+                                self.show_toast(
+                                    fmt_arg(messages(self.lang).zmodem_error, &err.to_string()),
+                                    true,
+                                );
                             }
                         }
                     }
@@ -579,15 +655,21 @@ impl App {
                                     protocol,
                                     rx,
                                 });
-                                self.show_toast("ZModem: choose a file to send", false);
+                                self.show_toast(
+                                    messages(self.lang).zmodem_choose_file,
+                                    false,
+                                );
                                 return prefix;
                             }
-                            self.show_toast("ZModem: could not open file picker", true);
+                            self.show_toast(messages(self.lang).zmodem_picker_open_failed, true);
                         }
                         #[cfg(not(target_os = "android"))]
                         {
                             let _ = pty_id;
-                            self.show_toast("ZModem upload needs a selected file", true);
+                            self.show_toast(
+                                messages(self.lang).zmodem_upload_needs_file,
+                                true,
+                            );
                         }
                     }
                 }
@@ -661,7 +743,7 @@ impl App {
                         }
                     };
                     if let Some(title) = activity {
-                        let (title, body) = activity_notification_messages(&title);
+                        let (title, body) = activity_notification_messages(self.lang, &title);
                         self.post_tab_alert(&title, &body);
                     }
                 }
@@ -703,7 +785,7 @@ impl App {
                     closed = true;
                 }
             }
-            if closed {
+            if closed && !self.background_suspended() {
                 self.request_redraw();
             }
         }
@@ -714,14 +796,18 @@ impl App {
             .is_some_and(|t| t.terminal.synchronized_output);
         if holding {
             let started = *self.sync_started.get_or_insert(now);
-            if now.saturating_duration_since(started) > SYNC_OUTPUT_TIMEOUT {
+            if now.saturating_duration_since(started) > SYNC_OUTPUT_TIMEOUT
+                && !self.background_suspended()
+            {
                 self.request_redraw();
             }
         } else {
             self.sync_started = None;
-            self.request_redraw();
+            if !self.background_suspended() {
+                self.request_redraw();
+            }
         }
-        if self.poll_cwds() {
+        if self.poll_cwds() && !self.background_suspended() {
             self.request_redraw();
         }
     }

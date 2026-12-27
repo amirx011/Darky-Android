@@ -5,19 +5,51 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn temp_path_for(path: &Path) -> PathBuf {
+pub(crate) fn temp_path_for(path: &Path) -> PathBuf {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut os = path.as_os_str().to_os_string();
     os.push(format!(".{}.{}.darky-tmp", std::process::id(), seq));
     PathBuf::from(os)
 }
 
-fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
     }
     Ok(())
+}
+
+/// Write `bytes` to `path` through a uniquely named sibling temp file, flush
+/// it to disk, and atomically rename it into place.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let tmp = temp_path_for(path);
+    {
+        let mut file = fs::File::create(&tmp)
+            .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
+        file.write_all(bytes)
+            .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("could not flush {}: {err}", tmp.display()))?;
+    }
+    fs::rename(&tmp, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        format!("could not replace {}: {err}", path.display())
+    })
+}
+
+/// Preserve the original contents of a corrupt settings file as
+/// `<file>.darky-backup` before it can be overwritten by a later save.
+pub(crate) fn backup_corrupt_file(path: &Path) -> Option<PathBuf> {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".darky-backup");
+    let backup = PathBuf::from(backup);
+    if backup.exists() {
+        return Some(backup);
+    }
+    fs::copy(path, &backup).ok()?;
+    Some(backup)
 }
 
 pub fn config_base() -> PathBuf {

@@ -1,7 +1,57 @@
 use crate::*;
 
+fn apply_set_color_pairs(
+    config: &mut Config,
+    presets: &PresetFile,
+    pairs: &[(String, String)],
+) -> Result<bool, String> {
+    let mut changed = false;
+    let mut explicit_mode: Option<String> = None;
+    let mut implied_mode: Option<&'static str> = None;
+    for (key, value) in pairs {
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match key.as_str() {
+            "theme" | "color" => {
+                let (base, mode) = resolve_profile_theme(value, presets)
+                    .ok_or_else(|| format!("unknown theme: {value}"))?;
+                config.theme = base;
+                if let Some(mode) = mode {
+                    implied_mode = Some(mode);
+                }
+                changed = true;
+            }
+            "mode" => {
+                if !is_valid_mode(value) {
+                    return Err(format!("unknown mode: {value}"));
+                }
+                explicit_mode = Some(value.to_string());
+                changed = true;
+            }
+            _ => return Err(format!("unsupported color key: {key}")),
+        }
+    }
+    if changed {
+        if let Some(mode) = explicit_mode {
+            config.mode = mode;
+        } else if let Some(mode) = implied_mode {
+            // A theme name implies dark/light for legacy configs, but it must
+            // not pull an explicit "follow the system" mode back to a fixed one.
+            if config.mode != "system" {
+                config.mode = mode.to_string();
+            }
+        }
+    }
+    Ok(changed)
+}
+
 impl App {
     pub(crate) fn drain_rc_requests(&mut self) {
+        // Cold-start RUN_COMMAND intents can arrive before the window/tab is
+        // ready; leaving them queued avoids failing with "no active tab".
+        if self.tabs.is_empty() {
+            return;
+        }
         for envelope in rc::take_requests() {
             let reply = self.handle_rc_command(envelope.cmd);
             let _ = envelope.reply_tx.send(reply);
@@ -347,30 +397,7 @@ impl App {
                 Ok(serde_json::json!({"font_size": self.config.font_size}))
             }
             RcCommand::SetColors { pairs } => {
-                let mut changed = false;
-                for (key, value) in pairs {
-                    let key = key.trim().to_ascii_lowercase();
-                    let value = value.trim();
-                    match key.as_str() {
-                        "theme" | "color" => {
-                            let (base, mode) = resolve_profile_theme(value, &self.presets)
-                                .ok_or_else(|| format!("unknown theme: {value}"))?;
-                            self.config.theme = base;
-                            if let Some(mode) = mode {
-                                self.config.mode = mode.to_string();
-                            }
-                            changed = true;
-                        }
-                        "mode" => {
-                            if !is_valid_mode(value) {
-                                return Err(format!("unknown mode: {value}"));
-                            }
-                            self.config.mode = value.to_string();
-                            changed = true;
-                        }
-                        _ => return Err(format!("unsupported color key: {key}")),
-                    }
-                }
+                let changed = apply_set_color_pairs(&mut self.config, &self.presets, &pairs)?;
                 if changed {
                     self.apply_config();
                     self.schedule_save();
@@ -411,5 +438,65 @@ impl App {
                 Ok(serde_json::json!({"vibrated": ms}))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn set_colors_preserves_system_mode_unless_mode_given_explicitly() {
+        let presets = crate::presets();
+        let mut config = Config::defaults(&presets);
+        assert_eq!(config.mode, "system");
+
+        assert!(apply_set_color_pairs(
+            &mut config,
+            &presets,
+            &pairs(&[("theme", "blue")])
+        )
+        .unwrap());
+        assert_eq!(config.theme, "blue");
+        assert_eq!(config.mode, "system");
+
+        assert!(apply_set_color_pairs(
+            &mut config,
+            &presets,
+            &pairs(&[("theme", "purple-light")])
+        )
+        .unwrap());
+        assert_eq!(config.theme, "purple");
+        assert_eq!(config.mode, "system");
+
+        assert!(apply_set_color_pairs(
+            &mut config,
+            &presets,
+            &pairs(&[("mode", "dark"), ("theme", "blue")])
+        )
+        .unwrap());
+        assert_eq!(config.mode, "dark");
+
+        assert!(apply_set_color_pairs(
+            &mut config,
+            &presets,
+            &pairs(&[("theme", "blue"), ("mode", "light")])
+        )
+        .unwrap());
+        assert_eq!(config.mode, "light");
+
+        assert!(apply_set_color_pairs(
+            &mut config,
+            &presets,
+            &pairs(&[("theme", "nonsense")])
+        )
+        .is_err());
     }
 }

@@ -8,9 +8,9 @@ use crate::shaders::{
 };
 use darky_term::Image;
 use glyphon::{
-    cosmic_text::Hinting, Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution,
-    Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight,
-    Wrap,
+    cosmic_text::Hinting, Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, PrepareError,
+    Resolution, Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
+    Viewport, Weight, Wrap,
 };
 use std::collections::HashMap;
 use wgpu::{
@@ -40,6 +40,7 @@ pub struct Renderer {
     composite_pipeline: RenderPipeline,
     background_pipeline: RenderPipeline,
     kawase_down_pipeline: RenderPipeline,
+    kawase_down_cover_pipeline: RenderPipeline,
     kawase_up_pipeline: RenderPipeline,
     sampler: Sampler,
 
@@ -64,6 +65,9 @@ pub struct Renderer {
     pub mono_family: String,
     pub ui_family: String,
     installed_cache: HashMap<String, bool>,
+    /// Incremented whenever the font database is replaced (e.g. Android
+    /// system fonts arrive after startup) so shaping keys are invalidated.
+    font_db_generation: u64,
 
     // Per-frame GPU instance buffers are reused and grown in place.
     quad_buffer: GrowBuffer,
@@ -77,7 +81,7 @@ pub struct Renderer {
     frame: u64,
     viewport_size: (u32, u32),
     #[cfg(target_os = "android")]
-    pending_system_fonts: Option<std::sync::mpsc::Receiver<Vec<Vec<u8>>>>,
+    pending_system_fonts: Option<std::sync::mpsc::Receiver<usize>>,
 }
 
 /// A vertex buffer kept alive across frames and resized only when a frame
@@ -282,7 +286,10 @@ fn linear_color(color: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn quad_instance(quad: Quad) -> QuadInstance {
+fn quad_instance(quad: Quad) -> Option<QuadInstance> {
+    if !(quad.w > 0.0 /* finite positive */) || !(quad.h > 0.0) {
+        return None;
+    }
     // Axis-aligned rectangles snap to whole pixels so neighbours never leave seams.
     let snapped = quad.rotation == 0.0 && quad.radius <= 0.0 && quad.border <= 0.0;
     let (x, y, w, h) = if snapped {
@@ -294,7 +301,7 @@ fn quad_instance(quad: Quad) -> QuadInstance {
     } else {
         (quad.x, quad.y, quad.w, quad.h)
     };
-    QuadInstance {
+    Some(QuadInstance {
         pos: [x, y],
         size: [w, h],
         color: linear_color(quad.color),
@@ -307,7 +314,7 @@ fn quad_instance(quad: Quad) -> QuadInstance {
         border_color: linear_color(quad.border_color),
         clip: quad.clip,
         pattern: quad.pattern,
-    }
+    })
 }
 
 /// Snap a physical-pixel text metric so hinting and glyph positions stay on
@@ -355,12 +362,15 @@ fn create_font_system() -> FontSystem {
 #[cfg(target_os = "android")]
 fn spawn_system_font_loader(
     on_ready: Option<Box<dyn FnOnce() + Send>>,
-) -> Option<std::sync::mpsc::Receiver<Vec<Vec<u8>>>> {
+) -> Option<std::sync::mpsc::Receiver<usize>> {
+    if crate::fonts::android_system_fonts_cached() {
+        return None;
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     match std::thread::Builder::new()
         .name("darky-system-fonts".into())
         .spawn(move || {
-            let _ = tx.send(crate::fonts::load_android_system_font_data());
+            let _ = tx.send(crate::fonts::cache_android_system_font_data());
             if let Some(wake) = on_ready {
                 wake();
             }
@@ -653,6 +663,49 @@ fn build_text_areas<'a>(
         .collect()
 }
 
+fn prepare_text_areas<'a>(
+    renderer: &mut TextRenderer,
+    device: &Device,
+    queue: &Queue,
+    font_system: &mut FontSystem,
+    atlas: &mut TextAtlas,
+    viewport: &Viewport,
+    swash_cache: &mut SwashCache,
+    items: &[TextItem],
+    keys: &[(ShapeCacheKey, usize)],
+    shaped: &'a HashMap<ShapeCacheKey, Vec<ShapedEntry>>,
+    width: u32,
+    height: u32,
+) -> Result<(), PrepareError> {
+    let areas = build_text_areas(items, keys, shaped, width, height);
+    match renderer.prepare(
+        device,
+        queue,
+        font_system,
+        atlas,
+        viewport,
+        areas,
+        swash_cache,
+    ) {
+        Ok(()) => Ok(()),
+        Err(PrepareError::AtlasFull) => {
+            // Reclaim glyphs from earlier frames and give the glyphs needed
+            // now a second chance within the same frame.
+            atlas.trim();
+            let areas = build_text_areas(items, keys, shaped, width, height);
+            renderer.prepare(
+                device,
+                queue,
+                font_system,
+                atlas,
+                viewport,
+                areas,
+                swash_cache,
+            )
+        }
+    }
+}
+
 impl Renderer {
     pub fn new(device: &Device, queue: &Queue, surface_format: TextureFormat) -> Self {
         Self::new_with_font_wake(device, queue, surface_format, None)
@@ -738,7 +791,7 @@ impl Renderer {
         });
         let kawase_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("darky kawase pipeline layout"),
-            bind_group_layouts: &[Some(&texture_layout)],
+            bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout)],
             immediate_size: 0,
         });
 
@@ -991,6 +1044,35 @@ impl Renderer {
             cache: None,
         });
 
+        let kawase_down_cover_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("darky kawase down cover pipeline"),
+            layout: Some(&kawase_pipeline_layout),
+            vertex: VertexState {
+                module: &kawase_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &kawase_shader,
+                entry_point: Some("fs_down_cover"),
+                compilation_options: PipelineCompilationOptions::default(),
+                targets: &[Some(ColorTargetState {
+                    format: OFFSCREEN_FORMAT,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let kawase_up_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("darky kawase up pipeline"),
             layout: Some(&kawase_pipeline_layout),
@@ -1057,6 +1139,7 @@ impl Renderer {
             composite_pipeline,
             background_pipeline,
             kawase_down_pipeline,
+            kawase_down_cover_pipeline,
             kawase_up_pipeline,
             sampler,
             font_system,
@@ -1075,6 +1158,7 @@ impl Renderer {
             mono_family: "JetBrains Mono".to_string(),
             ui_family,
             installed_cache: HashMap::new(),
+            font_db_generation: 0,
             quad_buffer: GrowBuffer::new(device, "darky quad instances", BufferUsages::VERTEX),
             ui_quad_buffer: GrowBuffer::new(
                 device,
@@ -1122,16 +1206,19 @@ impl Renderer {
                 return false;
             };
             match rx.try_recv() {
-                Ok(data) => {
+                Ok(loaded) => {
                     self.pending_system_fonts = None;
-                    if !data.is_empty() {
-                        self.font_system = crate::fonts::android_font_system_with_extra(data);
-                        self.ui_family = pick_installed_ui_font(&self.font_system);
-                        self.installed_cache.clear();
-                        self.shaped.clear();
-                        self.swash_cache = SwashCache::new();
-                        self.atlas.trim();
+                    if loaded == 0 {
+                        return false;
                     }
+                    self.font_system =
+                        crate::fonts::android_font_system_with_cached_extra();
+                    self.ui_family = pick_installed_ui_font(&self.font_system);
+                    self.installed_cache.clear();
+                    self.shaped.clear();
+                    self.swash_cache = SwashCache::new();
+                    self.atlas.trim();
+                    self.font_db_generation = self.font_db_generation.wrapping_add(1);
                     true
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => false,
@@ -1636,6 +1723,7 @@ impl Renderer {
         hasher.write_u8(mono_installed as u8);
         hasher.write_str(&ui);
         hasher.write_u8(ui_installed as u8);
+        hasher.write_bytes(&self.font_db_generation.to_le_bytes());
         hasher.finish()
     }
 
@@ -1789,15 +1877,19 @@ impl Renderer {
 
         let has_term_text = !scene.texts.is_empty();
         let term_ready = has_term_text && {
-            let areas = build_text_areas(&scene.texts, &term_keys, &self.shaped, width, height);
-            match self.text_renderer.prepare(
+            match prepare_text_areas(
+                &mut self.text_renderer,
                 device,
                 queue,
                 &mut self.font_system,
                 &mut self.atlas,
                 &self.viewport,
-                areas,
                 &mut self.swash_cache,
+                &scene.texts,
+                &term_keys,
+                &self.shaped,
+                width,
+                height,
             ) {
                 Ok(()) => true,
                 Err(err) => {
@@ -1808,15 +1900,19 @@ impl Renderer {
         };
         let has_ui_text = !scene.ui_texts.is_empty();
         let ui_ready = has_ui_text && {
-            let areas = build_text_areas(&scene.ui_texts, &ui_keys, &self.shaped, width, height);
-            match self.ui_text_renderer.prepare(
+            match prepare_text_areas(
+                &mut self.ui_text_renderer,
                 device,
                 queue,
                 &mut self.font_system,
                 &mut self.atlas,
                 &self.viewport,
-                areas,
                 &mut self.swash_cache,
+                &scene.ui_texts,
+                &ui_keys,
+                &self.shaped,
+                width,
+                height,
             ) {
                 Ok(()) => true,
                 Err(err) => {
@@ -1828,21 +1924,19 @@ impl Renderer {
 
         let has_overlay_text = !scene.overlay_texts.is_empty();
         let overlay_ready = has_overlay_text && {
-            let areas = build_text_areas(
-                &scene.overlay_texts,
-                &overlay_keys,
-                &self.shaped,
-                width,
-                height,
-            );
-            match self.overlay_text_renderer.prepare(
+            match prepare_text_areas(
+                &mut self.overlay_text_renderer,
                 device,
                 queue,
                 &mut self.font_system,
                 &mut self.atlas,
                 &self.viewport,
-                areas,
                 &mut self.swash_cache,
+                &scene.overlay_texts,
+                &overlay_keys,
+                &self.shaped,
+                width,
+                height,
             ) {
                 Ok(()) => true,
                 Err(err) => {
@@ -1853,24 +1947,36 @@ impl Renderer {
         };
 
         // Reuse the persistent instance buffers; only upload when non-empty.
-        let quad_count = scene.quads.len() as u32;
+        let quad_instances: Vec<QuadInstance> = scene
+            .quads
+            .iter()
+            .copied()
+            .filter_map(quad_instance)
+            .collect();
+        let quad_count = quad_instances.len() as u32;
         if quad_count > 0 {
-            let quad_instances: Vec<QuadInstance> =
-                scene.quads.iter().copied().map(quad_instance).collect();
             self.quad_buffer
                 .write(device, queue, bytemuck::cast_slice(&quad_instances));
         }
-        let ui_quad_count = scene.ui_quads.len() as u32;
+        let ui_quad_instances: Vec<QuadInstance> = scene
+            .ui_quads
+            .iter()
+            .copied()
+            .filter_map(quad_instance)
+            .collect();
+        let ui_quad_count = ui_quad_instances.len() as u32;
         if ui_quad_count > 0 {
-            let ui_quad_instances: Vec<QuadInstance> =
-                scene.ui_quads.iter().copied().map(quad_instance).collect();
             self.ui_quad_buffer
                 .write(device, queue, bytemuck::cast_slice(&ui_quad_instances));
         }
-        let overlay_count = scene.overlays.len() as u32;
+        let overlay_instances: Vec<QuadInstance> = scene
+            .overlays
+            .iter()
+            .copied()
+            .filter_map(quad_instance)
+            .collect();
+        let overlay_count = overlay_instances.len() as u32;
         if overlay_count > 0 {
-            let overlay_instances: Vec<QuadInstance> =
-                scene.overlays.iter().copied().map(quad_instance).collect();
             self.overlay_buffer
                 .write(device, queue, bytemuck::cast_slice(&overlay_instances));
         }
@@ -1961,8 +2067,13 @@ impl Renderer {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    pass.set_pipeline(&self.kawase_down_pipeline);
-                    pass.set_bind_group(0, source, &[]);
+                    if level == 0 {
+                        pass.set_pipeline(&self.kawase_down_cover_pipeline);
+                    } else {
+                        pass.set_pipeline(&self.kawase_down_pipeline);
+                    }
+                    pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                    pass.set_bind_group(1, source, &[]);
                     pass.draw(0..6, 0..1);
                 }
                 for level in (1..active_blur_levels).rev() {
@@ -1983,7 +2094,8 @@ impl Renderer {
                         multiview_mask: None,
                     });
                     pass.set_pipeline(&self.kawase_up_pipeline);
-                    pass.set_bind_group(0, &chain.levels[level].bind_group, &[]);
+                    pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                    pass.set_bind_group(1, &chain.levels[level].bind_group, &[]);
                     pass.draw(0..6, 0..1);
                 }
             }
@@ -2218,10 +2330,24 @@ mod tests {
         let quad = Quad::rect(1.2, 2.3, 10.0, 1.5, [1.0; 4])
             .rounded(0.75)
             .rotated(angle);
-        let instance = quad_instance(quad);
+        let instance = quad_instance(quad).expect("visible quad");
         assert_eq!(instance.pos, [1.2, 2.3]);
         assert_eq!(instance.size, [10.0, 1.5]);
         assert_eq!(instance.params[2], angle);
+    }
+
+    #[test]
+    fn zero_size_quads_are_skipped() {
+        let mut quad = Quad::rect(2.0, 3.0, 0.0, 4.0, [1.0; 4]);
+        assert!(quad_instance(quad).is_none());
+        quad.w = 4.0;
+        quad.h = 0.0;
+        assert!(quad_instance(quad).is_none());
+        quad.w = -1.0;
+        assert!(quad_instance(quad).is_none());
+        quad.w = 4.0;
+        quad.h = 4.0;
+        assert!(quad_instance(quad).is_some());
     }
 
     #[test]
@@ -2230,12 +2356,12 @@ mod tests {
         assert_eq!(std::mem::size_of::<QuadInstance>(), 96);
         let quad = Quad::rect(0.0, 0.0, 8.0, 16.0, [1.0; 4])
             .procedural(ProceduralKind::BoxDrawing, [0x055 as f32, 1.5, 0x253C as f32, 0.0]);
-        let instance = quad_instance(quad);
+        let instance = quad_instance(quad).expect("visible quad");
         assert_eq!(instance.params[3], 1.0);
         assert_eq!(instance.pattern, [0x055 as f32, 1.5, 0x253C as f32, 0.0]);
         let curl = Quad::rect(0.0, 0.0, 8.0, 4.0, [1.0; 4])
             .procedural(ProceduralKind::Undercurl, [1.2, 1.0, 1.0, 0.0]);
-        assert_eq!(quad_instance(curl).params[3], 5.0);
+        assert_eq!(quad_instance(curl).expect("curl").params[3], 5.0);
     }
 
     #[test]

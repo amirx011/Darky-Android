@@ -84,6 +84,27 @@ CACHE="$(mkdir -p "$CACHE" && cd "$CACHE" && pwd)"
 OUT="$(mkdir -p "$OUT" && cd "$OUT" && pwd)"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1797465600}"
 
+check_page_alignment() {
+    local elf="$1"
+    local readelf="$2"
+    if [ ! -f "$elf" ]; then
+        echo "build-android-helper: missing ELF file: $elf" >&2
+        exit 1
+    fi
+    local aligns
+    aligns="$("$readelf" -l "$elf" | awk '$1 == "LOAD" { print $NF }')"
+    if [ -z "$aligns" ]; then
+        echo "build-android-helper: no PT_LOAD segments found in $elf" >&2
+        exit 1
+    fi
+    while IFS= read -r align; do
+        if [ $((align)) -lt 16384 ]; then
+            echo "build-android-helper: $elf has PT_LOAD alignment $align (< 16 KB)" >&2
+            exit 1
+        fi
+    done <<< "$aligns"
+}
+
 for abi in "${ABIS[@]}"; do
     case "$abi" in
         aarch64) clang_prefix="aarch64-linux-android" ;;
@@ -108,7 +129,8 @@ for abi in "${ABIS[@]}"; do
     rm -rf "$work"
     mkdir -p "$work" "$dest_dir"
     echo "==> [$abi] compiling static Darky guest helper"
-    "$cc" -static -O2 -Wall -Wextra -Werror -o "$work/darky" "$SOURCE"
+    "$cc" -static -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=16384 -o "$work/darky" "$SOURCE"
+    check_page_alignment "$work/darky" "$readelf"
     if "$readelf" -l "$work/darky" | grep -q 'INTERP'; then
         echo "build-android-helper: helper for $abi is not statically linked" >&2
         exit 1

@@ -746,8 +746,26 @@ fn install_starship_android_guest(home: &Path) -> Result<PathBuf, String> {
 // ─── Shell installation ─────────────────────────────────────────────
 
 #[cfg(target_os = "android")]
-static SHELL_APT_UPDATED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+const SHELL_APT_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+#[cfg(target_os = "android")]
+static SHELL_APT_UPDATED: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "android")]
+fn shell_apt_lists_fresh(now: std::time::Instant) -> bool {
+    SHELL_APT_UPDATED
+        .lock()
+        .ok()
+        .and_then(|updated| *updated)
+        .is_some_and(|updated| now.duration_since(updated) < SHELL_APT_TTL)
+}
+
+#[cfg(target_os = "android")]
+fn mark_shell_apt_updated(now: std::time::Instant) {
+    if let Ok(mut updated) = SHELL_APT_UPDATED.lock() {
+        *updated = Some(now);
+    }
+}
 
 fn short_error(output: &std::process::Output) -> String {
     let text = if output.stderr.is_empty() {
@@ -785,28 +803,31 @@ pub fn install_guest_shell(id: &str) -> Result<String, String> {
     if let Some(path) = darky_core::pty::android_guest_shell(id) {
         return Ok(path);
     }
-    if !SHELL_APT_UPDATED.load(std::sync::atomic::Ordering::Acquire) {
-        let update = crate::android::run_guest_package_command(&["/usr/bin/apt-get", "update"])?;
-        if !update.status.success() {
-            return Err(format!("apt-get update failed: {}", short_error(&update)));
+    crate::android::with_guest_package_lock(|| {
+        if !shell_apt_lists_fresh(std::time::Instant::now()) {
+            let update =
+                crate::android::run_guest_package_command(&["/usr/bin/apt-get", "update"])?;
+            if !update.status.success() {
+                return Err(format!("apt-get update failed: {}", short_error(&update)));
+            }
+            mark_shell_apt_updated(std::time::Instant::now());
         }
-        SHELL_APT_UPDATED.store(true, std::sync::atomic::Ordering::Release);
-    }
-    let install = crate::android::run_guest_package_command(&[
-        "/usr/bin/apt-get",
-        "install",
-        "--yes",
-        "--no-install-recommends",
-        package,
-    ])?;
-    if !install.status.success() {
-        return Err(format!(
-            "apt-get install {package} failed: {}",
-            short_error(&install)
-        ));
-    }
-    darky_core::pty::android_guest_shell(id)
-        .ok_or_else(|| format!("{package} was installed but no executable was found"))
+        let install = crate::android::run_guest_package_command(&[
+            "/usr/bin/apt-get",
+            "install",
+            "--yes",
+            "--no-install-recommends",
+            package,
+        ])?;
+        if !install.status.success() {
+            return Err(format!(
+                "apt-get install {package} failed: {}",
+                short_error(&install)
+            ));
+        }
+        darky_core::pty::android_guest_shell(id)
+            .ok_or_else(|| format!("{package} was installed but no executable was found"))
+    })
 }
 
 #[cfg(not(target_os = "android"))]

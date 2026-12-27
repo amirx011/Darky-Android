@@ -7,7 +7,10 @@ use crate::icons::{
     WIN_RESTORE_HOVER_ID, WIN_RESTORE_ID,
 };
 use crate::integrations::palette_short;
-use crate::{cell_in_selection, Selection, SelectionMode, TabInfo};
+use crate::{
+    cell_in_selection, LIST_OVERLAY_ROW_HEIGHT, PALETTE_ROW_HEIGHT, Selection, SelectionMode,
+    TAB_LIST_ROW_HEIGHT, TabInfo,
+};
 use darky_render::theme::{theme_for_color, COLOR_THEMES, MODES, STARSHIP_THEMES};
 use darky_render::{
     hex_to_rgb, procedural_glyph, rgba, undercurl_pattern, Config, FontFamily, ImageDraw,
@@ -19,6 +22,7 @@ use darky_term::{
 };
 use std::collections::HashMap;
 use unicode_bidi::{BidiClass, BidiInfo};
+use unicode_segmentation::UnicodeSegmentation;
 
 mod layout;
 mod overlays;
@@ -113,24 +117,9 @@ impl<'a> FrameBuilder<'a> {
     }
 
     fn elide(&mut self, text: &str, family: FontFamily, size: f32, max_w: f32) -> String {
-        if max_w <= 0.0 {
-            return String::new();
-        }
-        if self.measure_w(text, family, size) <= max_w {
-            return text.to_string();
-        }
-        let mut out = String::new();
-        for ch in text.chars() {
-            let mut candidate = out.clone();
-            candidate.push(ch);
-            candidate.push('…');
-            if self.measure_w(&candidate, family, size) > max_w {
-                break;
-            }
-            out.push(ch);
-        }
-        out.push('…');
-        out
+        elide_to_width(text, max_w, |candidate| {
+            self.measure_w(candidate, family, size)
+        })
     }
 
     fn wrap_text(
@@ -458,9 +447,69 @@ impl<'a> FrameBuilder<'a> {
 }
 
 
+/// Clip `text` to `max_w`, appending an ellipsis. The longest fitting prefix
+/// is found by binary search over grapheme cluster boundaries so complex
+/// clusters stay intact and measurement stays O(log n).
+fn elide_to_width<F>(text: &str, max_w: f32, mut measure: F) -> String
+where
+    F: FnMut(&str) -> f32,
+{
+    if max_w <= 0.0 {
+        return String::new();
+    }
+    if measure(text) <= max_w {
+        return text.to_string();
+    }
+    let boundaries: Vec<usize> = text
+        .grapheme_indices(true)
+        .map(|(index, _)| index)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let clusters = boundaries.len() - 1;
+    let mut lo = 0usize;
+    let mut hi = clusters;
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        let prefix = &text[..boundaries[mid]];
+        let mut candidate = String::with_capacity(prefix.len() + '…'.len_utf8());
+        candidate.push_str(prefix);
+        candidate.push('…');
+        if measure(&candidate) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let prefix = &text[..boundaries[lo]];
+    let mut out = String::with_capacity(prefix.len() + '…'.len_utf8());
+    out.push_str(prefix);
+    out.push('…');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elide_preserves_grapheme_clusters_and_uses_binary_search() {
+        let width = |value: &str| value.graphemes(true).count() as f32;
+        assert_eq!(elide_to_width("short", 10.0, width), "short");
+        assert_eq!(elide_to_width("short", 0.0, width), "");
+        let family = "👨‍👩‍👧‍👦abc";
+        assert_eq!(elide_to_width(family, 2.0, width), "👨‍👩‍👧‍👦…");
+        let combining = "e\u{0301}x";
+        assert_eq!(elide_to_width(combining, 1.5, width), "…");
+        let long = "x".repeat(128);
+        let mut calls = 0;
+        let mut counted = |value: &str| {
+            calls += 1;
+            width(value)
+        };
+        let elided = elide_to_width(&long, 32.0, &mut counted);
+        assert_eq!(elided, format!("{}…", "x".repeat(31)));
+        assert!(calls <= 10, "expected O(log n) measurements, got {calls}");
+    }
 
     fn cell_line(text: &str, cols: usize) -> Vec<Option<char>> {
         text.chars()
@@ -519,6 +568,48 @@ mod tests {
         assert!(!mask[9]);
         assert!(!mask[10]);
         assert!(!mask[11]);
+    }
+
+    #[test]
+    fn preedit_columns_use_unicode_display_width() {
+        assert_eq!(preedit_columns("", 0, 10), 0);
+        assert_eq!(preedit_columns("درود", 0, 10), 4);
+        // Wide CJK occupies two cells even though it is one scalar value.
+        assert_eq!(preedit_columns("界", 0, 10), 2);
+        // Combining marks do not add extra cells.
+        assert_eq!(preedit_columns("e\u{0301}", 0, 10), 1);
+        assert_eq!(preedit_columns("\u{0301}", 0, 10), 1);
+        // Clamp at the right edge, always reserving at least one cell.
+        assert_eq!(preedit_columns("سلام", 8, 10), 2);
+        assert_eq!(preedit_columns("سلام", 10, 10), 1);
+    }
+
+    #[test]
+    fn terminal_style_generation_tracks_alternate_screen() {
+        let mut term = Terminal::new(4, 2, 10);
+        let primary = terminal_base_style_generation(
+            &term,
+            None,
+            [0, 0, 0],
+            [255, 255, 255],
+            14.0,
+            18.0,
+            1.0,
+            0,
+        );
+        term.feed(b"\x1b[?1049h");
+        assert!(term.alt_active());
+        let alternate = terminal_base_style_generation(
+            &term,
+            None,
+            [0, 0, 0],
+            [255, 255, 255],
+            14.0,
+            18.0,
+            1.0,
+            0,
+        );
+        assert_ne!(primary, alternate);
     }
 
     #[test]
@@ -614,6 +705,15 @@ mod tests {
         let clamped = dropdown_menu_rect(button, 8, tiny, 1.0);
         assert_eq!(clamped.y, tiny.y + 4.0);
         assert_eq!(clamped.x, button.x);
+        assert!(clamped.bottom() <= tiny.bottom());
+        // A long menu clamps to the body height and scrolls its visible rows.
+        let short = Rect::new(0.0, 100.0, 340.0, 200.0);
+        let long = dropdown_menu_rect(button, 12, short, 1.0);
+        assert_eq!(long.h, short.h - 8.0);
+        assert!(long.y >= short.y + 4.0 && long.bottom() <= short.bottom() - 4.0);
+        let visible = super::dropdown_visible_items(long, 12, 1.0);
+        assert_eq!(visible, 6);
+        assert_eq!(super::dropdown_visible_items(long, 12, 1.0), 6);
     }
 
     #[test]

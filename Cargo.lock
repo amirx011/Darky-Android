@@ -401,6 +401,8 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-bidi",
+ "unicode-segmentation",
+ "unicode-width",
  "wgpu",
  "winit",
  "zip",

@@ -419,7 +419,7 @@ impl<'a> FrameBuilder<'a> {
             }
             if self.overlays.zoomed {
                 pills.push((
-                    "ZOOM".to_string(),
+                    self.msg().zoom_label.to_string(),
                     self.colors.accent,
                     HitAction::ZoomToggle,
                 ));
@@ -475,6 +475,7 @@ impl<'a> FrameBuilder<'a> {
             self.ui.hover_tab = None;
             return;
         }
+        let rtl = self.layout.rtl;
         let gap = 4.0 * s;
         let title_size = 12.0 * s;
         let close_w = 17.0 * s;
@@ -512,9 +513,8 @@ impl<'a> FrameBuilder<'a> {
                 .clamp(84.0 * s, max_w);
             natural.push(w);
         }
-        let total_gap = gap * (n.saturating_sub(1)) as f32;
         let min_tab_w = 56.0 * s;
-        let min_total = n as f32 * min_tab_w + total_gap;
+        let min_total = n as f32 * min_tab_w + gap * (n.saturating_sub(1)) as f32;
         // Every tab shares the strip until the 56dp floor; beyond that the
         // remaining tabs live behind an overflow button and scrollable list.
         let overflow = min_total > region.w + 0.5;
@@ -524,41 +524,66 @@ impl<'a> FrameBuilder<'a> {
         } else {
             region.w
         };
+        let strip_x = if overflow && rtl {
+            region.x + list_btn_w + gap
+        } else {
+            region.x
+        };
+        let strip_rect = Rect::new(strip_x, region.y, strip_w, region.h);
+        // Only tabs that can actually be shown contribute gap space; hidden
+        // overflow tabs must not shrink every visible tab.
+        let visible_tabs = if overflow {
+            (((strip_w + gap) / (min_tab_w + gap)).floor() as usize).clamp(1, n)
+        } else {
+            n
+        };
+        let total_gap = gap * (visible_tabs.saturating_sub(1)) as f32;
         let avail = (strip_w - total_gap).max(0.0);
         let natural_sum: f32 = natural.iter().sum();
-        let tab_w = if natural_sum <= avail {
+        let tab_w = if !overflow && natural_sum <= avail {
             None
         } else {
-            Some((avail / n as f32).max(min_tab_w))
+            Some((avail / visible_tabs as f32).max(min_tab_w))
         };
 
         let tab_h = 30.0 * s;
         let ty = region.y + (region.h - tab_h) * 0.5;
         let start = if overflow {
-            let unit_w = tab_w.unwrap_or(min_tab_w).min(max_w);
-            let fit = (((strip_w + gap) / (unit_w + gap)).floor() as usize).clamp(1, n);
             let active = self.active.min(n.saturating_sub(1));
-            if active < fit {
+            if active < visible_tabs {
                 0
             } else {
-                (active + 1 - fit).min(n.saturating_sub(fit))
+                (active + 1 - visible_tabs).min(n.saturating_sub(visible_tabs))
             }
         } else {
             0
         };
-        let mut x = region.x;
+        let mut cursor = if rtl {
+            strip_rect.right()
+        } else {
+            strip_rect.x
+        };
         let mut hover_tab = None;
+        let mut hovered_rect = None;
         for i in start..n {
             let mut w = tab_w.unwrap_or(natural[i]).min(max_w);
-            if i > start && x + w > region.x + strip_w + 0.5 {
-                break;
+            if i > start {
+                if rtl {
+                    if cursor - w < strip_rect.x - 0.5 {
+                        break;
+                    }
+                } else if cursor + w > strip_rect.x + strip_w + 0.5 {
+                    break;
+                }
             }
             w = w.min(strip_w.max(1.0));
-            let rect = Rect::new(x, ty, w, tab_h);
+            let rx = if rtl { cursor - w } else { cursor };
+            let rect = Rect::new(rx, ty, w, tab_h);
             let active = i == self.active;
             let hovered = self.hovered(&rect);
             if hovered {
                 hover_tab = Some(i);
+                hovered_rect = Some(rect);
             }
             let c = self.colors;
             if active {
@@ -577,8 +602,13 @@ impl<'a> FrameBuilder<'a> {
                 self.colors.muted
             };
             if let Some(rgb) = self.tabs[i].tab_color {
+                let color_x = if rtl {
+                    rect.right() - 6.0 * s
+                } else {
+                    rect.x + 3.0 * s
+                };
                 self.rounded(
-                    rect.x + 3.0 * s,
+                    color_x,
                     rect.y + 6.0 * s,
                     3.0 * s,
                     (rect.h - 12.0 * s).max(4.0 * s),
@@ -600,7 +630,11 @@ impl<'a> FrameBuilder<'a> {
                 status_w += 13.0 * s;
             }
             // Folder icon.
-            let fx = rect.x + pad_l;
+            let fx = if rtl {
+                rect.right() - pad_l - icon_w
+            } else {
+                rect.x + pad_l
+            };
             let fy = rect.center_y() - 5.0 * s;
             let folder = if active {
                 col(self.colors.accent, 0.95)
@@ -609,31 +643,44 @@ impl<'a> FrameBuilder<'a> {
             };
             self.rounded(fx + 5.0 * s, fy, 6.0 * s, 3.0 * s, 1.0 * s, folder);
             self.rounded(fx, fy + 2.0 * s, 13.0 * s, 8.0 * s, 2.0 * s, folder);
-            // Title.
-            let tx = fx + icon_w + icon_gap;
-            let title_avail =
-                (rect.right() - close_w - pad_r - 2.0 * s - status_w - tx).max(0.0);
-            let clip = Rect::new(tx - 1.0, rect.y, title_avail + 2.0, rect.h);
-            let _ = title_avail;
+            // Title, mirrored around the folder/close allocation in RTL.
+            let (title_left, title_avail, align) = if rtl {
+                let left = rect.x + pad_r + close_w + 2.0 * s + status_w;
+                let right = fx - icon_gap;
+                (left, (right - left).max(0.0), Align::End)
+            } else {
+                let left = fx + icon_w + icon_gap;
+                let right = rect.right() - close_w - pad_r - 2.0 * s - status_w;
+                (left, (right - left).max(0.0), Align::Start)
+            };
+            let clip = Rect::new(
+                title_left,
+                rect.y,
+                title_avail,
+                rect.h,
+            );
             let fallback = self.msg().default_tab;
             let title = if self.tabs[i].title.is_empty() {
                 fallback
             } else {
                 self.tabs[i].title
             };
-            let text_y = rect.y + (tab_h - title_size * 1.35) * 0.5;
-            self.text(
-                tx,
-                text_y,
+            self.text_aligned(
+                clip,
+                title,
                 title_size,
                 fg,
                 FontFamily::Ui,
-                title,
                 active,
+                align,
                 Some(clip.tuple()),
             );
             // Status dots sit between the title and the close button.
-            let mut dot_x = rect.right() - pad_r - close_w - 4.0 * s;
+            let mut dot_x = if rtl {
+                rect.x + pad_r + close_w + 4.0 * s
+            } else {
+                rect.right() - pad_r - close_w - 4.0 * s
+            };
             let dot_cy = rect.center_y();
             let dot_r = 3.0 * s;
             let status = [
@@ -645,20 +692,33 @@ impl<'a> FrameBuilder<'a> {
                 if !shown {
                     continue;
                 }
-                dot_x -= dot_r;
-                self.rounded(
-                    dot_x - dot_r,
-                    dot_cy - dot_r,
-                    dot_r * 2.0,
-                    dot_r * 2.0,
-                    dot_r,
-                    col(rgb, 0.98),
-                );
-                dot_x -= dot_r + 2.0 * s;
+                if rtl {
+                    dot_x += dot_r;
+                    self.rounded(
+                        dot_x - dot_r,
+                        dot_cy - dot_r,
+                        dot_r * 2.0,
+                        dot_r * 2.0,
+                        dot_r,
+                        col(rgb, 0.98),
+                    );
+                    dot_x += dot_r + 2.0 * s;
+                } else {
+                    dot_x -= dot_r;
+                    self.rounded(
+                        dot_x - dot_r,
+                        dot_cy - dot_r,
+                        dot_r * 2.0,
+                        dot_r * 2.0,
+                        dot_r,
+                        col(rgb, 0.98),
+                    );
+                    dot_x -= dot_r + 2.0 * s;
+                }
             }
             if self.tabs[i].read_only {
                 let lw = 8.0 * s;
-                let lx = dot_x - lw;
+                let lx = if rtl { dot_x } else { dot_x - lw };
                 let ly = rect.center_y() - 5.0 * s;
                 let lock_col = col(self.colors.fg, 0.8);
                 self.bordered(
@@ -675,7 +735,11 @@ impl<'a> FrameBuilder<'a> {
             }
             // Close button.
             let close_rect = Rect::new(
-                rect.right() - pad_r - close_w,
+                if rtl {
+                    rect.x + pad_r
+                } else {
+                    rect.right() - pad_r - close_w
+                },
                 rect.center_y() - close_w * 0.5,
                 close_w,
                 close_w,
@@ -723,11 +787,19 @@ impl<'a> FrameBuilder<'a> {
             }
             self.register(rect, HitAction::SelectTab(i), Some(region));
             self.register(close_hit, HitAction::CloseTab(i), Some(region));
-            x += w + gap;
+            if rtl {
+                cursor -= w + gap;
+            } else {
+                cursor += w + gap;
+            }
         }
         if overflow {
             let btn = Rect::new(
-                region.right() - list_btn_w,
+                if rtl {
+                    region.x
+                } else {
+                    region.right() - list_btn_w
+                },
                 ty,
                 list_btn_w,
                 tab_h,
@@ -770,12 +842,7 @@ impl<'a> FrameBuilder<'a> {
                     .as_ref()
                     .is_some_and(|(label, _)| *label == self.msg().close_tab);
                 if !path.is_empty() && !close_under {
-                    // Compute rect position again.
-                    let mut tx = region.x;
-                    for natural_w in natural.iter().take(i).skip(start) {
-                        let w = tab_w.unwrap_or(*natural_w).min(max_w);
-                        tx += w + gap;
-                    }
+                    let tab_rect = hovered_rect.unwrap_or(region);
                     let tw = self.measure_w(path, FontFamily::Ui, 11.0 * s);
                     let max_tw = 420.0 * s;
                     let label = if tw > max_tw {
@@ -792,10 +859,14 @@ impl<'a> FrameBuilder<'a> {
                     let lw = self.measure_w(&label, FontFamily::Ui, 11.0 * s);
                     let tip_w = lw + 18.0 * s;
                     let tip_h = 24.0 * s;
-                    let mut tip_x = tx;
-                    if tip_x + tip_w > self.layout.width - 6.0 * s {
-                        tip_x = (self.layout.width - 6.0 * s - tip_w).max(6.0 * s);
-                    }
+                    let min_x = 6.0 * s;
+                    let max_x = (self.layout.width - 6.0 * s - tip_w).max(min_x);
+                    let mut tip_x = if rtl {
+                        tab_rect.right() - tip_w
+                    } else {
+                        tab_rect.x
+                    };
+                    tip_x = tip_x.clamp(min_x, max_x);
                     let tip = Rect::new(
                         tip_x,
                         self.layout.insets.top + self.layout.topbar_h + 6.0 * s,
@@ -818,6 +889,8 @@ impl<'a> FrameBuilder<'a> {
             return;
         }
         let s = self.s();
+        let rtl = self.layout.rtl;
+        let align = if rtl { Align::End } else { Align::Start };
         let backdrop_h = if self.layout.mobile && self.layout.keybar.h > 0.0 {
             self.layout.keybar.y.max(0.0)
         } else {
@@ -828,7 +901,7 @@ impl<'a> FrameBuilder<'a> {
         self.register(area, HitAction::TabListDismiss, None);
         let avail = self.overlay_area();
         let w = (440.0 * s).min(avail.w);
-        let row_h = 36.0 * s;
+        let row_h = TAB_LIST_ROW_HEIGHT * s;
         let header_h = 46.0 * s;
         let footer_h = 36.0 * s;
         let pad = 10.0 * s;
@@ -855,22 +928,36 @@ impl<'a> FrameBuilder<'a> {
         );
         self.register(Rect::new(x, y, w, h), HitAction::Noop, None);
         let title = self.msg().tab_list_title;
-        self.text(
-            x + 16.0 * s,
-            y + 12.0 * s,
-            15.0 * s,
-            col(self.colors.fg, 0.98),
-            FontFamily::Ui,
-            title,
-            true,
-            Some((x + pad, y, x + w - pad, y + h)),
-        );
         let close_size = 30.0 * s;
         let close_btn = Rect::new(
-            x + w - pad - close_size,
+            if rtl {
+                x + pad
+            } else {
+                x + w - pad - close_size
+            },
             y + (header_h - close_size) * 0.5,
             close_size,
             close_size,
+        );
+        let title_left = if rtl {
+            close_btn.right() + 8.0 * s
+        } else {
+            x + pad
+        };
+        let title_right = if rtl {
+            x + w - pad
+        } else {
+            close_btn.x - 8.0 * s
+        };
+        self.text_aligned(
+            Rect::new(title_left, y + 12.0 * s, (title_right - title_left).max(1.0), 15.0 * s * 1.35),
+            title,
+            15.0 * s,
+            col(self.colors.fg, 0.98),
+            FontFamily::Ui,
+            true,
+            align,
+            Some((title_left, y, title_right.max(title_left), y + h)),
         );
         let close_hover = self.hovered(&close_btn);
         if close_hover {
@@ -928,7 +1015,11 @@ impl<'a> FrameBuilder<'a> {
             }
             if let Some(rgb) = self.tabs[index].tab_color {
                 self.rounded(
-                    rect.x + 6.0 * s,
+                    if rtl {
+                        rect.right() - 9.0 * s
+                    } else {
+                        rect.x + 6.0 * s
+                    },
                     rect.y + 8.0 * s,
                     3.0 * s,
                     (rect.h - 16.0 * s).max(4.0 * s),
@@ -945,10 +1036,14 @@ impl<'a> FrameBuilder<'a> {
             let close_w = 30.0 * s;
             let text_w = (rect.w - close_w - 20.0 * s).max(1.0);
             let shown = self.elide(label, FontFamily::Ui, 13.0 * s, text_w);
-            let text_y = rect.y + (rect.h - 13.0 * s * 1.35) * 0.5;
-            self.text(
-                rect.x + 16.0 * s,
-                text_y,
+            let text_left = if rtl {
+                rect.x + close_w + 4.0 * s
+            } else {
+                rect.x + 16.0 * s
+            };
+            self.text_aligned(
+                Rect::new(text_left, rect.y, text_w, rect.h),
+                &shown,
                 13.0 * s,
                 if active {
                     col(self.colors.fg, 1.0)
@@ -956,12 +1051,16 @@ impl<'a> FrameBuilder<'a> {
                     col(self.colors.fg, 0.88)
                 },
                 FontFamily::Ui,
-                &shown,
                 active,
+                align,
                 Some((rect.x, rect.y, rect.right(), rect.bottom())),
             );
             let row_close = Rect::new(
-                rect.right() - close_w,
+                if rtl {
+                    rect.x
+                } else {
+                    rect.right() - close_w
+                },
                 rect.center_y() - close_w * 0.5,
                 close_w,
                 close_w,
@@ -1005,8 +1104,17 @@ impl<'a> FrameBuilder<'a> {
         let btn_w = 38.0 * s;
         let btn_h = 28.0 * s;
         let by = footer_y + (footer_h - btn_h) * 0.5;
-        let up = Rect::new(x + pad, by, btn_w, btn_h);
-        let down = Rect::new(x + w - pad - btn_w, by, btn_w, btn_h);
+        let (up, down) = if rtl {
+            (
+                Rect::new(x + w - pad - btn_w, by, btn_w, btn_h),
+                Rect::new(x + pad, by, btn_w, btn_h),
+            )
+        } else {
+            (
+                Rect::new(x + pad, by, btn_w, btn_h),
+                Rect::new(x + w - pad - btn_w, by, btn_w, btn_h),
+            )
+        };
         let can_up = scroll > 0;
         let can_down = scroll + visible < n;
         for (rect, label, action, enabled) in [
@@ -1043,10 +1151,15 @@ impl<'a> FrameBuilder<'a> {
             }
         }
         let status = format!("{}–{} / {}", scroll + 1, scroll + visible, n);
+        let (status_left, status_right) = if rtl {
+            (down.right() + 6.0 * s, up.x - 6.0 * s)
+        } else {
+            (up.right() + 6.0 * s, down.x - 6.0 * s)
+        };
         let status_rect = Rect::new(
-            up.right() + 6.0 * s,
+            status_left,
             footer_y,
-            (down.x - up.right() - 12.0 * s).max(1.0),
+            (status_right - status_left).max(1.0),
             footer_h,
         );
         self.text_aligned(
@@ -1190,6 +1303,10 @@ impl<'a> FrameBuilder<'a> {
                 let label = match key {
                     MobileKey::Copy => msg.copy_action.to_string(),
                     MobileKey::Paste => msg.paste_action.to_string(),
+                    MobileKey::Hints => msg.key_hints.to_string(),
+                    MobileKey::Zoom => msg.key_zoom.to_string(),
+                    MobileKey::Broadcast => msg.key_broadcast.to_string(),
+                    MobileKey::ReadOnly => msg.key_read_only.to_string(),
                     _ => crate::mobile_key_label(key),
                 };
                 let family = match key {

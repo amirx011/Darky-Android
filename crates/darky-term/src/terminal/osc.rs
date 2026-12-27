@@ -36,16 +36,22 @@ impl Terminal {
         let mut parts = text.splitn(2, ';');
         let code = parts.next().unwrap_or("");
         let rest = parts.next().unwrap_or("");
+        // Titles are echoed back to the PTY by title-reporting queries, so they
+        // must never carry control bytes (OSC terminators, CR/LF, etc.).
+        let clean_title = |s: &str| -> String {
+            s.chars().filter(|c| !c.is_control()).collect()
+        };
         match code {
             "0" => {
-                self.title = rest.to_string();
-                self.icon_title = rest.to_string();
+                let title = clean_title(rest);
+                self.title = title.clone();
+                self.icon_title = title;
             }
             "1" => {
-                self.icon_title = rest.to_string();
+                self.icon_title = clean_title(rest);
             }
             "2" => {
-                self.title = rest.to_string();
+                self.title = clean_title(rest);
             }
             "7" => {
                 if let Some(cwd) = parse_osc7(rest) {
@@ -91,7 +97,7 @@ impl Terminal {
                     self.active_screen_mut().pen.hyperlink = Some(link_id);
                 }
             }
-            "10" | "11" | "12" | "17" | "19" | "117" | "119" => {
+            "10" | "11" | "12" | "17" | "19" | "110" | "111" | "112" | "117" | "119" => {
                 self.handle_osc_color(code, rest);
             }
             "30001" => {
@@ -168,18 +174,6 @@ impl Terminal {
                         }
                     }
                 }
-                self.touch_colors();
-            }
-            "110" => {
-                self.default_fg = self.base_fg;
-                self.touch_colors();
-            }
-            "111" => {
-                self.default_bg = self.base_bg;
-                self.touch_colors();
-            }
-            "112" => {
-                self.cursor_color = self.base_cursor;
                 self.touch_colors();
             }
             "133" => {
@@ -368,6 +362,10 @@ impl Terminal {
         let overflow = (y + span_rows).saturating_sub(self.rows);
         if overflow > 0 {
             self.scroll_up(overflow);
+            // Scroll the cursor up with the content so the full block starts
+            // at the pre-scroll row instead of pinning to the bottom row.
+            let y = self.active_screen().cursor_y.saturating_sub(overflow);
+            self.active_screen_mut().cursor_y = y;
         }
         let y = self.active_screen().cursor_y;
         let span_rows = span_rows.min(self.rows.saturating_sub(y).max(1));
@@ -616,73 +614,96 @@ impl Terminal {
         use base64::Engine as _;
 
         let mut kind = "";
-        let mut mime = "text/plain".to_string();
+        let mut mime_raw = "";
         let mut id: Option<String> = None;
         let mut total: Option<usize> = None;
         let mut last = false;
-        let mut payload = String::new();
-        let mut payload_started = false;
-        for field in rest.split(';') {
-            if !payload_started {
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        let mut legacy_payload = String::new();
+        let mut colon_payload: Option<&str> = None;
+        let mut data_value: Option<&str> = None;
+
+        let colon_split = rest.split_once(';');
+        let colon_style = match colon_split {
+            Some((head, _)) => head.contains(':'),
+            None => rest.contains(':') && rest.contains('='),
+        };
+        if colon_style {
+            let head = colon_split.map_or(rest, |(head, _)| head);
+            for field in head.split(':') {
                 if let Some((key, value)) = field.split_once('=') {
-                    match key {
-                        "type" => {
-                            kind = value;
-                            continue;
-                        }
-                        "mime" | "m" => {
-                            mime = value.to_string();
-                            continue;
-                        }
-                        "id" => {
-                            if !value.is_empty() && value.len() <= 64 {
-                                id = Some(value.to_string());
-                            }
-                            continue;
-                        }
-                        "len" | "size" => {
-                            total = value.parse::<usize>().ok();
-                            continue;
-                        }
-                        "f" | "final" | "last" | "done" | "end" => {
-                            last = value != "0";
-                            continue;
-                        }
-                        "data" => {
-                            payload.push_str(value);
-                            payload_started = true;
-                            continue;
-                        }
-                        _ => {}
-                    }
+                    pairs.push((key, value));
                 }
             }
-            payload_started = true;
-            payload.push_str(field);
-        }
-        let mime: String = mime
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '+' | '-' | '.'))
-            .take(64)
-            .collect();
-        let mime = if mime.is_empty() {
-            "text/plain".to_string()
+            colon_payload = colon_split.map(|(_, tail)| tail);
         } else {
-            mime
+            let mut payload_started = false;
+            for field in rest.split(';') {
+                if !payload_started {
+                    if let Some((key, value)) = field.split_once('=') {
+                        match key {
+                            "type" | "mime" | "m" | "id" | "len" | "size" | "f"
+                            | "final" | "last" | "done" | "end" | "loc" | "pw" | "name" => {
+                                pairs.push((key, value));
+                                continue;
+                            }
+                            "data" => {
+                                legacy_payload.push_str(value);
+                                payload_started = true;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                payload_started = true;
+                legacy_payload.push_str(field);
+            }
+        }
+
+        for (key, value) in pairs {
+            match key {
+                "type" => kind = value,
+                "mime" | "m" => mime_raw = value,
+                "id" => {
+                    if !value.is_empty() && value.len() <= 64 {
+                        id = Some(value.to_string());
+                    }
+                }
+                "len" | "size" => total = value.parse::<usize>().ok(),
+                "f" | "final" | "last" | "done" | "end" => last = value != "0",
+                "data" => data_value = Some(value),
+                _ => {}
+            }
+        }
+
+        let payload: &str = if colon_style {
+            data_value.or(colon_payload).unwrap_or("")
+        } else {
+            &legacy_payload
+        };
+        let explicit_mime = if mime_raw.is_empty() {
+            None
+        } else {
+            Some(decode_osc5522_mime(mime_raw))
         };
         let decoded = if payload.is_empty() {
-            None
-        } else if let Ok(bytes) = STANDARD.decode(&payload) {
+            Some(Vec::new())
+        } else if let Ok(bytes) = STANDARD.decode(payload) {
             Some(bytes)
         } else {
-            STANDARD_NO_PAD.decode(&payload).ok()
+            STANDARD_NO_PAD.decode(payload).ok()
         };
         const MAX_MIME_BYTES: usize = 4 * 1024 * 1024;
         match kind {
             "write" => {
                 let bytes = decoded.unwrap_or_default();
                 let had_payload = !payload.is_empty() || !bytes.is_empty();
-                self.mime_write = Some((mime.clone(), bytes, total));
+                self.mime_write = Some((
+                    explicit_mime.unwrap_or_default(),
+                    bytes,
+                    total,
+                ));
                 let complete = last
                     || self
                         .mime_write
@@ -693,16 +714,47 @@ impl Terminal {
                         });
                 if complete {
                     if let Some((mime, data, _)) = self.mime_write.take() {
+                        let mime = if mime.is_empty() {
+                            "text/plain".to_string()
+                        } else {
+                            mime
+                        };
                         self.push_mime_write(mime, data);
                     }
                 }
             }
             "wdata" => {
                 let Some(bytes) = decoded else { return };
-                if self.mime_write.is_none() {
-                    self.mime_write = Some((mime.clone(), Vec::new(), total));
+                let incoming_mime = explicit_mime.clone();
+                if let Some(incoming) = &incoming_mime {
+                    if self
+                        .mime_write
+                        .as_ref()
+                        .is_some_and(|(current, _, _)| !current.is_empty() && current != incoming)
+                    {
+                        if let Some((mime, data, _)) = self.mime_write.take() {
+                            self.push_mime_write(mime, data);
+                        }
+                    }
                 }
-                let mut flush = last;
+                if self.mime_write.is_none() {
+                    self.mime_write = Some((
+                        incoming_mime.clone().unwrap_or_default(),
+                        Vec::new(),
+                        total,
+                    ));
+                } else if let Some((current_mime, _, len)) = &mut self.mime_write {
+                    if current_mime.is_empty() {
+                        if let Some(incoming) = &incoming_mime {
+                            *current_mime = incoming.clone();
+                        }
+                    }
+                    if len.is_none() {
+                        *len = total;
+                    }
+                }
+                let end_packet = payload.is_empty() && mime_raw.is_empty();
+                let mut flush = last || end_packet;
                 if let Some((_, data, len)) = &mut self.mime_write {
                     if data.len().saturating_add(bytes.len()) <= MAX_MIME_BYTES {
                         data.extend_from_slice(&bytes);
@@ -715,14 +767,33 @@ impl Terminal {
                 }
                 if flush {
                     if let Some((mime, data, _)) = self.mime_write.take() {
+                        let mime = if mime.is_empty() {
+                            "text/plain".to_string()
+                        } else {
+                            mime
+                        };
                         self.push_mime_write(mime, data);
                     }
                 }
             }
             "read" => {
-                if self.mime_clipboard_requests.len() < 4 {
-                    self.mime_clipboard_requests
-                        .push(MimeClipboardRequest::Read { mime, id });
+                if payload.is_empty() {
+                    let mime = explicit_mime.unwrap_or_else(|| "text/plain".to_string());
+                    if self.mime_clipboard_requests.len() < 4 {
+                        self.mime_clipboard_requests
+                            .push(MimeClipboardRequest::Read { mime, id });
+                    }
+                } else if let Some(bytes) = decoded {
+                    if let Ok(list) = String::from_utf8(bytes) {
+                        for token in list.split_whitespace() {
+                            if self.mime_clipboard_requests.len() >= 4 {
+                                break;
+                            }
+                            let mime = sanitize_osc5522_mime(token);
+                            self.mime_clipboard_requests
+                                .push(MimeClipboardRequest::Read { mime, id: id.clone() });
+                        }
+                    }
                 }
             }
             // `rdata` is a terminal-to-application reply; apps may echo it in
@@ -741,53 +812,84 @@ impl Terminal {
     }
 
     pub(crate) fn handle_osc_color(&mut self, code: &str, rest: &str) {
+        // XTerm allows chaining dynamic colour parameters after the first
+        // code: OSC 10 ; fg ; bg ; cursor ST sets 10, 11 and 12 in turn.
+        if let Ok(base) = code.parse::<usize>() {
+            if (10..=19).contains(&base) {
+                let mut changed = false;
+                let mut selection_changed = false;
+                for (offset, spec) in rest.split(';').enumerate() {
+                    let index = base + offset;
+                    if index > 19 {
+                        break;
+                    }
+                    if spec == "?" {
+                        let Some(rgb) = self.dynamic_color(index) else {
+                            continue;
+                        };
+                        self.push_response(
+                            format!("\x1b]{};{}\x1b\\", index, format_rgb_osc(rgb)).as_bytes(),
+                        );
+                        continue;
+                    }
+                    let Some(rgb) = parse_osc_color(spec) else {
+                        continue;
+                    };
+                    match index {
+                        10 => {
+                            self.default_fg = rgb;
+                            changed = true;
+                        }
+                        11 => {
+                            self.default_bg = rgb;
+                            changed = true;
+                        }
+                        12 => {
+                            self.cursor_color = rgb;
+                            changed = true;
+                        }
+                        17 => {
+                            self.selection_bg = Some(rgb);
+                            changed = true;
+                            selection_changed = true;
+                        }
+                        19 => {
+                            self.selection_fg = Some(rgb);
+                            changed = true;
+                            selection_changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if changed {
+                    self.touch_colors();
+                }
+                if selection_changed {
+                    self.dirty = true;
+                }
+                return;
+            }
+        }
         match code {
-            "10" => {
-                if rest == "?" {
-                    let rgb = self.default_fg;
-                    self.push_response(format!("\x1b]10;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
-                } else if let Some(rgb) = parse_osc_color(rest) {
-                    self.default_fg = rgb;
-                    self.touch_colors();
-                }
+            "110" => {
+                self.default_fg = if self.reverse_video {
+                    self.base_bg
+                } else {
+                    self.base_fg
+                };
+                self.touch_colors();
             }
-            "11" => {
-                if rest == "?" {
-                    let rgb = self.default_bg;
-                    self.push_response(format!("\x1b]11;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
-                } else if let Some(rgb) = parse_osc_color(rest) {
-                    self.default_bg = rgb;
-                    self.touch_colors();
-                }
+            "111" => {
+                self.default_bg = if self.reverse_video {
+                    self.base_fg
+                } else {
+                    self.base_bg
+                };
+                self.touch_colors();
             }
-            "12" => {
-                if rest == "?" {
-                    let rgb = self.cursor_color;
-                    self.push_response(format!("\x1b]12;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
-                } else if let Some(rgb) = parse_osc_color(rest) {
-                    self.cursor_color = rgb;
-                    self.touch_colors();
-                }
-            }
-            "17" => {
-                if rest == "?" {
-                    let rgb = self.selection_bg.unwrap_or(self.base_bg);
-                    self.push_response(format!("\x1b]17;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
-                } else if let Some(rgb) = parse_osc_color(rest) {
-                    self.selection_bg = Some(rgb);
-                    self.touch_colors();
-                    self.dirty = true;
-                }
-            }
-            "19" => {
-                if rest == "?" {
-                    let rgb = self.selection_fg.unwrap_or(self.base_fg);
-                    self.push_response(format!("\x1b]19;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
-                } else if let Some(rgb) = parse_osc_color(rest) {
-                    self.selection_fg = Some(rgb);
-                    self.touch_colors();
-                    self.dirty = true;
-                }
+            "112" => {
+                self.cursor_color = self.base_cursor;
+                self.touch_colors();
             }
             "117" => {
                 self.selection_bg = None;
@@ -800,6 +902,17 @@ impl Terminal {
                 self.dirty = true;
             }
             _ => {}
+        }
+    }
+
+    fn dynamic_color(&self, index: usize) -> Option<Rgb> {
+        match index {
+            10 => Some(self.default_fg),
+            11 => Some(self.default_bg),
+            12 => Some(self.cursor_color),
+            17 => Some(self.selection_bg.unwrap_or(self.base_bg)),
+            19 => Some(self.selection_fg.unwrap_or(self.base_fg)),
+            _ => None,
         }
     }
 
@@ -890,6 +1003,44 @@ pub(crate) fn append_capped(target: &mut String, text: &str, max_chars: usize) {
         target.push(ch);
         count += 1;
     }
+}
+
+fn sanitize_osc5522_mime(input: &str) -> String {
+    let mime: String = input
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '+' | '-' | '.'))
+        .take(64)
+        .collect();
+    if mime.is_empty() {
+        "text/plain".to_string()
+    } else {
+        mime
+    }
+}
+
+fn decode_osc5522_mime(raw: &str) -> String {
+    use base64::Engine as _;
+    if !raw.is_empty()
+        && raw.len().is_multiple_of(4)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                let text = text.trim();
+                if text.contains('/')
+                    && text.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'-' | b'.')
+                    })
+                {
+                    return sanitize_osc5522_mime(text);
+                }
+            }
+        }
+    }
+    sanitize_osc5522_mime(raw)
 }
 
 pub(crate) fn parse_osc_color(spec: &str) -> Option<Rgb> {

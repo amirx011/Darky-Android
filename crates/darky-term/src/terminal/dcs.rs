@@ -25,7 +25,7 @@ impl Terminal {
                     self.scroll_up(overflow as usize);
                     y = y.saturating_sub(overflow).min(rows_n - 1);
                 }
-                self.set_cursor(x, y as usize);
+                self.set_cursor_physical(x, y as usize);
             }
             self.dirty = true;
         }
@@ -156,7 +156,7 @@ impl Terminal {
             let (cx, cy) = cursor;
             let y = (cy + img_rows - 1).min(self.rows - 1);
             let x = (cx + img_cols).min(self.cols - 1);
-            self.set_cursor(x, y);
+            self.set_cursor_physical(x, y);
         } else {
             let mut y = cursor.1 + img_rows;
             if y >= self.rows {
@@ -164,7 +164,7 @@ impl Terminal {
                 self.scroll_up(overflow);
                 y = self.rows - 1;
             }
-            self.set_cursor(0, y);
+            self.set_cursor_physical(0, y);
         }
         self.mark_all_dirty();
     }

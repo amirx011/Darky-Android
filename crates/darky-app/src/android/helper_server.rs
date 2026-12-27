@@ -3,6 +3,7 @@ use super::*;
 static HELPER_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static HELPER_RUNNING: AtomicBool = AtomicBool::new(false);
 static HELPER_THREADS: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+static HELPER_SERVER_THREAD: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static HELPER_SOCKET_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PACK_INSTALL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -27,7 +28,10 @@ pub(crate) fn url_allowed(url: &str) -> bool {
     false
 }
 
-pub(crate) fn dispatch_android_helper(args: &[String]) -> (i32, String, String) {
+pub(crate) fn dispatch_android_helper(
+    args: &[String],
+    client: Option<&UnixStream>,
+) -> (i32, String, String) {
     let Some(command) = args.first().map(String::as_str) else {
         return (0, String::new(), String::new());
     };
@@ -348,7 +352,7 @@ pub(crate) fn dispatch_android_helper(args: &[String]) -> (i32, String, String) 
         }
         "install-pack" => match args.get(1).map(String::as_str) {
             Some(pack) if args.len() == 2 => match helper_proto::pack_packages(pack) {
-                Some(packages) => dispatch_install_pack(pack, &packages),
+                Some(packages) => dispatch_install_pack(pack, &packages, client),
                 None => (
                     1,
                     String::new(),
@@ -378,7 +382,110 @@ pub(crate) fn dispatch_android_helper(args: &[String]) -> (i32, String, String) 
     }
 }
 
-fn dispatch_install_pack(pack: &str, packages: &[&str]) -> (i32, String, String) {
+fn guest_package_command_args(args: &[&str]) -> Vec<String> {
+    let mut argv = vec![
+        "/usr/bin/env".to_string(),
+        "DEBIAN_FRONTEND=noninteractive".to_string(),
+    ];
+    argv.extend(args.iter().map(|arg| (*arg).to_string()));
+    argv
+}
+
+fn client_disconnected(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut byte = 0u8;
+    // SAFETY: the stream owns a valid fd for the duration of this call and
+    // `byte` is a writable one-byte buffer. MSG_PEEK does not consume input.
+    let result = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            (&mut byte as *mut u8).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if result == 0 {
+        return true;
+    }
+    if result < 0 {
+        let err = std::io::Error::last_os_error();
+        return !matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted
+        );
+    }
+    false
+}
+
+fn run_guest_package_command_interruptible(
+    args: &[&str],
+    client: Option<&UnixStream>,
+) -> Result<std::process::Output, String> {
+    let Some(stream) = client else {
+        return run_guest_package_command(args);
+    };
+    let argv = guest_package_command_args(args);
+    let mut child = darky_core::pty::spawn_android_guest_command(&argv)?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut interrupted = false;
+    let status = loop {
+        if HELPER_SHUTDOWN.load(Ordering::SeqCst) || client_disconnected(stream) {
+            interrupted = true;
+            let _ = child.kill();
+            break child.wait().map_err(|err| format!("could not reap install command: {err}"));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("could not wait for install command: {err}"));
+            }
+        }
+    };
+    let _ = stream.set_read_timeout(Some(HELPER_IO_TIMEOUT));
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let mut stderr = stderr_thread.join().unwrap_or_default();
+    let status = status?;
+    if interrupted
+        && !String::from_utf8_lossy(&stderr).contains("interrupted")
+    {
+        if !stderr.is_empty() && !stderr.ends_with(b"\n") {
+            stderr.push(b'\n');
+        }
+        stderr.extend_from_slice(b"Darky helper: package installation interrupted\n");
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn dispatch_install_pack(
+    pack: &str,
+    packages: &[&str],
+    client: Option<&UnixStream>,
+) -> (i32, String, String) {
     if PACK_INSTALL_ACTIVE
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -396,45 +503,47 @@ fn dispatch_install_pack(pack: &str, packages: &[&str]) -> (i32, String, String)
         }
     }
     let _guard = PackInstallGuard;
-    let fmt_output = |output: std::process::Output| -> (i32, String, String) {
-        (
-            output.status.code().unwrap_or(1),
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
-    };
-    match run_guest_package_command(&["/usr/bin/apt-get", "update"]) {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => return fmt_output(output),
-        Err(err) => {
-            return (
+    with_guest_package_lock(|| {
+        let fmt_output = |output: std::process::Output| -> (i32, String, String) {
+            (
+                output.status.code().unwrap_or(1),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        match run_guest_package_command_interruptible(&["/usr/bin/apt-get", "update"], client) {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => return fmt_output(output),
+            Err(err) => {
+                return (
+                    1,
+                    String::new(),
+                    format!("Darky helper: could not update apt lists for pack {pack}: {err}\n"),
+                );
+            }
+        }
+        let mut command: Vec<&str> = vec![
+            "/usr/bin/apt-get",
+            "install",
+            "--yes",
+            "--no-install-recommends",
+        ];
+        command.extend(packages.iter().copied());
+        match run_guest_package_command_interruptible(&command, client) {
+            Ok(output) => {
+                let (code, stdout, stderr) = fmt_output(output);
+                if code == 0 {
+                    configure_guest_fastfetch();
+                }
+                (code, stdout, stderr)
+            }
+            Err(err) => (
                 1,
                 String::new(),
-                format!("Darky helper: could not update apt lists for pack {pack}: {err}\n"),
-            );
+                format!("Darky helper: could not install pack {pack}: {err}\n"),
+            ),
         }
-    }
-    let mut command: Vec<&str> = vec![
-        "/usr/bin/apt-get",
-        "install",
-        "--yes",
-        "--no-install-recommends",
-    ];
-    command.extend(packages.iter().copied());
-    match run_guest_package_command(&command) {
-        Ok(output) => {
-            let (code, stdout, stderr) = fmt_output(output);
-            if code == 0 {
-                configure_guest_fastfetch();
-            }
-            (code, stdout, stderr)
-        }
-        Err(err) => (
-            1,
-            String::new(),
-            format!("Darky helper: could not install pack {pack}: {err}\n"),
-        ),
-    }
+    })
 }
 
 pub(crate) fn read_helper_command(stream: &mut UnixStream) -> Result<(String, bool), (bool, String)> {
@@ -542,7 +651,7 @@ pub(crate) fn handle_helper_client(mut stream: UnixStream) {
     match read_helper_command(&mut stream) {
         Ok((command, framed)) => {
             let (code, stdout, stderr) = match parse_shell_words(&command) {
-                Ok(args) => dispatch_android_helper(&args),
+                Ok(args) => dispatch_android_helper(&args, Some(&stream)),
                 Err(err) => (
                     1,
                     String::new(),
@@ -624,7 +733,7 @@ pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
             Err(err) => log::warn!("could not start helper worker: {err}"),
         }
     }
-    match thread::Builder::new()
+    if let Ok(handle) = thread::Builder::new()
         .name("darky-helper-server".into())
         .spawn(move || {
             for incoming in listener.incoming() {
@@ -655,12 +764,14 @@ pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
             drop(tx);
             drop(listener);
             HELPER_RUNNING.store(false, Ordering::SeqCst);
-        }) {
-        Ok(handle) => handles.push(handle),
-        Err(err) => {
-            HELPER_RUNNING.store(false, Ordering::SeqCst);
-            log::warn!("could not start helper server thread: {err}");
+        })
+    {
+        if let Ok(mut slot) = HELPER_SERVER_THREAD.lock() {
+            *slot = Some(handle);
         }
+    } else {
+        HELPER_RUNNING.store(false, Ordering::SeqCst);
+        log::warn!("could not start helper server thread");
     }
     if let Ok(mut slot) = HELPER_THREADS.lock() {
         *slot = handles;
@@ -674,6 +785,8 @@ pub(crate) fn stop_android_helper_server() {
         return;
     }
     HELPER_SHUTDOWN.store(true, Ordering::SeqCst);
+    // Unblock any worker waiting on the file picker.
+    deliver_pick_result(None);
     if let Some(path) = HELPER_SOCKET_PATH
         .lock()
         .ok()
@@ -681,13 +794,20 @@ pub(crate) fn stop_android_helper_server() {
     {
         let _ = UnixStream::connect(&path);
     }
-    let handles = HELPER_THREADS
+    if let Some(handle) = HELPER_SERVER_THREAD
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+    {
+        let _ = handle.join();
+    }
+    // Worker threads may be blocked in pick-file or apt/proot child
+    // processes; the picker was unblocked above and install-pack kills its
+    // child on shutdown/disconnect, so do not join indefinitely here.
+    let _workers = HELPER_THREADS
         .lock()
         .map(|mut slot| std::mem::take(&mut *slot))
         .unwrap_or_default();
-    for handle in handles {
-        let _ = handle.join();
-    }
     HELPER_RUNNING.store(false, Ordering::SeqCst);
 }
 

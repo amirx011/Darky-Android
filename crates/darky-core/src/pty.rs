@@ -4,8 +4,8 @@ use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::SyncSender;
-use std::sync::Mutex;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,20 @@ pub(crate) fn default_guest_cwd(storage_access: bool, sdcard_present: bool) -> &
     }
 }
 
+/// Android exposes the same app data directory under both `/data/data` and
+/// `/data/user/0`. Normalize the alias so host-path comparisons keep working
+/// even when environment paths and Java/NDK paths disagree.
+fn canonical_android_data_path(path: &Path) -> PathBuf {
+    match path.strip_prefix("/data/user/0") {
+        Ok(rest) => {
+            let mut canonical = PathBuf::from("/data/data");
+            canonical.push(rest);
+            canonical
+        }
+        Err(_) => path.to_path_buf(),
+    }
+}
+
 fn map_host_to_guest(path: &Path, root: &Path, guest: &str) -> Option<String> {
     let rest = path.strip_prefix(root).ok()?;
     if rest.as_os_str().is_empty() {
@@ -100,40 +114,74 @@ fn map_host_to_guest(path: &Path, root: &Path, guest: &str) -> Option<String> {
 /// Translate a host path inside Darky's private data directory to the path
 /// the guest userland sees through proot binds.
 pub fn host_to_guest(path: &Path) -> String {
+    let path = canonical_android_data_path(path);
     if let Some(rootfs) = android_guest_host_rootfs() {
-        if let Some(mapped) = map_host_to_guest(path, &rootfs, GUEST_ROOT) {
+        let rootfs = canonical_android_data_path(&rootfs);
+        if let Some(mapped) = map_host_to_guest(&path, &rootfs, GUEST_ROOT) {
             return mapped;
         }
     }
     if let Some(cache) = android_guest_host_cache() {
-        if let Some(mapped) = map_host_to_guest(path, &cache, GUEST_CACHE) {
+        let cache = canonical_android_data_path(&cache);
+        if let Some(mapped) = map_host_to_guest(&path, &cache, GUEST_CACHE) {
             return mapped;
         }
     }
     if let Some(home) = android_guest_host_home() {
-        if let Some(mapped) = map_host_to_guest(path, &home, GUEST_HOME) {
+        let home = canonical_android_data_path(&home);
+        if let Some(mapped) = map_host_to_guest(&path, &home, GUEST_HOME) {
             return mapped;
         }
     }
     if let Some(apps) = android_guest_host_apps() {
-        if let Some(mapped) = map_host_to_guest(path, &apps, GUEST_RUN) {
+        let apps = canonical_android_data_path(&apps);
+        if let Some(mapped) = map_host_to_guest(&path, &apps, GUEST_RUN) {
             return mapped;
         }
     }
     if let Some(tmp) = android_guest_host_tmp() {
-        if let Some(mapped) = map_host_to_guest(path, &tmp, "/tmp") {
+        let tmp = canonical_android_data_path(&tmp);
+        if let Some(mapped) = map_host_to_guest(&path, &tmp, "/tmp") {
             return mapped;
         }
     }
-    if let (Some(data), Some(guest)) = (
-        env_path("DARKY_ANDROID_DATA"),
-        Some("/data/data/dev.darky.darky"),
-    ) {
-        if let Some(mapped) = map_host_to_guest(path, &data, guest) {
-            return mapped;
+    if let Some(data) = env_path("DARKY_ANDROID_DATA") {
+        let data = canonical_android_data_path(&data);
+        for sub in ["files", "cache"] {
+            let host = data.join(sub);
+            for alias in ["/data/data/dev.darky.darky", "/data/user/0/dev.darky.darky"] {
+                let guest = format!("{alias}/{sub}");
+                if let Some(mapped) = map_host_to_guest(&path, &host, &guest) {
+                    return mapped;
+                }
+            }
         }
     }
     path.to_string_lossy().into_owned()
+}
+
+/// Lexically normalize a guest path, resolving `.` and `..` relative to `/`
+/// so path mappings can never escape their configured guest prefix.
+fn normalize_guest_path(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
 }
 
 fn guest_path_map(path: &str, host: Option<PathBuf>, guest: &str) -> Option<PathBuf> {
@@ -151,7 +199,8 @@ fn guest_path_map(path: &str, host: Option<PathBuf>, guest: &str) -> Option<Path
 
 /// Translate a guest path to its real host location for filesystem checks.
 pub fn guest_to_host(path: &str) -> PathBuf {
-    let trimmed = path.trim_end_matches('/');
+    let normalized = normalize_guest_path(path);
+    let trimmed = normalized.trim_end_matches('/');
     let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
     if let Some(host) = guest_path_map(trimmed, android_guest_host_cache(), GUEST_CACHE) {
         return host;
@@ -192,9 +241,13 @@ pub fn guest_to_host(path: &str) -> PathBuf {
         }
     }
     if let Some(data) = env_path("DARKY_ANDROID_DATA") {
-        for alias in ["/data/data/dev.darky.darky", "/data/user/0/dev.darky.darky"] {
-            if let Some(host) = guest_path_map(trimmed, Some(data.clone()), alias) {
-                return host;
+        for sub in ["files", "cache"] {
+            let host = data.join(sub);
+            for alias in ["/data/data/dev.darky.darky", "/data/user/0/dev.darky.darky"] {
+                let guest = format!("{alias}/{sub}");
+                if let Some(host) = guest_path_map(trimmed, Some(host.clone()), &guest) {
+                    return host;
+                }
             }
         }
     }
@@ -256,10 +309,8 @@ fn android_guest_shell_from_link() -> Option<String> {
 /// guest binds when active.
 pub fn cwd_exists(cwd: &str) -> bool {
     if android_guest_active() {
-        let candidate = Path::new(cwd);
-        if candidate.is_dir() {
-            return true;
-        }
+        // Guest paths like /root or /sdcard must be translated first; checking
+        // the raw host path can succeed for an unrelated directory.
         guest_to_host(cwd).is_dir()
     } else {
         Path::new(cwd).is_dir()
@@ -458,8 +509,14 @@ pub fn android_guest_bind_args() -> Vec<OsString> {
         push_bind(&mut args, &cache, GUEST_CACHE);
     }
     if let Some(data) = env_path("DARKY_ANDROID_DATA") {
-        push_bind(&mut args, &data, "/data/data/dev.darky.darky");
-        push_bind(&mut args, &data, "/data/user/0/dev.darky.darky");
+        // Only expose the app's shared storage subdirectories, never
+        // shared_prefs/databases where tokens and private state live.
+        for sub in ["files", "cache"] {
+            let source = data.join(sub);
+            for alias in ["/data/data/dev.darky.darky", "/data/user/0/dev.darky.darky"] {
+                push_bind(&mut args, &source, &format!("{alias}/{sub}"));
+            }
+        }
     }
     for dir in [
         "/dev",
@@ -476,7 +533,9 @@ pub fn android_guest_bind_args() -> Vec<OsString> {
         "/mnt",
     ] {
         let path = Path::new(dir);
-        if path.exists() {
+        // Use symlink_metadata so bind-mounted/symlinked directories such as
+        // /sdcard still bind even when their target is currently unavailable.
+        if path.symlink_metadata().is_ok() {
             push_bind(&mut args, path, dir);
         }
     }
@@ -594,25 +653,39 @@ pub fn android_guest_launch_parts_env(
     Ok((argv, env, host_cwd))
 }
 
-/// Run a non-interactive command inside the Android guest and capture output.
-pub fn run_android_guest(guest_argv: &[String]) -> Result<std::process::Output, String> {
+/// Spawn a non-interactive command inside the Android guest with piped output.
+pub fn spawn_android_guest_command(
+    guest_argv: &[String],
+) -> Result<std::process::Child, String> {
     if !android_guest_active() {
         return Err("Android guest mode is not active".to_string());
     }
     let shell = PtyManager::resolve_shell(None);
     let (argv, env, cwd) = android_guest_launch_parts(
         Some(GUEST_HOME),
-        "xterm-256color",
+        "darky-256color",
         "15;0",
         &shell,
         guest_argv,
     )?;
     let mut cmd = std::process::Command::new(&argv[0]);
-    cmd.args(&argv[1..]).current_dir(cwd).env_clear();
+    cmd.args(&argv[1..])
+        .current_dir(cwd)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     for (key, value) in env {
         cmd.env(key, value);
     }
-    cmd.output()
+    cmd.spawn()
+        .map_err(|err| format!("could not run Android guest command: {err}"))
+}
+
+/// Run a non-interactive command inside the Android guest and capture output.
+pub fn run_android_guest(guest_argv: &[String]) -> Result<std::process::Output, String> {
+    spawn_android_guest_command(guest_argv)?
+        .wait_with_output()
         .map_err(|err| format!("could not run Android guest command: {err}"))
 }
 
@@ -626,8 +699,8 @@ pub enum PtyEvent {
 
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
-    writer: SyncSender<Vec<u8>>,
-    child: Box<dyn Child + Send + Sync>,
+    writer: Sender<Vec<u8>>,
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     pid: Option<u32>,
     reaped: bool,
     last_cwd: PathBuf,
@@ -770,7 +843,7 @@ impl PtyManager {
                 .unwrap_or_else(|| vec![shell.clone(), "-l".to_string()]);
             let (argv, env, host_cwd) = android_guest_launch_parts_env(
                 Some(&resolved_cwd.to_string_lossy()),
-                "xterm-256color",
+                "darky-256color",
                 colorfgbg,
                 &shell,
                 &guest_argv,
@@ -794,7 +867,7 @@ impl PtyManager {
                 }
                 None => CommandBuilder::new(&shell),
             };
-            cmd.env("TERM", "xterm-256color");
+            cmd.env("TERM", "darky-256color");
             cmd.env("COLORTERM", "truecolor");
             cmd.env("TERM_PROGRAM", "darky");
             cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
@@ -829,9 +902,13 @@ impl PtyManager {
             }
         };
         let pid = child.process_id();
+        let child = Arc::new(Mutex::new(child));
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
+        // Unbounded queue: the writer thread applies backpressure all the way
+        // to the PTY without the UI thread dropping input when the channel
+        // would otherwise be full (e.g. large bracketed pastes).
+        let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Vec<u8>>();
         if let Err(err) = thread::Builder::new()
             .name(format!("darky-pty-writer-{id}"))
             .spawn(move || {
@@ -846,20 +923,20 @@ impl PtyManager {
                 }
             })
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(mut child) = child.lock() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             return Err(format!("could not start PTY writer: {err}"));
         }
+        let reader_child = Arc::clone(&child);
         if let Err(err) = thread::Builder::new()
             .name(format!("darky-pty-{id}"))
             .spawn(move || {
                 let mut buf = [0u8; 8192];
                 loop {
                     match reader.read(&mut buf) {
-                        Ok(0) => {
-                            on_event(PtyEvent::Exit { code: None });
-                            break;
-                        }
+                        Ok(0) => break,
                         Ok(n) => {
                             on_event(PtyEvent::Data {
                                 data: buf[..n].to_vec(),
@@ -876,15 +953,24 @@ impl PtyManager {
                                     message: err.to_string(),
                                 });
                             }
-                            on_event(PtyEvent::Exit { code: None });
                             break;
                         }
                     }
                 }
+                // The PTY closes when the tracee shell exits, which can be
+                // before proot itself has finished. Wait for the child we
+                // spawned so the reported exit status is proot's real code.
+                let code = match reader_child.lock() {
+                    Ok(mut child) => child.wait().ok().map(|status| status.exit_code() as i32),
+                    Err(_) => None,
+                };
+                on_event(PtyEvent::Exit { code });
             })
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(mut child) = child.lock() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             return Err(format!("could not start PTY reader: {err}"));
         }
 
@@ -949,11 +1035,13 @@ impl PtyManager {
     /// a dedicated writer thread, so a shell that stops reading never blocks
     /// the UI thread.
     pub fn write_bytes(&self, id: u32, data: &[u8]) -> Result<(), String> {
-        let sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
-        let session = sessions.get(&id).ok_or("unknown terminal session")?;
-        session
-            .writer
-            .try_send(data.to_vec())
+        let writer = {
+            let sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
+            let session = sessions.get(&id).ok_or("unknown terminal session")?;
+            session.writer.clone()
+        };
+        writer
+            .send(data.to_vec())
             .map_err(|err| format!("could not write to terminal: {err}"))
     }
 
@@ -1011,7 +1099,11 @@ impl PtyManager {
     pub fn exit_code(&self, id: u32) -> Option<i32> {
         let mut sessions = self.sessions.lock().ok()?;
         let session = sessions.get_mut(&id)?;
-        let status = session.child.try_wait().ok().flatten();
+        let status = session
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut child| child.try_wait().ok().flatten());
         if status.is_some() {
             session.reaped = true;
             session.pid = None;
@@ -1025,10 +1117,15 @@ impl PtyManager {
             Err(_) => Vec::new(),
         };
         let mut live_children = Vec::with_capacity(drained.len());
-        for mut session in drained {
+        for session in drained {
             drop(session.writer);
             drop(session.master);
-            if session.reaped || matches!(session.child.try_wait(), Ok(Some(_))) {
+            let already_exited = session.reaped
+                || match session.child.lock() {
+                    Ok(mut child) => matches!(child.try_wait(), Ok(Some(_))),
+                    Err(_) => true,
+                };
+            if already_exited {
                 continue;
             }
             #[cfg(unix)]
@@ -1039,45 +1136,57 @@ impl PtyManager {
                     }
                 }
             }
-            live_children.push(session.child);
+            live_children.push((session.child, session.pid));
         }
         let deadline = Instant::now() + Duration::from_millis(500);
         while !live_children.is_empty() && Instant::now() < deadline {
-            live_children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+            live_children.retain(|(child, _)| match child.lock() {
+                Ok(mut child) => matches!(child.try_wait(), Ok(None)),
+                Err(_) => false,
+            });
             if !live_children.is_empty() {
                 thread::sleep(Duration::from_millis(15));
             }
         }
-        for mut child in live_children {
+        for (child_handle, pid) in live_children {
             // `portable_pty`'s kill() sends SIGHUP and then sleeps for up to
             // 200 ms before escalating, so use SIGKILL directly here to keep
             // the shared deadline for every session.
             #[cfg(unix)]
-            if let Some(pid) = child.process_id() {
+            if let Some(pid) = pid {
                 if pid > 1 && pid <= i32::MAX as u32 {
                     unsafe {
                         libc::kill(-(pid as i32), libc::SIGKILL);
                         libc::kill(pid as i32, libc::SIGKILL);
                     }
                 }
-            } else {
-                let _ = child.kill();
             }
-            #[cfg(not(unix))]
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(mut child) = child_handle.lock() {
+                #[cfg(not(unix))]
+                let _ = child.kill();
+                #[cfg(unix)]
+                if pid.is_none() {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+            }
         }
     }
 }
 
 /// Ask the child's process group to hang up, wait briefly for a clean exit,
 /// then kill it.
-fn reap_session(mut session: PtySession, grace: Duration) {
+fn reap_session(session: PtySession, grace: Duration) {
     // Close our ends first so the child sees EOF/HUP immediately instead of
     // staying blocked for the full grace period.
     drop(session.writer);
     drop(session.master);
-    if session.reaped || matches!(session.child.try_wait(), Ok(Some(_))) {
+    if session.reaped
+        || match session.child.lock() {
+            Ok(mut child) => matches!(child.try_wait(), Ok(Some(_))),
+            Err(_) => true,
+        }
+    {
         return;
     }
     #[cfg(unix)]
@@ -1091,16 +1200,23 @@ fn reap_session(mut session: PtySession, grace: Duration) {
     }
     let deadline = Instant::now() + grace;
     loop {
-        match session.child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            _ => break,
+        let state = match session.child.lock() {
+            Ok(mut child) => match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => 0,
+                Err(_) => 1,
+            },
+            Err(_) => 1,
+        };
+        if state != 0 || Instant::now() >= deadline {
+            break;
         }
+        thread::sleep(Duration::from_millis(20));
     }
-    let _ = session.child.kill();
-    let _ = session.child.wait();
+    if let Ok(mut child) = session.child.lock() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1443,6 +1559,120 @@ mod tests {
         assert!(android_storage_access());
         set_android_storage_access(false);
         assert!(!android_storage_access());
+    }
+
+    #[test]
+    fn normalize_guest_path_resolves_dot_components() {
+        assert_eq!(normalize_guest_path("/root/../usr/bin/ls"), "/usr/bin/ls");
+        assert_eq!(normalize_guest_path("/root/../../"), "/");
+        assert_eq!(normalize_guest_path("/root/./a//b/"), "/root/a/b");
+        assert_eq!(normalize_guest_path("relative/../x"), "x");
+        assert_eq!(normalize_guest_path("/../.."), "/");
+    }
+
+    #[test]
+    fn canonical_android_data_path_maps_user_zero_alias() {
+        assert_eq!(
+            canonical_android_data_path(Path::new("/data/user/0/dev.darky.darky/files/rootfs")),
+            PathBuf::from("/data/data/dev.darky.darky/files/rootfs")
+        );
+        assert_eq!(
+            canonical_android_data_path(Path::new("/data/data/dev.darky.darky/files/tmp")),
+            PathBuf::from("/data/data/dev.darky.darky/files/tmp")
+        );
+        assert_eq!(
+            canonical_android_data_path(Path::new("/tmp/other")),
+            PathBuf::from("/tmp/other")
+        );
+    }
+
+    #[test]
+    fn write_bytes_handles_large_queued_input_without_drops() {
+        let manager = PtyManager::new();
+        let (tx, rx) = mpsc::channel();
+        let id = manager
+            .spawn(
+                Some("/bin/sh".to_string()),
+                None,
+                Some(vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "stty raw -echo; printf 'READY\\n'; sleep 1; head -c 4000 | wc -c"
+                        .to_string(),
+                ]),
+                Vec::new(),
+                80,
+                24,
+                0,
+                0,
+                false,
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .expect("spawn reader command");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut output = String::new();
+        while Instant::now() < deadline && !output.contains("READY") {
+            if let Ok(PtyEvent::Data { data }) = rx.recv_timeout(Duration::from_millis(200)) {
+                output.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(output.contains("READY"), "got: {output:?}");
+        for _ in 0..2000 {
+            manager.write_bytes(id, b"ab").expect("queue input");
+        }
+        while Instant::now() < deadline && !output.contains("4000") {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(PtyEvent::Data { data }) => {
+                    output.push_str(&String::from_utf8_lossy(&data));
+                }
+                Ok(PtyEvent::Exit { .. }) if output.contains("4000") => break,
+                _ => {}
+            }
+        }
+        assert!(output.contains("4000"), "bytes dropped, got: {output:?}");
+        manager.close(id).unwrap();
+    }
+
+    #[test]
+    fn exit_event_reports_child_exit_code() {
+        let manager = PtyManager::new();
+        let (tx, rx) = mpsc::channel();
+        let id = manager
+            .spawn(
+                Some("/bin/sh".to_string()),
+                None,
+                Some(vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "exit 7".to_string(),
+                ]),
+                Vec::new(),
+                80,
+                24,
+                0,
+                0,
+                false,
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .expect("spawn exiting command");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut code = None;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(PtyEvent::Exit { code: exit_code }) => {
+                    code = exit_code;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(code, Some(7));
+        manager.close(id).unwrap();
     }
 
     #[test]

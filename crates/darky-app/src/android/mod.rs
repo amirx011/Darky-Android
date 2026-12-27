@@ -28,6 +28,7 @@ use crate::{App, ControlFlow, EventLoop};
 use jni::objects::{JObject, JString, JValue};
 use jni::vm::JavaVM;
 use jni::{jni_sig, jni_str};
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -71,6 +72,7 @@ static PICK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STORAGE_ACCESS_REQUESTED: AtomicBool = AtomicBool::new(false);
 static NETWORK_CHANGED: AtomicBool = AtomicBool::new(false);
 static RELOAD_SETTINGS: AtomicBool = AtomicBool::new(false);
+static PENDING_LOCALE: Mutex<Option<String>> = Mutex::new(None);
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static EVENT_LOOP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SYSTEM_LIGHT_TX: Mutex<Option<mpsc::Sender<Option<bool>>>> = Mutex::new(None);
@@ -95,13 +97,15 @@ static GUEST_SETUP: Mutex<GuestSetupState> = Mutex::new(GuestSetupState {
     progress: 0.0,
     error: None,
 });
+static GUEST_APT_LOCK: Mutex<()> = Mutex::new(());
 static GUEST_SETUP_RUNNING: AtomicBool = AtomicBool::new(false);
 static GUEST_SETUP_CANCEL: AtomicBool = AtomicBool::new(false);
 static GUEST_SETUP_THREAD: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 
 pub(crate) const ROOTFS_BACKUP_FILE: &str = "darky-rootfs-backup.zip";
-static ROOTFS_TASK_ACTIVE: AtomicBool = AtomicBool::new(false);
-static ROOTFS_TASK_RESULT: Mutex<Option<RootfsTaskOutcome>> = Mutex::new(None);
+static ROOTFS_BACKUP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ROOTFS_USAGE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ROOTFS_TASK_RESULT: Mutex<VecDeque<RootfsTaskOutcome>> = Mutex::new(VecDeque::new());
 
 #[derive(Clone, Debug)]
 pub(crate) enum RootfsTaskOutcome {
@@ -115,6 +119,14 @@ pub struct GuestSetupView {
     pub ready: bool,
     pub progress: f32,
     pub error: Option<String>,
+}
+
+/// True while the blocking guest-setup modal is on screen. Used by input
+/// handling to consume hardware key/Back events until setup finishes or the
+/// user retries from the failure UI.
+pub(crate) fn guest_setup_modal_active() -> bool {
+    let setup = guest_setup_view();
+    setup.active || setup.error.is_some()
 }
 
 
@@ -151,6 +163,16 @@ const HELPER_SYMLINKS: [&str; 21] = [
     "darky-rc-intent-enable",
     "darky-rc-intent-disable",
 ];
+
+/// Serialize every internal apt/dpkg operation so the background repair,
+/// helper `install-pack`, and shell installation paths cannot contend on
+/// dpkg's lock or interleave an `apt-get update` with another install.
+pub(crate) fn with_guest_package_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = GUEST_APT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f()
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct AndroidGuestPaths {
@@ -208,78 +230,14 @@ pub(crate) struct AndroidGuestPaths {
 
 
 const APT_SOURCES: &str = "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: http://deb.debian.org/debian-security\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n";
-const APT_CONF: &str = "APT::Sandbox::User \"root\";\nAcquire::Retries \"3\";\nDPkg::Options { \"--force-confdef\"; \"--force-confold\"; };\nDPkg::Post-Invoke { \"/usr/local/sbin/darky-dpkg-hook\"; };\n";
+const APT_CONF: &str = "APT::Sandbox::User \"root\";\nAcquire::Retries \"3\";\nDPkg::Lock::Timeout \"60\";\nDPkg::Options { \"--force-confdef\"; \"--force-confold\"; };\nDPkg::Post-Invoke { \"/usr/local/sbin/darky-dpkg-hook\"; };\n";
 const POLICY_RC_D: &str = "#!/bin/sh\nexit 101\n";
-const DPKG_HOOK_SH: &str = r#"#!/bin/sh
-# Darky: keep the zsh shell integration included after apt/dpkg changes.
-zshrc=/etc/zsh/zshrc
-hook_dir=/etc/zsh/zshrc.d
-hook="$hook_dir/00-darky-osc7.zsh"
-if [ -f "$zshrc" ]; then
-  if grep -Fq 'for __darky_hook in /etc/zsh/zshrc.d/*.zsh; do' "$zshrc"; then
-    sed 's|for __darky_hook in /etc/zsh/zshrc.d/\*\.zsh; do|for __darky_hook in /etc/zsh/zshrc.d/*.zsh(N); do|' "$zshrc" >"$zshrc.darky-tmp" &&
-      mv -f "$zshrc.darky-tmp" "$zshrc"
-  fi
-  if ! grep -q 'Darky shell integration' "$zshrc"; then
-    {
-      printf '\n# Darky shell integration: 00-darky-osc7.zsh\n'
-      printf 'for __darky_hook in /etc/zsh/zshrc.d/*.zsh(N); do\n'
-      printf '  [ -r "$__darky_hook" ] && source "$__darky_hook"\n'
-      printf 'done\n'
-      printf 'unset __darky_hook\n'
-    } >>"$zshrc"
-  fi
-fi
-if [ "$(id -u)" = 0 ] && [ -d "$hook_dir" ] && [ ! -e "$hook" ]; then
-  cat >"$hook" <<'ZSH'
-# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
-__darky_osc7_encode() {
-  local LC_ALL=C
-  local __darky_in="$1"
-  local __darky_out=
-  local __darky_ch
-  while [ -n "$__darky_in" ]; do
-    __darky_ch=${__darky_in%"${__darky_in#?}"}
-    __darky_in=${__darky_in#?}
-    case "$__darky_ch" in
-      [A-Za-z0-9._~/-]) __darky_out=$__darky_out$__darky_ch ;;
-      *) __darky_out=$__darky_out$(printf '%%%02X' "'$__darky_ch") ;;
-    esac
-  done
-  printf '%s' "$__darky_out"
-}
-__darky_osc7_emit() {
-  local __darky_host=${HOSTNAME:-}
-  [ -n "$__darky_host" ] || __darky_host=$(uname -n 2>/dev/null)
-  [ -n "$__darky_host" ] || __darky_host=darky
-  printf '\033]7;file://%s%s\033\\' "$__darky_host" "$(__darky_osc7_encode "$PWD")"
-}
-__darky_precmd() {
-  local __darky_status=$?
-  printf '\033]133;D;%s\033\\' "$__darky_status"
-  __darky_osc7_emit
-  printf '\033]133;A\033\\\033]133;B\033\\'
-  __darky_need_c=1
-}
-__darky_preexec() {
-  if [ "${__darky_need_c-0}" = 1 ]; then
-    __darky_need_c=0
-    printf '\033]133;C\033\\'
-  fi
-}
-if [ "${__darky_hooks_installed-0}" != 1 ]; then
-  autoload -Uz add-zsh-hook 2>/dev/null && {
-    add-zsh-hook precmd __darky_precmd
-    add-zsh-hook preexec __darky_preexec
-  }
-  __darky_hooks_installed=1
-fi
-ZSH
-fi
-exit 0
-"#;
+const DPKG_HOOK_SH: &str = include_str!("../../../../packaging/hooks/darky-dpkg-hook.sh");
 const OSC7_SH: &str = r#"# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
 __darky_osc7_encode() {
+  if [ -n "${ZSH_VERSION-}" ]; then
+    setopt localoptions nomultibyte
+  fi
   local LC_ALL=C
   local __darky_in="$1"
   local __darky_out=
@@ -308,16 +266,25 @@ __darky_precmd() {
   __darky_need_c=1
 }
 __darky_preexec() {
-  if [ "${__darky_need_c-0}" = 1 ]; then
-    __darky_need_c=0
-    printf '\033]133;C\033\\'
+  if [ "${__darky_need_c-0}" != 1 ]; then
+    return 0
   fi
+  # Bash fires DEBUG before PROMPT_COMMAND entries too; never treat those as
+  # a user command (Starship would otherwise get an early OSC 133;C).
+  case "${BASH_COMMAND-}" in
+    __darky_precmd|__darky_precmd\ *) return 0 ;;
+  esac
+  case ";${PROMPT_COMMAND-};" in
+    *";${BASH_COMMAND-};"*) return 0 ;;
+  esac
+  __darky_need_c=0
+  printf '\033]133;C\033\\'
 }
 if [ -n "${BASH_VERSION-}" ]; then
   if [ "${__darky_hooks_installed-0}" != 1 ]; then
     case ";${PROMPT_COMMAND-};" in
       *";__darky_precmd;"*) ;;
-      *) PROMPT_COMMAND="__darky_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+      *) PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND;}__darky_precmd" ;;
     esac
     trap '__darky_preexec' DEBUG
     __darky_hooks_installed=1
@@ -335,6 +302,7 @@ fi
 
 const OSC7_ZSH: &str = r#"# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
 __darky_osc7_encode() {
+  setopt localoptions nomultibyte
   local LC_ALL=C
   local __darky_in="$1"
   local __darky_out=

@@ -30,6 +30,13 @@ const MAX_PAYLOAD_B64: usize = if cfg!(target_os = "android") {
 };
 const MAX_PLACEMENTS: usize = 1024;
 const MAX_ANIMATION_FRAMES: usize = 1024;
+/// Gapless (gap_ms == 0, requested with negative `z`) frames must still yield
+/// to the event loop instead of scheduling an immediate re-entry forever.
+const MIN_ANIMATION_FRAME_MS: u64 = 10;
+
+fn animation_delay_ms(gap_ms: u32) -> Duration {
+    Duration::from_millis(gap_ms.max(MIN_ANIMATION_FRAME_MS as u32) as u64)
+}
 
 fn projected_total_with_frame(current_total: usize, evicted: usize, frame_len: usize) -> usize {
     current_total
@@ -141,6 +148,18 @@ impl Image {
             .len()
             .saturating_add(root_extra)
             .saturating_add(frames_bytes)
+    }
+
+    fn clear_animation(&mut self) {
+        self.frames.clear();
+        self.anim_state = AnimState::Stopped;
+        self.displayed_frame = 0;
+        self.loading_next_tick = None;
+        self.root_gap_ms = 100;
+        if let Some(root) = self.root_pixels.take() {
+            self.pixels = root;
+            self.generation = self.generation.wrapping_add(1).max(1);
+        }
     }
 }
 
@@ -330,8 +349,8 @@ impl KittyGraphics {
                         }
                         changed = true;
                         current_frame = next;
-                        let gap = image.frame_gap(current_frame) as u64;
-                        next_tick = now + Duration::from_millis(gap);
+                        let gap = image.frame_gap(current_frame);
+                        next_tick = now + animation_delay_ms(gap);
                         image.anim_state = AnimState::Running {
                             current_frame,
                             next_tick,
@@ -361,8 +380,8 @@ impl KittyGraphics {
                             break;
                         }
                         changed = true;
-                        let gap = image.frame_gap(next) as u64;
-                        image.loading_next_tick = Some(now + Duration::from_millis(gap));
+                        let gap = image.frame_gap(next);
+                        image.loading_next_tick = Some(now + animation_delay_ms(gap));
                         steps += 1;
                     }
                 }
@@ -453,11 +472,6 @@ impl KittyGraphics {
                 Some((k.trim().to_string(), v.trim().to_string()))
             })
             .collect();
-        let quiet = control
-            .iter()
-            .find(|(k, _)| k == "q")
-            .and_then(|(_, v)| v.parse::<u8>().ok())
-            .unwrap_or(0);
         let more = control
             .iter()
             .find(|(k, _)| k == "m")
@@ -505,6 +519,13 @@ impl KittyGraphics {
         }
         state.payload.push_str(&data);
         if state.payload.len() > MAX_PAYLOAD_B64 {
+            // Quiet mode may have been sent only on the first chunk.
+            let quiet = control
+                .iter()
+                .find(|(k, _)| k == "q")
+                .or_else(|| state.control.iter().find(|(k, _)| k == "q"))
+                .and_then(|(_, v)| v.parse::<u8>().ok())
+                .unwrap_or(0);
             self.chunk = None;
             self.chunk_aborted = true;
             self.reply(None, quiet, false, "EFBIG:payload too large");
@@ -534,6 +555,9 @@ impl KittyGraphics {
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.as_str())
         };
+        // Chunked commands commonly carry `q=1`/`q=2` only on the first
+        // chunk, so resolve quiet mode after merging all control keys.
+        let quiet = get("q").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
         let get_u32 = |key: &str| get(key).and_then(|v| v.parse::<u32>().ok());
         let get_i32 = |key: &str| get(key).and_then(|v| v.parse::<i32>().ok());
         let action = get("a").unwrap_or("t");
@@ -826,9 +850,9 @@ impl KittyGraphics {
                     if matches!(image.anim_state, AnimState::Loading)
                         && image.loading_next_tick.is_none()
                     {
-                        let gap = image.frame_gap(image.displayed_frame) as u64;
+                        let gap = image.frame_gap(image.displayed_frame);
                         image.loading_next_tick =
-                            Some(Instant::now() + Duration::from_millis(gap));
+                            Some(Instant::now() + animation_delay_ms(gap));
                     }
                 }
                 self.reply(Some(image_id), quiet, true, "OK");
@@ -881,18 +905,18 @@ impl KittyGraphics {
                             if !image.show_frame(idx) {
                                 err = Some("ENOENT:unknown frame");
                             } else {
-                                let gap = image.frame_gap(idx) as u64;
+                                let gap = image.frame_gap(idx);
                                 match image.anim_state.clone() {
                                     AnimState::Running { loops_left, .. } => {
                                         image.anim_state = AnimState::Running {
                                             current_frame: idx,
-                                            next_tick: now + Duration::from_millis(gap),
+                                            next_tick: now + animation_delay_ms(gap),
                                             loops_left,
                                         };
                                     }
                                     AnimState::Loading => {
                                         image.loading_next_tick =
-                                            Some(now + Duration::from_millis(gap));
+                                            Some(now + animation_delay_ms(gap));
                                     }
                                     AnimState::Stopped => {}
                                 }
@@ -912,10 +936,10 @@ impl KittyGraphics {
                                 if idx != image.displayed_frame {
                                     image.show_frame(idx);
                                 }
-                                let gap = image.frame_gap(idx) as u64;
+                                let gap = image.frame_gap(idx);
                                 image.anim_state = AnimState::Loading;
                                 image.loading_next_tick =
-                                    Some(now + Duration::from_millis(gap));
+                                    Some(now + animation_delay_ms(gap));
                             }
                             Some(3) => {
                                 let idx = c_idx
@@ -928,10 +952,10 @@ impl KittyGraphics {
                                     Some(v) if v > 1 => Some(v - 1),
                                     _ => None,
                                 };
-                                let gap = image.frame_gap(idx) as u64;
+                                let gap = image.frame_gap(idx);
                                 image.anim_state = AnimState::Running {
                                     current_frame: idx,
-                                    next_tick: now + Duration::from_millis(gap),
+                                    next_tick: now + animation_delay_ms(gap),
                                     loops_left,
                                 };
                                 image.loading_next_tick = None;
@@ -1192,7 +1216,10 @@ impl KittyGraphics {
                 if x_key.is_none() && y_key.is_none() && target_id.is_some() {
                     let id = target_id.unwrap();
                     self.placements.retain(|p| {
-                        if p.image_id == id && !p.virtual_placeholder {
+                        if p.image_id == id
+                            && !p.virtual_placeholder
+                            && p.alt_screen == alt_screen
+                        {
                             affected.push(p.image_id);
                             false
                         } else {
@@ -1204,7 +1231,7 @@ impl KittyGraphics {
                     let row = base_abs + y_key.unwrap_or(1).saturating_sub(1) as u64;
                     let images = &self.images;
                     self.placements.retain(|p| {
-                        if p.virtual_placeholder {
+                        if p.virtual_placeholder || p.alt_screen != alt_screen {
                             return true;
                         }
                         if placement_intersects_cell(p, images, cell_px, col, row) {
@@ -1228,6 +1255,7 @@ impl KittyGraphics {
                 self.placements.retain(|p| {
                     let same_z = z_filter.is_none_or(|z| p.z_index == z);
                     if !p.virtual_placeholder
+                        && p.alt_screen == alt_screen
                         && same_z
                         && placement_intersects_cell(p, images, cell_px, col, row)
                     {
@@ -1264,7 +1292,7 @@ impl KittyGraphics {
                 let mut affected = Vec::new();
                 let images = &self.images;
                 self.placements.retain(|p| {
-                    if p.virtual_placeholder {
+                    if p.virtual_placeholder || p.alt_screen != alt_screen {
                         return true;
                     }
                     let (cell_x, _, cols, _) = placement_grid_rect(p, images, cell_px);
@@ -1285,7 +1313,7 @@ impl KittyGraphics {
                 let mut affected = Vec::new();
                 let images = &self.images;
                 self.placements.retain(|p| {
-                    if p.virtual_placeholder {
+                    if p.virtual_placeholder || p.alt_screen != alt_screen {
                         return true;
                     }
                     let (_, _, _, rows) = placement_grid_rect(p, images, cell_px);
@@ -1306,7 +1334,10 @@ impl KittyGraphics {
                 let z = get("z").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
                 let mut affected = Vec::new();
                 self.placements.retain(|p| {
-                    if !p.virtual_placeholder && p.z_index == z {
+                    if !p.virtual_placeholder
+                        && p.alt_screen == alt_screen
+                        && p.z_index == z
+                    {
                         affected.push(p.image_id);
                         false
                     } else {
@@ -1320,20 +1351,17 @@ impl KittyGraphics {
             "f" | "F" => {
                 if image_id != 0 {
                     if let Some(image) = self.images.get_mut(&image_id) {
-                        image.frames.clear();
-                        image.anim_state = AnimState::Stopped;
+                        image.clear_animation();
                     }
                 } else if image_number != 0 {
                     if let Some(&id) = self.number_to_id.get(&image_number) {
                         if let Some(image) = self.images.get_mut(&id) {
-                            image.frames.clear();
-                            image.anim_state = AnimState::Stopped;
+                            image.clear_animation();
                         }
                     }
                 } else if what == "F" {
                     for image in self.images.values_mut() {
-                        image.frames.clear();
-                        image.anim_state = AnimState::Stopped;
+                        image.clear_animation();
                     }
                 }
             }
@@ -1342,6 +1370,7 @@ impl KittyGraphics {
                 let images = &self.images;
                 self.placements.retain(|p| {
                     if !p.virtual_placeholder
+                        && p.alt_screen == alt_screen
                         && placement_intersects_cell(p, images, cell_px, cursor.0, abs_row)
                     {
                         affected.push(p.image_id);
@@ -1954,6 +1983,18 @@ mod tests {
         assert_eq!(
             graphics.responses.concat(),
             b"\x1b_Gi=1,p=2;OK\x1b\\"
+        );
+    }
+
+    #[test]
+    fn chunked_quiet_mode_from_first_chunk_suppresses_reply() {
+        let mut graphics = KittyGraphics::new();
+        graphics.handle_apc(b"Ga=q,i=1,q=1,m=1;", (0, 0), 0, (10, 10), false);
+        assert!(graphics.responses.is_empty());
+        graphics.handle_apc(b"Gm=0;", (0, 0), 0, (10, 10), false);
+        assert!(
+            graphics.responses.is_empty(),
+            "quiet=1 from first chunk should suppress final OK reply"
         );
     }
 }

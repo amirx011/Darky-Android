@@ -2,7 +2,8 @@
 //! `darky rc` helper subcommand and the Android Intent bridge.
 
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -121,14 +122,9 @@ pub struct RcEnvelope {
     pub reply_tx: Sender<RcReply>,
 }
 
-type Queue = (Sender<RcEnvelope>, Mutex<Receiver<RcEnvelope>>);
-
-fn queue() -> &'static Queue {
-    static QUEUE: OnceLock<Queue> = OnceLock::new();
-    QUEUE.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<RcEnvelope>();
-        (tx, Mutex::new(rx))
-    })
+fn queue() -> &'static Mutex<VecDeque<RcEnvelope>> {
+    static QUEUE: OnceLock<Mutex<VecDeque<RcEnvelope>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
 /// Queue a command for the app event loop. Blocks until the app replies or
@@ -136,8 +132,9 @@ fn queue() -> &'static Queue {
 #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 pub fn submit_command(cmd: RcCommand, timeout: Duration) -> RcReply {
     let (reply_tx, reply_rx) = mpsc::channel();
-    if queue().0.send(RcEnvelope { cmd, reply_tx }).is_err() {
-        return RcReply::error("remote control queue unavailable");
+    match queue().lock() {
+        Ok(mut queue) => queue.push_back(RcEnvelope { cmd, reply_tx }),
+        Err(_) => return RcReply::error("remote control queue unavailable"),
     }
     crate::wake_event_loop();
     match reply_rx.recv_timeout(timeout) {
@@ -151,20 +148,33 @@ pub fn submit_command(cmd: RcCommand, timeout: Duration) -> RcReply {
 #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 pub fn submit_command_async(cmd: RcCommand) {
     let (reply_tx, _reply_rx) = mpsc::channel();
-    if queue().0.send(RcEnvelope { cmd, reply_tx }).is_ok() {
+    let queued = match queue().lock() {
+        Ok(mut queue) => {
+            queue.push_back(RcEnvelope { cmd, reply_tx });
+            true
+        }
+        Err(_) => false,
+    };
+    if queued {
         crate::wake_event_loop();
     }
 }
 
+/// Whether commands are waiting for the event loop to drain them.
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+pub fn has_pending_requests() -> bool {
+    queue()
+        .lock()
+        .map(|queue| !queue.is_empty())
+        .unwrap_or(false)
+}
+
 /// Drain commands queued by helper workers; called from `proxy_wake_up`.
 pub fn take_requests() -> Vec<RcEnvelope> {
-    let mut out = Vec::new();
-    if let Ok(rx) = queue().1.lock() {
-        while let Ok(envelope) = rx.try_recv() {
-            out.push(envelope);
-        }
-    }
-    out
+    queue()
+        .lock()
+        .map(|mut queue| queue.drain(..).collect())
+        .unwrap_or_default()
 }
 
 #[allow(dead_code)]
@@ -223,15 +233,17 @@ fn take_option(args: &[String]) -> (Vec<String>, Vec<String>) {
                     let value = iter.next().cloned().unwrap_or_default();
                     options.push(format!("--{rest}={value}"));
                 }
-            } else if matches!(rest, "block" | "wait" | "hold" | "yolo") {
-                options.push(arg.clone());
-            } else {
-                // Preserve `--flags` belonging to the launched argv or sent text.
-                positional.push(arg.clone());
+                continue;
             }
-        } else {
-            positional.push(arg.clone());
+            if matches!(rest, "block" | "wait" | "hold" | "yolo") {
+                options.push(arg.clone());
+                continue;
+            }
         }
+        // The first positional argument (or unknown `--flag`) starts the
+        // command payload. Everything from here on belongs to it verbatim.
+        positional.push(arg.clone());
+        end_of_options = true;
     }
     (options, positional)
 }
@@ -245,16 +257,21 @@ fn opt_value(options: &[String], key: &str) -> Option<String> {
 }
 
 #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
-fn opt_tab(options: &[String], match_spec: &mut Option<String>) -> Option<usize> {
+fn opt_tab(
+    options: &[String],
+    match_spec: &mut Option<String>,
+) -> Result<Option<usize>, String> {
     if let Some(value) = opt_value(options, "match") {
         *match_spec = Some(value);
     }
-    if let Some(value) = opt_value(options, "tab") {
-        if let Ok(id) = value.parse::<usize>() {
-            return Some(id);
-        }
-    }
-    None
+    let Some(value) = opt_value(options, "tab") else {
+        return Ok(None);
+    };
+    value
+        .trim()
+        .parse::<usize>()
+        .map(Some)
+        .map_err(|_| format!("invalid tab id: {value}"))
 }
 
 /// Parse `darky rc ...` arguments (words after `rc`) into an `RcCommand`.
@@ -285,7 +302,7 @@ pub fn command_from_args(args: &[String]) -> Result<RcCommand, String> {
             })
         }
         "send-text" => {
-            let tab_id = opt_tab(&options, &mut match_spec);
+            let tab_id = opt_tab(&options, &mut match_spec)?;
             let text = positional.join(" ");
             if text.is_empty() {
                 return Err("send-text needs text".to_string());
@@ -296,21 +313,30 @@ pub fn command_from_args(args: &[String]) -> Result<RcCommand, String> {
                 text,
             })
         }
-        "get-text" => Ok(RcCommand::GetText {
-            tab_id: opt_tab(&options, &mut match_spec),
-            match_spec,
-            extent: opt_value(&options, "extent").unwrap_or_else(|| "screen".to_string()),
-        }),
-        "focus-window" => Ok(RcCommand::FocusWindow {
-            tab_id: opt_tab(&options, &mut match_spec),
-            match_spec,
-        }),
-        "close-window" => Ok(RcCommand::CloseWindow {
-            tab_id: opt_tab(&options, &mut match_spec),
-            match_spec,
-        }),
+        "get-text" => {
+            let tab_id = opt_tab(&options, &mut match_spec)?;
+            Ok(RcCommand::GetText {
+                tab_id,
+                match_spec,
+                extent: opt_value(&options, "extent").unwrap_or_else(|| "screen".to_string()),
+            })
+        }
+        "focus-window" => {
+            let tab_id = opt_tab(&options, &mut match_spec)?;
+            Ok(RcCommand::FocusWindow {
+                tab_id,
+                match_spec,
+            })
+        }
+        "close-window" => {
+            let tab_id = opt_tab(&options, &mut match_spec)?;
+            Ok(RcCommand::CloseWindow {
+                tab_id,
+                match_spec,
+            })
+        }
         "set-tab-title" => {
-            let tab_id = opt_tab(&options, &mut match_spec);
+            let tab_id = opt_tab(&options, &mut match_spec)?;
             let title = positional.join(" ");
             if title.is_empty() {
                 return Err("set-tab-title needs a title".to_string());
@@ -497,6 +523,65 @@ mod tests {
                 text: "cargo test --workspace".into(),
             }
         );
+    }
+
+    #[test]
+    fn cli_options_stop_at_payload_and_reject_invalid_tab() {
+        let launch = command_from_args(&words(
+            "launch --type=tab -- bash --title injected --tab=7",
+        ))
+        .unwrap();
+        assert_eq!(
+            launch,
+            RcCommand::Launch {
+                kind: "tab".into(),
+                cwd: None,
+                title: None,
+                profile: None,
+                argv: vec![
+                    "bash".into(),
+                    "--title".into(),
+                    "injected".into(),
+                    "--tab=7".into(),
+                ],
+            }
+        );
+        let launch = command_from_args(&words("launch git --cwd /tmp")).unwrap();
+        assert_eq!(
+            launch,
+            RcCommand::Launch {
+                kind: "tab".into(),
+                cwd: None,
+                title: None,
+                profile: None,
+                argv: vec!["git".into(), "--cwd".into(), "/tmp".into()],
+            }
+        );
+        let send = command_from_args(&words(
+            "send-text --tab=3 echo --match=title:x --cwd /nowhere",
+        ))
+        .unwrap();
+        assert_eq!(
+            send,
+            RcCommand::SendText {
+                tab_id: Some(3),
+                match_spec: None,
+                text: "echo --match=title:x --cwd /nowhere".into(),
+            }
+        );
+        for command in [
+            "send-text --tab=abc hi",
+            "get-text --tab=abc",
+            "focus-window --tab=abc",
+            "close-window --tab=abc",
+            "set-tab-title --tab=abc title",
+            "send-text --tab= hi",
+        ] {
+            assert!(
+                command_from_args(&words(command)).is_err(),
+                "{command} should fail"
+            );
+        }
     }
 
     #[test]

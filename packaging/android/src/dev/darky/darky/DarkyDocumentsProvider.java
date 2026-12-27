@@ -1,5 +1,6 @@
 package dev.darky.darky;
 
+import android.content.ContentResolver;
 import android.content.Context;
 import android.database.Cursor;
 import android.database.MatrixCursor;
@@ -67,6 +68,26 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
             }
         }
         return false;
+    }
+
+    private void notifyDocumentChanged(String documentId, String parentDocumentId) {
+        Context context = getContext();
+        if (context == null) {
+            return;
+        }
+        ContentResolver resolver = context.getContentResolver();
+        if (resolver == null) {
+            return;
+        }
+        if (documentId != null && !documentId.isEmpty()) {
+            resolver.notifyChange(
+                    DocumentsContract.buildDocumentUri(AUTHORITY, documentId), null);
+        }
+        if (parentDocumentId != null && !parentDocumentId.isEmpty()) {
+            resolver.notifyChange(
+                    DocumentsContract.buildChildDocumentsUri(AUTHORITY, parentDocumentId),
+                    null);
+        }
     }
 
     private static File guestHome(Context context) throws FileNotFoundException {
@@ -428,7 +449,7 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
         if (!isInside(root, target)) {
             throw new FileNotFoundException("document outside guest home");
         }
-        if (target.exists()) {
+        if (pathExists(target)) {
             throw new FileNotFoundException("document already exists");
         }
         try {
@@ -442,7 +463,9 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
         } catch (IOException err) {
             throw new FileNotFoundException("could not create document");
         }
-        return documentIdFor(root, target);
+        String newId = documentIdFor(root, target);
+        notifyDocumentChanged(newId, parentDocumentId);
+        return newId;
     }
 
     private static boolean deleteRecursive(File file) {
@@ -475,9 +498,19 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
         if (!pathExists(file)) {
             throw new FileNotFoundException("document does not exist");
         }
+        String parentId = null;
+        try {
+            File parent = file.getParentFile();
+            if (parent != null) {
+                parentId = documentIdFor(root, parent);
+            }
+        } catch (FileNotFoundException ignored) {
+            // The parent may be unavailable; still report the deleted document.
+        }
         if (!deleteRecursive(file)) {
             throw new FileNotFoundException("could not delete document");
         }
+        notifyDocumentChanged(documentId, parentId);
     }
 
     @Override
@@ -508,10 +541,12 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
         if (!isInside(root, target)) {
             throw new FileNotFoundException("document outside guest home");
         }
+        String oldId = documentIdFor(root, file);
+        String parentId = documentIdFor(root, parent);
         try {
-            boolean same = target.exists()
+            boolean same = pathExists(target)
                     && target.getCanonicalFile().equals(file.getCanonicalFile());
-            if (target.exists() && !same) {
+            if (pathExists(target) && !same) {
                 throw new FileNotFoundException("destination already exists");
             }
             if (!same && !file.renameTo(target)) {
@@ -520,7 +555,10 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
         } catch (IOException err) {
             throw new FileNotFoundException("could not rename document");
         }
-        return documentIdFor(root, target);
+        String newId = documentIdFor(root, target);
+        notifyDocumentChanged(oldId, null);
+        notifyDocumentChanged(newId, parentId);
+        return newId;
     }
 
     @Override

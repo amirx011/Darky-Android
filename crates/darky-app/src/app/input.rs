@@ -230,6 +230,10 @@ impl App {
     /// modal/overlay is currently open so soft-keyboard edits never leak into
     /// the background shell.
     fn handle_overlay_ime_key(&mut self, code: u32, mods: u8) -> bool {
+        #[cfg(target_os = "android")]
+        if crate::android::guest_setup_modal_active() {
+            return true;
+        }
         let shift = (mods & KITTY_MOD_SHIFT) != 0;
         if self.ui.android_help {
             if code == KITTY_KEY_ESCAPE {
@@ -280,7 +284,7 @@ impl App {
                 }
                 KITTY_KEY_DOWN => {
                     let visible = self.ui.tab_list_visible.max(1);
-                    let max_scroll = self.tabs.len().saturating_sub(visible);
+                    let max_scroll = self.group_count().saturating_sub(visible);
                     self.ui.tab_list_scroll = (self.ui.tab_list_scroll + 1).min(max_scroll);
                     self.request_redraw();
                 }
@@ -328,17 +332,20 @@ impl App {
                 KITTY_KEY_UP => {
                     let n = self.list_entries.len();
                     self.list_selected = list_selection_step(self.list_selected, n, -1);
+                    self.ensure_list_selection_visible();
                     self.request_redraw();
                 }
                 KITTY_KEY_DOWN => {
                     let n = self.list_entries.len();
                     self.list_selected = list_selection_step(self.list_selected, n, 1);
+                    self.ensure_list_selection_visible();
                     self.request_redraw();
                 }
                 KITTY_KEY_PAGE_UP => {
                     if !self.list_entries.is_empty() {
                         self.list_selected = self.list_selected.saturating_sub(8);
                     }
+                    self.ensure_list_selection_visible();
                     self.request_redraw();
                 }
                 KITTY_KEY_PAGE_DOWN => {
@@ -346,14 +353,17 @@ impl App {
                     if n > 0 {
                         self.list_selected = (self.list_selected + 8).min(n - 1);
                     }
+                    self.ensure_list_selection_visible();
                     self.request_redraw();
                 }
                 KITTY_KEY_HOME => {
                     self.list_selected = 0;
+                    self.ensure_list_selection_visible();
                     self.request_redraw();
                 }
                 KITTY_KEY_END => {
                     self.list_selected = self.list_entries.len().saturating_sub(1);
+                    self.ensure_list_selection_visible();
                     self.request_redraw();
                 }
                 _ => {}
@@ -386,6 +396,7 @@ impl App {
                     let n = self.palette_filtered.len();
                     if n > 0 {
                         self.palette_selected = (self.palette_selected + n - 1) % n;
+                        self.ensure_palette_selection_visible();
                     }
                     self.request_redraw();
                 }
@@ -393,6 +404,7 @@ impl App {
                     let n = self.palette_filtered.len();
                     if n > 0 {
                         self.palette_selected = (self.palette_selected + 1) % n;
+                        self.ensure_palette_selection_visible();
                     }
                     self.request_redraw();
                 }
@@ -420,6 +432,13 @@ impl App {
     /// Queue-driven IME preedit (composing text) shown without sending it.
     #[cfg(target_os = "android")]
     pub(crate) fn handle_ime_preedit(&mut self, text: &str) {
+        if crate::android::guest_setup_modal_active() {
+            if !self.ui.preedit.is_empty() {
+                self.ui.preedit.clear();
+                self.request_redraw();
+            }
+            return;
+        }
         if self.ui.preedit != text {
             self.ui.preedit = text.to_string();
             self.request_redraw();
@@ -447,6 +466,10 @@ impl App {
         let before = before.clamp(0, 128) as usize;
         let after = after.clamp(0, 128) as usize;
         if before == 0 && after == 0 {
+            return;
+        }
+        if crate::android::guest_setup_modal_active() {
+            self.ui.preedit.clear();
             return;
         }
         if self.ui.android_help
@@ -827,6 +850,10 @@ impl App {
     }
 
     pub(crate) fn handle_key(&mut self, event: KeyEvent, event_loop: &dyn ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if crate::android::guest_setup_modal_active() {
+            return;
+        }
         let kitty_flags = match self.tabs.get(self.active) {
             Some(tab) => tab.terminal.kitty_keyboard_flags(),
             None => 0,
@@ -923,6 +950,14 @@ impl App {
             }
             return;
         }
+        if self.ui.settings_open {
+            if event.state == ElementState::Pressed
+                && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            {
+                self.close_settings();
+            }
+            return;
+        }
         if self.pending_paste.is_some() {
             if event.state == ElementState::Pressed {
                 match &event.logical_key {
@@ -956,7 +991,7 @@ impl App {
                     }
                     Key::Named(NamedKey::ArrowDown) => {
                         let visible = self.ui.tab_list_visible.max(1);
-                        let max_scroll = self.tabs.len().saturating_sub(visible);
+                        let max_scroll = self.group_count().saturating_sub(visible);
                         self.ui.tab_list_scroll =
                             (self.ui.tab_list_scroll + 1).min(max_scroll);
                         self.request_redraw();
@@ -1044,6 +1079,10 @@ impl App {
 
     pub(crate) fn handle_ime_commit(&mut self, text: &str) {
         self.ui.preedit.clear();
+        #[cfg(target_os = "android")]
+        if crate::android::guest_setup_modal_active() {
+            return;
+        }
         if self.ui.android_help
             || self.ui.settings_open
             || self.ui.theme_menu_open
@@ -1127,46 +1166,11 @@ impl App {
                 kitty_mods |= KITTY_MOD_SUPER;
             }
             self.clear_mobile_key_mods();
-            let mut chars = text.chars();
-            let mut bytes = Vec::new();
-            if let Some(first) = chars.next() {
-                let lower = first.to_lowercase().next().unwrap_or(first);
-                let shift_only = (kitty_mods & KITTY_MOD_SHIFT) != 0
-                    && (kitty_mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT | KITTY_MOD_SUPER)) == 0;
-                let shifted_char = if (kitty_mods & KITTY_MOD_SHIFT) != 0 {
-                    first.to_uppercase().next().filter(|&up| up != lower)
-                } else {
-                    None
-                };
-                let emitted_text = if shift_only {
-                    first.to_uppercase().to_string()
-                } else {
-                    first.to_string()
-                };
-                let input = KeyInput {
-                    code: lower as u32,
-                    shifted: shifted_char.map(|ch| ch as u32),
-                    base_layout: None,
-                    text: Some(emitted_text),
-                    mods: kitty_mods,
-                    event_type: KeyEventType::Press,
-                    keypad: false,
-                };
-                let encoded = self
-                    .tabs
-                    .get(self.active)
-                    .map(|tab| tab.terminal.encode_key(&input))
-                    .unwrap_or_default();
-                if !encoded.is_empty() {
-                    bytes.extend_from_slice(&encoded);
-                } else if (kitty_mods & KITTY_MOD_ALT) != 0 {
-                    bytes.push(0x1b);
-                }
-            }
-            for ch in chars {
-                let mut buf = [0u8; 4];
-                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-            }
+            let bytes = self
+                .tabs
+                .get(self.active)
+                .map(|tab| encode_ime_commit(&tab.terminal, text, kitty_mods))
+                .unwrap_or_default();
             self.send_active(&bytes);
         } else {
             self.send_active(text.as_bytes());
@@ -1228,24 +1232,22 @@ impl App {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
-        let abs = tab.terminal.absolute_row(row);
         let Some(selection) = tab.selection else {
             return;
         };
-        let (mut start, mut end) = selection.normalized();
-        match kind {
-            SelectionHandle::Start => {
-                start = (abs, col).min(end);
-            }
-            SelectionHandle::End => {
-                end = (abs, col).max(start);
-            }
-        }
-        let next = Selection {
-            anchor: start,
-            head: end,
-            mode: selection.mode,
+        let ((start_row, _), (end_row, _)) = selection.normalized();
+        let endpoint_row = match kind {
+            SelectionHandle::Start => start_row,
+            SelectionHandle::End => end_row,
         };
+        // A handle clamped to the viewport edge represents an off-screen
+        // endpoint. Ignore drags on it instead of collapsing the selection to
+        // the visible row.
+        if !terminal_row_in_viewport(&tab.terminal, endpoint_row) {
+            return;
+        }
+        let abs = tab.terminal.absolute_row(row);
+        let next = update_selection_handle(selection, kind, abs, col);
         if tab.selection != Some(next) {
             tab.selection = Some(next);
             self.request_redraw();
@@ -1355,6 +1357,11 @@ impl App {
         });
 
         if let Some(finger_id) = touch_finger {
+            // Touch gestures do not hover: drop any desktop-style hover and
+            // tooltip state so buttons do not stick after a finger drift.
+            if self.ui.hover.take().is_some() {
+                self.request_redraw();
+            }
             if self.handle_touch_button(state, finger_id, x, y, event_loop) {
                 return;
             }
@@ -1722,10 +1729,7 @@ impl App {
     ) -> bool {
         if self.pending_paste.is_some()
             || self.pending_clipboard_read.is_some()
-            || self.palette_open
             || self.hints_open
-            || self.list_mode.is_some()
-            || self.ui.tab_list_open
         {
             return false;
         }
@@ -1767,6 +1771,35 @@ impl App {
                 // anywhere on the settings panel scrolls it. Sliders are the
                 // exception: they need immediate press-and-drag adjustment.
                 if self.ui.settings_open && self.ui.panel_rect.is_some_and(|r| r.contains(x, y)) {
+                    let dropdown_hit = (self.ui.theme_menu_open
+                        || self.ui.starship_menu_open)
+                        && self
+                            .ui
+                            .dropdown_menu_rect
+                            .is_some_and(|rect| rect.contains(x, y));
+                    if dropdown_hit {
+                        self.touch_contact_press(finger_id, x, y);
+                        self.touch = Some(TouchGesture {
+                            finger: finger_id,
+                            start: (x, y),
+                            last: (x, y),
+                            started: Instant::now(),
+                            moved: false,
+                            long_press: false,
+                            mode: TouchMode::Tap,
+                            cell: None,
+                            anchor: None,
+                            initial_selection: None,
+                            mouse_passthrough: false,
+                            mouse_sent: false,
+                            panel: true,
+                            dropdown: true,
+                            keybar: false,
+                            keybar_swiped: false,
+                            scroll_accum: 0.0,
+                        });
+                        return true;
+                    }
                     let slider_hit = self
                         .ui
                         .hit_at(x, y)
@@ -1787,8 +1820,10 @@ impl App {
                             mouse_passthrough: false,
                             mouse_sent: false,
                             panel: true,
+                            dropdown: false,
                             keybar: false,
                             keybar_swiped: false,
+                            scroll_accum: 0.0,
                         });
                         return true;
                     }
@@ -1816,11 +1851,36 @@ impl App {
                             mouse_passthrough: false,
                             mouse_sent: false,
                             panel: false,
+                            dropdown: false,
                             keybar: true,
                             keybar_swiped: false,
+                            scroll_accum: 0.0,
                         });
                         return true;
                     }
+                }
+                if self.overlay_touch_active() {
+                    self.touch_contact_press(finger_id, x, y);
+                    self.touch = Some(TouchGesture {
+                        finger: finger_id,
+                        start: (x, y),
+                        last: (x, y),
+                        started: Instant::now(),
+                        moved: false,
+                        long_press: false,
+                        mode: TouchMode::Tap,
+                        cell: None,
+                        anchor: None,
+                        initial_selection: None,
+                        mouse_passthrough: false,
+                        mouse_sent: false,
+                        panel: true,
+                        dropdown: false,
+                        keybar: false,
+                        keybar_swiped: false,
+                        scroll_accum: 0.0,
+                    });
+                    return true;
                 }
                 if self.ui.hit_at(x, y).is_some()
                     || self.ui.topbar_rect.is_some_and(|r| r.contains(x, y))
@@ -1865,8 +1925,10 @@ impl App {
                     mouse_passthrough,
                     mouse_sent: false,
                     panel: false,
+                    dropdown: false,
                     keybar: false,
                     keybar_swiped: false,
+                    scroll_accum: 0.0,
                 });
                 true
             }
@@ -1916,7 +1978,15 @@ impl App {
                 }
                 if touch.panel {
                     if !touch.moved {
-                        if let Some(hit) = self.ui.hit_at(touch.start.0, touch.start.1).cloned() {
+                        if self.overlay_touch_active() {
+                            self.handle_overlay_touch_tap(
+                                touch.start.0,
+                                touch.start.1,
+                                event_loop,
+                            );
+                        } else if let Some(hit) =
+                            self.ui.hit_at(touch.start.0, touch.start.1).cloned()
+                        {
                             self.handle_hit(hit, touch.start.0, touch.start.1, event_loop);
                         }
                     }
@@ -1951,6 +2021,164 @@ impl App {
                 }
                 self.request_redraw();
                 true
+            }
+        }
+    }
+
+    fn overlay_touch_active(&self) -> bool {
+        self.palette_open || self.list_mode.is_some() || self.ui.tab_list_open
+    }
+
+    /// Logical row height of the topmost scrollable overlay, scaled to
+    /// physical pixels for touch-drag distance conversion.
+    fn overlay_touch_row_height(&self) -> f32 {
+        let logical = if self.ui.tab_list_open {
+            TAB_LIST_ROW_HEIGHT
+        } else if self.list_mode.is_some() {
+            LIST_OVERLAY_ROW_HEIGHT
+        } else {
+            PALETTE_ROW_HEIGHT
+        };
+        (logical * self.ui_scale()).max(1.0)
+    }
+
+    pub(crate) fn scroll_overlay_by_rows(&mut self, rows: isize) {
+        if rows == 0 {
+            return;
+        }
+        if self.ui.tab_list_open {
+            let visible = self.ui.tab_list_visible.max(1);
+            let next = overlay_scroll_offset(
+                self.ui.tab_list_scroll,
+                self.group_count(),
+                visible,
+                rows,
+            );
+            if next != self.ui.tab_list_scroll {
+                self.ui.tab_list_scroll = next;
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.list_mode.is_some() {
+            let visible = self.ui.list_visible.max(1);
+            let len = self.list_entries.len();
+            let next = overlay_scroll_offset(self.ui.list_scroll, len, visible, rows);
+            if next != self.ui.list_scroll {
+                self.ui.list_scroll = next;
+                self.list_selected =
+                    clamp_selection_to_window(self.list_selected, next, visible, len);
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.palette_open {
+            let visible = self.ui.palette_visible.max(1);
+            let len = self.palette_filtered.len();
+            let next = overlay_scroll_offset(self.ui.palette_scroll, len, visible, rows);
+            if next != self.ui.palette_scroll {
+                self.ui.palette_scroll = next;
+                self.palette_selected =
+                    clamp_selection_to_window(self.palette_selected, next, visible, len);
+                self.request_redraw();
+            }
+        }
+    }
+
+    pub(crate) fn scroll_dropdown_by_rows(&mut self, rows: isize) {
+        if rows == 0 || !(self.ui.theme_menu_open || self.ui.starship_menu_open) {
+            return;
+        }
+        let next = overlay_scroll_offset(
+            self.ui.dropdown_scroll,
+            self.ui.dropdown_total,
+            self.ui.dropdown_visible,
+            rows,
+        );
+        if next != self.ui.dropdown_scroll {
+            self.ui.dropdown_scroll = next;
+            self.request_redraw();
+        }
+    }
+
+    fn handle_overlay_touch_tap(
+        &mut self,
+        x: f32,
+        y: f32,
+        event_loop: &dyn ActiveEventLoop,
+    ) {
+        let hit = self.ui.hit_at(x, y).cloned();
+        if self.ui.tab_list_open {
+            match hit {
+                Some(hit) => match hit.action {
+                    HitAction::TabListSelect(_)
+                    | HitAction::TabListCloseTab(_)
+                    | HitAction::TabListDismiss
+                    | HitAction::TabListToggle
+                    | HitAction::TabListScrollUp
+                    | HitAction::TabListScrollDown
+                    | HitAction::MobileKey(_)
+                    | HitAction::KeybarPage(_) => {
+                        self.handle_hit(hit, x, y, event_loop);
+                    }
+                    HitAction::Noop => {}
+                    _ => {
+                        self.ui.tab_list_open = false;
+                        self.request_redraw();
+                    }
+                },
+                None => {
+                    self.ui.tab_list_open = false;
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
+        if self.list_mode.is_some() {
+            match hit {
+                Some(hit) => match hit.action {
+                    HitAction::OverlayItem(_) | HitAction::OverlayClose => {
+                        self.handle_hit(hit, x, y, event_loop);
+                    }
+                    HitAction::Noop => {
+                        #[cfg(target_os = "android")]
+                        if !self.ui.mobile_keyboard {
+                            self.set_soft_keyboard(true);
+                        }
+                    }
+                    HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
+                    HitAction::KeybarPage(page) => {
+                        self.ui.mobile_keybar_page = self.keybar.page_index(page) as u8;
+                        self.ui.keybar_scroll = 0.0;
+                        self.request_redraw();
+                    }
+                    _ => self.close_list(),
+                },
+                None => self.close_list(),
+            }
+            return;
+        }
+        if self.palette_open {
+            match hit {
+                Some(hit) => match hit.action {
+                    HitAction::PaletteItem(_) | HitAction::PaletteClose => {
+                        self.handle_hit(hit, x, y, event_loop);
+                    }
+                    HitAction::Noop => {
+                        #[cfg(target_os = "android")]
+                        if !self.ui.mobile_keyboard {
+                            self.set_soft_keyboard(true);
+                        }
+                    }
+                    HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
+                    HitAction::KeybarPage(page) => {
+                        self.ui.mobile_keybar_page = self.keybar.page_index(page) as u8;
+                        self.ui.keybar_scroll = 0.0;
+                        self.request_redraw();
+                    }
+                    _ => self.close_palette(),
+                },
+                None => self.close_palette(),
             }
         }
     }
@@ -2159,14 +2387,33 @@ impl App {
             TouchMode::Scroll => {
                 if panel {
                     if delta_y != 0.0 {
-                        let next = settings_scroll_by_pixels(
-                            self.ui.settings_scroll,
-                            delta_y,
-                            self.ui.max_settings_scroll,
-                        );
-                        if (next - self.ui.settings_scroll).abs() > 0.001 {
-                            self.ui.settings_scroll = next;
-                            self.request_redraw();
+                        if touch.dropdown {
+                            let row_h =
+                                (crate::ui::DROPDOWN_ITEM_HEIGHT * self.ui_scale()).max(1.0);
+                            touch.scroll_accum -= delta_y;
+                            let rows = (touch.scroll_accum / row_h).trunc();
+                            if rows != 0.0 {
+                                touch.scroll_accum -= rows * row_h;
+                                self.scroll_dropdown_by_rows(rows as isize);
+                            }
+                        } else if self.overlay_touch_active() {
+                            let row_h = self.overlay_touch_row_height();
+                            touch.scroll_accum -= delta_y;
+                            let rows = (touch.scroll_accum / row_h).trunc();
+                            if rows != 0.0 {
+                                touch.scroll_accum -= rows * row_h;
+                                self.scroll_overlay_by_rows(rows as isize);
+                            }
+                        } else {
+                            let next = settings_scroll_by_pixels(
+                                self.ui.settings_scroll,
+                                delta_y,
+                                self.ui.max_settings_scroll,
+                            );
+                            if (next - self.ui.settings_scroll).abs() > 0.001 {
+                                self.ui.settings_scroll = next;
+                                self.request_redraw();
+                            }
                         }
                     }
                 } else if delta_y != 0.0 {
@@ -2222,6 +2469,12 @@ impl App {
     }
 
     pub(crate) fn handle_pointer_moved(&mut self, x: f32, y: f32) {
+        self.handle_pointer_moved_with_hover(x, y, true);
+    }
+
+    /// Shared pointer-motion handling. Touch movement keeps drag/selection
+    /// processing but never activates hover state or desktop tooltips.
+    pub(crate) fn handle_pointer_moved_with_hover(&mut self, x: f32, y: f32, allow_hover: bool) {
         if let Some(kind) = self.selection_handle_drag {
             self.drag_selection_handle(kind, x, y);
             return;
@@ -2281,8 +2534,12 @@ impl App {
             }
         }
         let old_hover = self.ui.hover;
-        self.ui.hover = Some((x, y));
-        let mut redraw = old_hover != Some((x, y));
+        self.ui.hover = if allow_hover { Some((x, y)) } else { None };
+        let mut redraw = old_hover != self.ui.hover;
+        if redraw {
+            self.request_redraw();
+            redraw = false;
+        }
 
         if self.split_drag.is_some() {
             return;
@@ -2342,10 +2599,27 @@ impl App {
     }
 
     pub(crate) fn handle_wheel(&mut self, delta: MouseScrollDelta, x: f32, y: f32) {
+        if (self.ui.theme_menu_open || self.ui.starship_menu_open)
+            && self
+                .ui
+                .dropdown_menu_rect
+                .is_some_and(|rect| rect.contains(x, y))
+        {
+            let lines = wheel_lines(delta);
+            let rows = if lines > 0.0 {
+                -(lines.ceil() as isize)
+            } else if lines < 0.0 {
+                (-lines).ceil() as isize
+            } else {
+                0
+            };
+            self.scroll_dropdown_by_rows(rows);
+            return;
+        }
         if self.ui.tab_list_open {
             let lines = wheel_lines(delta);
             let visible = self.ui.tab_list_visible.max(1);
-            let max_scroll = self.tabs.len().saturating_sub(visible);
+            let max_scroll = self.group_count().saturating_sub(visible);
             if lines > 0.0 {
                 self.ui.tab_list_scroll = self.ui.tab_list_scroll.saturating_sub(lines as usize);
             } else if lines < 0.0 {
@@ -2392,7 +2666,9 @@ impl App {
             return;
         }
         if self.focus_pane_at(x, y) {
-            // Focus follows the wheel; the next frame refreshes the active grid.
+            // Focus follows the wheel; update the grid immediately so mouse
+            // reports below use the newly focused pane, not the previous one.
+            self.ui.grid = self.active_pane_grid();
         }
         let lines = wheel_lines(delta);
         if let MouseScrollDelta::LineDelta(dx, _) = delta {

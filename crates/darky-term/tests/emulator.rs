@@ -201,6 +201,22 @@ fn alt_screen_preserves_primary_and_restores_cursor() {
 }
 
 #[test]
+fn horizontal_cursor_move_preserves_cursor_outside_scroll_region() {
+    let mut t = Terminal::new(10, 5, 10);
+    t.feed(b"\x1b[2;3r\x1b[5;1H\x1b[3C");
+    assert_eq!(t.cursor_position(), (3, 4));
+    // Moving down below the region stays on the last row.
+    t.feed(b"\x1b[1B");
+    assert_eq!(t.cursor_position(), (3, 4));
+    // Moving up from below the region is clamped to the region top.
+    t.feed(b"\x1b[9A");
+    assert_eq!(t.cursor_position(), (3, 1));
+    // A cursor above the region clamps at row 0 when moving up.
+    t.feed(b"\x1b[1;1H\x1b[A");
+    assert_eq!(t.cursor_position(), (0, 0));
+}
+
+#[test]
 fn scroll_region_scrolls_only_between_margins() {
     let mut t = Terminal::new(4, 4, 10);
     t.feed(b"1111\r\n2222\r\n3333\r\n4444");
@@ -1199,7 +1215,7 @@ fn parser_bounds_escape_intermediates_and_overflow_strings() {
     t.feed(&seq);
     // Oversized OSC/APC/DCS payloads are discarded instead of dispatched.
     let mut osc = Vec::from(b"\x1b]0;".as_slice());
-    osc.extend(std::iter::repeat_n(b'x', 1024 * 1024 + 16));
+    osc.extend(std::iter::repeat_n(b'x', 6 * 1024 * 1024 + 16));
     osc.extend_from_slice(b"\x07");
     t.feed(&osc);
     assert!(t.title.is_empty());
@@ -1334,6 +1350,48 @@ fn combining_mark_at_last_column_wrap_next() {
     t.feed("\u{0301}".as_bytes());
     assert_eq!(t.lines()[0].cells[3].text(), "e\u{0301}");
     assert_eq!(t.lines()[0].cells[2].text(), "c");
+}
+
+#[test]
+fn unicode_core_joins_grapheme_clusters_and_ignores_leading_combining() {
+    let mut t = Terminal::new(14, 2, 10);
+    // A combining mark at column 0 has no base cell and must not modify it.
+    t.feed("\u{0301}".as_bytes());
+    assert_eq!(row_text(&t, 0), "");
+    assert_eq!(t.cursor_position(), (0, 0));
+
+    t.feed(b"\x1b[?2027h");
+    t.feed("👨‍👩‍👧‍👦".as_bytes());
+    assert_eq!(t.lines()[0].cells[0].text(), "👨‍👩‍👧‍👦");
+    assert_eq!(t.lines()[0].cells[0].width, 2);
+    assert!(t.lines()[0].cells[1].is_spacer());
+    assert_eq!(t.cursor_position(), (2, 0));
+
+    // Regional indicator pairs form a single two-cell flag.
+    t.feed("🇮🇷".as_bytes());
+    assert_eq!(t.lines()[0].cells[2].text(), "🇮🇷");
+    assert_eq!(t.lines()[0].cells[2].width, 2);
+    assert!(t.lines()[0].cells[3].is_spacer());
+    assert_eq!(t.cursor_position(), (4, 0));
+
+    // Skin tone modifiers stay attached to the preceding emoji cell.
+    t.feed("👍🏽".as_bytes());
+    assert_eq!(t.lines()[0].cells[4].text(), "👍🏽");
+    assert_eq!(t.lines()[0].cells[4].width, 2);
+    assert!(t.lines()[0].cells[5].is_spacer());
+    assert_eq!(t.cursor_position(), (6, 0));
+
+    // Variation selectors still attach to their base without advancing.
+    t.feed("e\u{0301}x".as_bytes());
+    assert_eq!(t.lines()[0].cells[6].text(), "e\u{0301}");
+    assert_eq!(t.lines()[0].cells[7].text(), "x");
+
+    // With the mode off, the emoji codepoints retain per-codepoint cells.
+    t.feed(b"\x1b[?2027l");
+    t.feed(b"\x1b[1;1H");
+    t.feed("🇮🇷".as_bytes());
+    assert_eq!(t.lines()[0].cells[0].text(), "🇮");
+    assert_eq!(t.lines()[0].cells[1].text(), "🇷");
 }
 
 #[test]
@@ -1932,6 +1990,16 @@ fn decrqss_reports_state() {
 }
 
 #[test]
+fn title_reporting_disabled_and_control_chars_stripped() {
+    let mut t = Terminal::new(8, 3, 10);
+    t.feed(b"\x1b]0;badrm -rf ~\r\x1b\\");
+    assert_eq!(t.title, "badrm -rf ~");
+    assert_eq!(t.icon_title, "badrm -rf ~");
+    t.feed(b"\x1b[20t\x1b[21t");
+    assert!(t.take_responses().is_empty());
+}
+
+#[test]
 fn title_stack_dynamic_colors_and_window_ops() {
     use darky_term::WindowOp;
     let mut t = Terminal::new(8, 3, 10);
@@ -2216,6 +2284,29 @@ fn kitty_animation_frames_advance_with_gap() {
 }
 
 #[test]
+fn kitty_gapless_animation_does_not_busy_loop() {
+    use std::time::Duration;
+    let red = [255u8, 0, 0, 255, 255, 0, 0, 255];
+    let green = [0u8, 255, 0, 255, 0, 255, 0, 255];
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(
+        format!("\x1b_Ga=t,f=32,s=2,v=1,i=31;{}\x1b\\", b64_std(&red)).as_bytes(),
+    );
+    t.feed(
+        format!(
+            "\x1b_Ga=f,i=31,f=32,s=2,v=1,x=0,y=0,w=2,h=1,z=-1;{}\x1b\\",
+            b64_std(&green)
+        )
+        .as_bytes(),
+    );
+    t.feed(b"\x1b_Ga=a,i=31,s=3\x1b\\");
+    let now = std::time::Instant::now();
+    let _ = t.graphics.advance_animations(now + Duration::from_secs(5));
+    let deadline = t.graphics.next_animation_deadline().expect("deadline");
+    assert!(deadline > now + Duration::from_secs(4));
+}
+
+#[test]
 fn kitty_unicode_placeholders_and_relative_placements() {
     use darky_term::decode_placeholder_cell;
     let pixels = vec![0u8; 16]; // 2x2 RGBA
@@ -2263,6 +2354,130 @@ fn kitty_unicode_placeholders_and_relative_placements() {
 }
 
 #[test]
+fn kitty_delete_is_scoped_to_active_screen() {
+    let mut t = Terminal::new(10, 4, 10);
+    let red = b64_std(&[255, 0, 0, 255]);
+    t.feed(format!("\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1;{red}\x1b\\").as_bytes());
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert!(!t.graphics.placements[0].alt_screen);
+    let _ = t.take_responses();
+
+    t.feed(b"\x1b[?1049h");
+    let place_alt = |t: &mut Terminal| {
+        t.feed(b"\x1b[1;1H");
+        t.feed(b"\x1b_Ga=p,i=1,p=2,c=1,r=1,C=1;\x1b\\");
+    };
+    let deletes: &[&[u8]] = &[
+        b"\x1b_Ga=d,d=p,i=1\x1b\\",
+        b"\x1b_Ga=d,d=q,x=1,y=1\x1b\\",
+        b"\x1b_Ga=d,d=x,x=1\x1b\\",
+        b"\x1b_Ga=d,d=y,y=1\x1b\\",
+        b"\x1b_Ga=d,d=z,z=0\x1b\\",
+        b"\x1b_Ga=d,d=c\x1b\\",
+    ];
+    for delete in deletes {
+        place_alt(&mut t);
+        assert_eq!(t.graphics.placements.len(), 2);
+        t.feed(delete);
+        assert_eq!(
+            t.graphics.placements.len(),
+            1,
+            "delete {delete:?} removed cross-screen placement"
+        );
+        assert!(!t.graphics.placements[0].alt_screen);
+        assert!(t.graphics.images.contains_key(&1));
+    }
+    place_alt(&mut t);
+    t.feed(b"\x1b_Ga=d,d=P,i=1\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert!(!t.graphics.placements[0].alt_screen);
+    assert!(t.graphics.images.contains_key(&1));
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.graphics.placements.len(), 1);
+}
+
+#[test]
+fn kitty_delete_frames_resets_animation_state() {
+    use darky_term::AnimState;
+    use std::time::Duration;
+    let red = [255u8, 0, 0, 255, 255, 0, 0, 255];
+    let green = [0u8, 255, 0, 255, 0, 255, 0, 255];
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(format!("\x1b_Ga=t,f=32,s=2,v=1,i=30;{}\x1b\\", b64_std(&red)).as_bytes());
+    t.feed(
+        format!(
+            "\x1b_Ga=f,i=30,f=32,s=2,v=1,x=0,y=0,w=2,h=1,z=10;{}\x1b\\",
+            b64_std(&green)
+        )
+        .as_bytes(),
+    );
+    t.feed(b"\x1b_Ga=a,i=30,s=3\x1b\\");
+    let deadline = t.graphics.next_animation_deadline().expect("animation");
+    assert!(t
+        .graphics
+        .advance_animations(deadline + Duration::from_millis(1)));
+    let image = t.graphics.images.get(&30).unwrap();
+    assert_eq!(image.displayed_frame, 1);
+    assert!(image.root_pixels.is_some());
+
+    t.feed(b"\x1b_Ga=d,d=f,i=30\x1b\\");
+    let image = t.graphics.images.get(&30).unwrap();
+    assert!(image.frames.is_empty());
+    assert_eq!(image.displayed_frame, 0);
+    assert!(image.loading_next_tick.is_none());
+    assert!(image.root_pixels.is_none());
+    assert_eq!(image.pixels, red);
+    assert!(matches!(image.anim_state, AnimState::Stopped));
+    assert!(t.graphics.next_animation_deadline().is_none());
+
+    // `d=F` without an id clears all animation state as well.
+    t.feed(
+        format!("\x1b_Ga=f,i=30,f=32,s=2,v=1,x=0,y=0,w=2,h=1,z=10;{}\x1b\\", b64_std(&green))
+            .as_bytes(),
+    );
+    t.feed(b"\x1b_Ga=a,i=30,s=3\x1b\\");
+    assert_eq!(t.graphics.images.get(&30).unwrap().frames.len(), 1);
+    t.feed(b"\x1b_Ga=d,d=F\x1b\\");
+    let image = t.graphics.images.get(&30).unwrap();
+    assert!(image.frames.is_empty());
+    assert_eq!(image.displayed_frame, 0);
+    assert!(image.root_pixels.is_none());
+    assert_eq!(image.pixels, red);
+}
+
+#[test]
+fn mouse_encoding_disable_only_clears_matching_mode() {
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(b"\x1b[?1006h");
+    assert_eq!(t.mouse_encoding, MouseEncoding::Sgr);
+    t.feed(b"\x1b[?1005l");
+    assert_eq!(t.mouse_encoding, MouseEncoding::Sgr);
+    t.feed(b"\x1b[?1016h");
+    assert_eq!(t.mouse_encoding, MouseEncoding::SgrPixel);
+    assert!(t.sgr_pixel_mouse);
+    t.feed(b"\x1b[?1006l");
+    assert_eq!(t.mouse_encoding, MouseEncoding::SgrPixel);
+    assert!(t.sgr_pixel_mouse);
+    t.feed(b"\x1b[?1016l");
+    assert_eq!(t.mouse_encoding, MouseEncoding::X10);
+    assert!(!t.sgr_pixel_mouse);
+    t.feed(b"\x1b[?1015h");
+    t.feed(b"\x1b[?1015l");
+    assert_eq!(t.mouse_encoding, MouseEncoding::X10);
+}
+
+#[test]
+fn decrqss_reports_indexed_underline_color_extended_form() {
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(b"\x1b[0m\x1b[58;5;5m\x1bP$qm\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1bP1$r0;58;5;5m\x1b\\");
+    t.feed(b"\x1b[58;5;12m\x1bP$qm\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1bP1$r0;58;5;12m\x1b\\");
+    t.feed(b"\x1b[58;2;1;2;3m\x1bP$qm\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1bP1$r0;58;2;1;2;3m\x1b\\");
+}
+
+#[test]
 fn kitty_functional_keys_and_modifier_events_follow_canonical_forms() {
     use darky_term::terminal::{
         KITTY_KB_ALL_KEYS, KITTY_KB_DISAMBIGUATE, KITTY_KB_REPORT_EVENTS, KITTY_KEY_DELETE,
@@ -2288,7 +2503,7 @@ fn kitty_functional_keys_and_modifier_events_follow_canonical_forms() {
     assert_eq!(t.encode_key(&key(KITTY_KEY_F1 + 2, 0, None)), b"\x1b[13~");
     assert_eq!(
         t.encode_key(&key(KITTY_KEY_F1 + 2, KITTY_MOD_SHIFT, None)),
-        b"\x1b[1;2R"
+        b"\x1b[13;2~"
     );
     assert_eq!(t.encode_key(&key(KITTY_KEY_F1 + 4, 0, None)), b"\x1b[15~");
     assert_eq!(
@@ -2334,6 +2549,108 @@ fn kitty_functional_keys_and_modifier_events_follow_canonical_forms() {
         }),
         b"\x1b[57441;1:3u"
     );
+}
+
+#[test]
+fn keyboard_modes_and_legacy_functional_keys_avoid_raw_pua_output() {
+    use darky_term::terminal::{
+        KITTY_KEY_BACKSPACE, KITTY_KEY_CAPS_LOCK, KITTY_KEY_F1, KITTY_KEY_MEDIA_PLAY,
+        KITTY_KEY_MENU, KITTY_KEY_PAUSE, KITTY_KEY_PRINT_SCREEN, KITTY_MOD_META,
+    };
+    let mut t = Terminal::new(10, 2, 10);
+
+    // Functional keys with no legacy sequence are suppressed instead of
+    // leaking raw private-use characters into the shell.
+    for code in [
+        KITTY_KEY_F1 + 12,
+        KITTY_KEY_F1 + 34,
+        KITTY_KEY_CAPS_LOCK,
+        KITTY_KEY_PRINT_SCREEN,
+        KITTY_KEY_PAUSE,
+        KITTY_KEY_MENU,
+        KITTY_KEY_MEDIA_PLAY,
+        57441,
+    ] {
+        assert!(
+            t.encode_key(&key(code, 0, None)).is_empty(),
+            "code {code} should be suppressed"
+        );
+    }
+    assert_eq!(t.encode_key(&key(57399, 0, None)), b"0");
+    assert_eq!(t.encode_key(&key(57416, 0, None)), b",");
+    assert_eq!(
+        t.encode_key(&key(KITTY_KEY_F1 + 2, KITTY_MOD_SHIFT, None)),
+        b"\x1b[13;2~"
+    );
+
+    // Backarrow sets whether Backspace emits BS instead of DEL.
+    assert_eq!(
+        t.encode_key(&key(KITTY_KEY_BACKSPACE, 0, None)),
+        vec![0x7f]
+    );
+    t.feed(b"\x1b[?67h");
+    assert_eq!(
+        t.encode_key(&key(KITTY_KEY_BACKSPACE, 0, None)),
+        vec![0x08]
+    );
+    t.feed(b"\x1b[?67l");
+
+    // Application keypad mode uses SS3 keypad sequences.
+    t.feed(b"\x1b=");
+    assert_eq!(
+        t.encode_key(&KeyInput {
+            code: 57399,
+            mods: 0,
+            keypad: true,
+            ..Default::default()
+        }),
+        b"\x1bOp"
+    );
+    assert_eq!(
+        t.encode_key(&KeyInput {
+            code: '+' as u32,
+            text: Some("+".into()),
+            mods: 0,
+            keypad: true,
+            ..Default::default()
+        }),
+        b"\x1bOk"
+    );
+    assert_eq!(
+        t.encode_key(&KeyInput {
+            code: 57414,
+            mods: 0,
+            keypad: true,
+            ..Default::default()
+        }),
+        b"\x1bOM"
+    );
+    t.feed(b"\x1b>");
+    assert_eq!(
+        t.encode_key(&KeyInput {
+            code: 57399,
+            mods: 0,
+            keypad: true,
+            ..Default::default()
+        }),
+        b"0"
+    );
+
+    // metaSendsEscape and altSendsEscape control ESC prefixes.
+    let alt_a = key('a' as u32, KITTY_MOD_ALT, Some("a"));
+    let meta_a = key('a' as u32, KITTY_MOD_META, Some("a"));
+    assert_eq!(t.encode_key(&alt_a), b"\x1ba");
+    assert_eq!(t.encode_key(&meta_a), b"\x1ba");
+    t.feed(b"\x1b[?1036;1039l");
+    assert_eq!(t.encode_key(&alt_a), b"a");
+    assert_eq!(t.encode_key(&meta_a), b"a");
+    // DECRQM reports keypad mode 66 and the modes round-trip.
+    t.feed(b"\x1b[?66h");
+    t.feed(b"\x1b[?66$p");
+    assert_eq!(t.take_responses(), b"\x1b[?66;1$y");
+    t.feed(b"\x1b[?66l");
+    t.feed(b"\x1b[?66$p");
+    assert_eq!(t.take_responses(), b"\x1b[?66;2$y");
 }
 
 #[test]
@@ -2425,6 +2742,217 @@ fn kitty_osc5522_mime_clipboard_write_read_and_chunks() {
 }
 
 #[test]
+fn alt_screen_resize_reflows_primary_without_truncation() {
+    let mut t = Terminal::new(10, 6, 100);
+    t.feed(b"0123456789abc");
+    assert!(t.lines()[0].wrapped);
+    t.feed(b"\x1b[?1049hALT");
+    assert!(t.alt_active());
+    assert_eq!(row_text(&t, 0), "ALT");
+    t.resize(6, 6);
+    assert!(t.alt_active());
+    assert_eq!(row_text(&t, 0), "ALT");
+    t.feed(b"\x1b[?1049l");
+    assert!(!t.alt_active());
+    let lines: Vec<String> = (0..3).map(|row| row_text(&t, row)).collect();
+    assert_eq!(lines, vec!["012345", "6789ab", "c"]);
+}
+
+#[test]
+fn alt_placements_follow_scrolled_base_on_resize_and_ed3() {
+    let mut t = Terminal::new(10, 4, 100);
+    t.feed(b"1\r\n2\r\n3\r\n4\r\n5");
+    assert_eq!(t.scrolled_lines, 1);
+    t.feed(b"\x1b[?47h\x1b[2;1H");
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements[0].abs_row, t.scrolled_lines + 1);
+    t.feed(b"\x1b[?47l");
+    let before = t.scrolled_lines;
+    t.resize(10, 3);
+    assert_eq!(t.scrolled_lines, before + 1);
+    assert_eq!(t.graphics.placements[0].abs_row, t.scrolled_lines + 1);
+    t.feed(b"\x1b[3J");
+    assert_eq!(t.scrolled_lines, 0);
+    assert_eq!(t.graphics.placements[0].abs_row, 1);
+}
+
+#[test]
+fn alt_scroll_shifts_placements_and_origin_mode_graphics_cursor() {
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(b"\x1b[?1049h\x1b[3;1H");
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements[0].abs_row, 2);
+    t.feed(b"\x1b[4;1H\n");
+    assert_eq!(t.graphics.placements[0].abs_row, 1);
+    t.feed(b"\x1b[T");
+    assert_eq!(t.graphics.placements[0].abs_row, 2);
+
+    // Graphics cursor advancement uses physical rows under DECOM.
+    let mut o = Terminal::new(10, 5, 10);
+    o.feed(b"\x1b[2;4r\x1b[?6h");
+    assert_eq!(o.cursor_position(), (0, 1));
+    o.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=2,C=0,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(o.cursor_position(), (1, 1));
+
+    let mut s = Terminal::new(10, 5, 10);
+    s.cell_px = (10, 20);
+    s.feed(b"\x1b[2;4r\x1b[?6h");
+    assert_eq!(s.cursor_position(), (0, 1));
+    s.feed(b"\x1bP0;1q#0;2;100;0;0#0!2~\x1b\\");
+    assert_eq!(s.cursor_position(), (0, 2));
+}
+
+#[test]
+fn full_line_erase_resets_wrapped_and_line_size() {
+    use darky_term::LineSize;
+
+    let mut t = Terminal::new(5, 3, 10);
+    t.feed(b"abcdefg");
+    assert!(t.lines()[0].wrapped);
+    t.feed(b"\x1b[1;1H\x1b#5");
+    assert_eq!(t.lines()[0].size_attr, LineSize::DoubleWidth);
+    t.feed(b"\x1b[2K");
+    assert!(!t.lines()[0].wrapped);
+    assert_eq!(t.lines()[0].size_attr, LineSize::Normal);
+    assert_eq!(row_text(&t, 0), "");
+
+    t.feed(b"\x1b[1;1Habcdefg\x1b[1;1H\x1b#5");
+    assert!(t.lines()[0].wrapped);
+    assert_eq!(t.lines()[0].size_attr, LineSize::DoubleWidth);
+    t.feed(b"\x1b[2J");
+    assert!(!t.lines()[0].wrapped);
+    assert!(t.lines().iter().all(|l| l.size_attr == LineSize::Normal));
+}
+
+#[test]
+fn kitty_osc5522_accepts_colon_metadata_and_standard_chunks() {
+    let mut t = Terminal::new(20, 3, 10);
+    t.feed(b"\x1b]5522;type=write:mime=text/plain;aGVsbG8=\x1b\\");
+    assert_eq!(
+        t.take_mime_clipboard_requests(),
+        vec![MimeClipboardRequest::Write {
+            mime: "text/plain".to_string(),
+            data: b"hello".to_vec(),
+        }]
+    );
+
+    // Standard metadata is colon-separated and MIME types are base64 encoded.
+    t.feed(b"\x1b]5522;type=write:mime=dGV4dC9wbGFpbg==;d29ybGQ=\x1b\\");
+    assert_eq!(
+        t.take_mime_clipboard_requests(),
+        vec![MimeClipboardRequest::Write {
+            mime: "text/plain".to_string(),
+            data: b"world".to_vec(),
+        }]
+    );
+    t.feed(b"\x1b]5522;type=read:id=42;aW1hZ2UvcG5nIHRleHQvcGxhaW4=\x1b\\");
+    assert_eq!(
+        t.take_mime_clipboard_requests(),
+        vec![
+            MimeClipboardRequest::Read {
+                mime: "image/png".to_string(),
+                id: Some("42".to_string()),
+            },
+            MimeClipboardRequest::Read {
+                mime: "text/plain".to_string(),
+                id: Some("42".to_string()),
+            },
+        ]
+    );
+    // Colon-separated metadata without a payload separator is valid too.
+    t.feed(b"\x1b]5522;type=read:mime=image/png:id=42\x1b\\");
+    assert_eq!(
+        t.take_mime_clipboard_requests(),
+        vec![MimeClipboardRequest::Read {
+            mime: "image/png".to_string(),
+            id: Some("42".to_string()),
+        }]
+    );
+
+    // Standard write flow: start packet, chunks, then an empty final packet.
+    t.feed(b"\x1b]5522;type=write\x1b\\");
+    t.feed(b"\x1b]5522;type=wdata:mime=aW1hZ2UvcG5n;Zm9v\x1b\\");
+    t.feed(b"\x1b]5522;type=wdata;YmFy\x1b\\");
+    assert!(t.take_mime_clipboard_requests().is_empty());
+    t.feed(b"\x1b]5522;type=wdata\x1b\\");
+    assert_eq!(
+        t.take_mime_clipboard_requests(),
+        vec![MimeClipboardRequest::Write {
+            mime: "image/png".to_string(),
+            data: b"foobar".to_vec(),
+        }]
+    );
+}
+
+#[test]
+fn osc_payloads_larger_than_one_mib_are_retained() {
+    use base64::Engine as _;
+    let mut t = Terminal::new(10, 2, 10);
+
+    let raw52 = vec![b'A'; 1_000_000];
+    let encoded52 = base64::engine::general_purpose::STANDARD.encode(&raw52);
+    assert!(encoded52.len() > 1024 * 1024);
+    let mut osc52 = b"\x1b]52;c;".to_vec();
+    osc52.extend_from_slice(encoded52.as_bytes());
+    osc52.push(0x07);
+    t.feed(&osc52);
+    match t.take_clipboard_requests().as_slice() {
+        [ClipboardRequest::Write { targets, data }] => {
+            assert_eq!(targets, "c");
+            assert_eq!(data.len(), raw52.len());
+            assert!(data.iter().all(|&b| b == b'A'));
+        }
+        other => panic!("unexpected OSC 52 requests: {other:?}"),
+    }
+
+    let raw5522 = vec![b'B'; 1_200_000];
+    let encoded5522 = base64::engine::general_purpose::STANDARD.encode(&raw5522);
+    assert!(encoded5522.len() > 1024 * 1024);
+    let mut osc5522 = b"\x1b]5522;type=write:mime=text/plain;".to_vec();
+    osc5522.extend_from_slice(encoded5522.as_bytes());
+    osc5522.extend_from_slice(b"\x1b\\");
+    t.feed(&osc5522);
+    match t.take_mime_clipboard_requests().as_slice() {
+        [MimeClipboardRequest::Write { mime, data }] => {
+            assert_eq!(mime, "text/plain");
+            assert_eq!(data.len(), raw5522.len());
+            assert!(data.iter().all(|&b| b == b'B'));
+        }
+        other => panic!("unexpected OSC 5522 requests: {other:?}"),
+    }
+}
+
+#[test]
+fn osc_color_chains_and_resets_respect_reverse_video() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(b"\x1b]10;#112233;#445566;#778899\x1b\\");
+    assert_eq!(t.default_fg, [0x11, 0x22, 0x33]);
+    assert_eq!(t.default_bg, [0x44, 0x55, 0x66]);
+    assert_eq!(t.theme_cursor(), [0x77, 0x88, 0x99]);
+    t.feed(b"\x1b]10;?;?;?\x1b\\");
+    assert_eq!(
+        t.take_responses(),
+        b"\x1b]10;rgb:1111/2222/3333\x1b\\\x1b]11;rgb:4444/5555/6666\x1b\\\x1b]12;rgb:7777/8888/9999\x1b\\"
+    );
+
+    t.set_theme_colors([1, 2, 3], [4, 5, 6], [7, 8, 9], [[0u8; 3]; 16], false);
+    t.feed(b"\x1b]10;#aaaaaa\x1b\\\x1b]11;#bbbbbb\x1b\\");
+    t.feed(b"\x1b[?5h");
+    assert_eq!(t.default_fg, [0xbb, 0xbb, 0xbb]);
+    assert_eq!(t.default_bg, [0xaa, 0xaa, 0xaa]);
+    // Resetting the foreground while reverse video is active restores the
+    // effective (swapped) baseline, not the unswapped theme foreground.
+    t.feed(b"\x1b]110\x1b\\");
+    assert_eq!(t.default_fg, [4, 5, 6]);
+    assert_eq!(t.default_bg, [0xaa, 0xaa, 0xaa]);
+    t.feed(b"\x1b]111\x1b\\");
+    assert_eq!(t.default_bg, [1, 2, 3]);
+    t.feed(b"\x1b[?5l");
+    assert_eq!(t.default_fg, [1, 2, 3]);
+    assert_eq!(t.default_bg, [4, 5, 6]);
+}
+
+#[test]
 fn kitty_osc66_allocates_scaled_cell_block() {
     let mut t = Terminal::new(24, 5, 10);
     t.feed(b"\x1b]66;s=2:w=0:n=1:d=1;Heading\x1b\\");
@@ -2456,6 +2984,71 @@ fn kitty_osc66_allocates_scaled_cell_block() {
     assert_eq!(meta.span_rows, 1);
     assert_eq!((meta.num, meta.den), (3, 2));
     assert_eq!((meta.valign, meta.halign), (1, 2));
+}
+
+#[test]
+fn kitty_osc66_at_bottom_row_scrolls_full_block() {
+    let mut t = Terminal::new(24, 5, 10);
+    // Move to the last row, then print a 2-row scaled block: the screen must
+    // scroll up one row and keep both block rows intact.
+    t.feed(b"\x1b[5;1H");
+    t.feed(b"\x1b]66;s=2:w=0;Heading\x1b\\");
+    let origin = t
+        .lines()
+        .iter()
+        .enumerate()
+        .find_map(|(row, line)| {
+            line.cells
+                .iter()
+                .position(|c| c.scale_meta.as_deref().is_some_and(|m| m.is_origin))
+                .map(|col| (row, col))
+        })
+        .expect("origin cell");
+    assert_eq!(origin, (3, 0));
+    let meta = t.lines()[3].cells[0].scale_meta.as_deref().unwrap();
+    assert_eq!(meta.span_rows, 2);
+    assert_eq!(t.lines()[4].cells[0].width, 0);
+    assert!(t.lines()[4].cells[0].scale_meta.is_some());
+    assert_eq!(t.lines()[4].cells[13].width, 0);
+}
+
+#[test]
+fn reflow_preserves_osc66_covered_cells_and_following_text() {
+    let mut t = Terminal::new(24, 5, 10);
+    t.feed(b"\x1b]66;s=2:w=0;Heading\x1b\\");
+    t.feed(b"tail");
+    t.resize(30, 5);
+    let origin = &t.lines()[0].cells[0];
+    let meta = origin.scale_meta.as_deref().expect("origin metadata");
+    assert!(meta.is_origin);
+    assert_eq!((meta.span_cols, meta.span_rows), (14, 2));
+    assert_eq!(t.lines()[0].cells[14].ch, 't');
+    assert_eq!(t.lines()[0].cells[17].ch, 'l');
+    for col in 1..14 {
+        let covered = &t.lines()[0].cells[col];
+        assert_eq!(covered.width, 0, "row 0 col {col} covered");
+        assert!(covered.scale_meta.is_some(), "row 0 col {col} metadata");
+    }
+    for col in 0..14 {
+        let covered = &t.lines()[1].cells[col];
+        assert_eq!(covered.width, 0, "row 1 col {col} covered");
+        assert!(covered.scale_meta.is_some(), "row 1 col {col} metadata");
+    }
+    // Shrinking below the block width clamps the origin metadata to the new
+    // grid instead of leaving an oversized block pointing off-screen.
+    t.resize(10, 5);
+    let origin = t
+        .lines()
+        .iter()
+        .flat_map(|line| line.cells.iter())
+        .find(|c| {
+            c.scale_meta
+                .as_deref()
+                .is_some_and(|m| m.is_origin)
+        })
+        .expect("origin after shrink");
+    let meta = origin.scale_meta.as_deref().unwrap();
+    assert!(meta.span_cols <= 10, "span_cols={}", meta.span_cols);
 }
 
 #[test]

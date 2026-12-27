@@ -369,7 +369,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             command.stdout,
-            "sftp -P 2222 -i ~/.ssh/prod deploy@prod.example.com\n"
+            "sftp -P 2222 -i ~/.ssh/prod -- deploy@prod.example.com\n"
         );
         let connect = dispatch_cli(
             &args(&["ssh", "connect", "prod"]),
@@ -385,6 +385,7 @@ mod tests {
                 "2222",
                 "-i",
                 "~/.ssh/prod",
+                "--",
                 "deploy@prod.example.com"
             ]
         );
@@ -430,7 +431,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             command.stdout,
-            "sftp -P 2200 ops@stage.example.com\n"
+            "sftp -P 2200 -- ops@stage.example.com\n"
         );
         let data = snippets::load_snippets_from(&snippets_file);
         assert_eq!(data.ssh_hosts.len(), 1);

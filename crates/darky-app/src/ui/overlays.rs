@@ -1,7 +1,12 @@
 use super::*;
 
 impl<'a> FrameBuilder<'a> {
-    pub(crate) fn draw_selection_overlay(&mut self, selection: Selection) {
+    pub(crate) fn draw_selection_overlay(&mut self, overlay: SelectionOverlay) {
+        let SelectionOverlay {
+            selection,
+            start_visible,
+            end_visible,
+        } = overlay;
         if !self.layout.mobile
             || self.ui.settings_open
             || self.overlays.paste_confirm
@@ -50,9 +55,18 @@ impl<'a> FrameBuilder<'a> {
         let start_knob = (clamp_x(start_cell_x), clamp_y(start_bottom + stem));
         let end_knob = (clamp_x(end_cell_x), clamp_y(end_bottom + stem));
 
-        // Draw the stems first so the round handles sit on top.
+        // Draw the stems first so the round handles sit on top. Endpoints that
+        // are scrolled off-screen have no handle (and no hit target), so the
+        // visible overlay never presents an edge-clamped handle that would
+        // overwrite the off-screen endpoint when dragged.
         let stem_w = 2.5 * s;
-        for (cell_bottom, knob) in [(start_bottom, start_knob), (end_bottom, end_knob)] {
+        for (visible, cell_bottom, knob) in [
+            (start_visible, start_bottom, start_knob),
+            (end_visible, end_bottom, end_knob),
+        ] {
+            if !visible {
+                continue;
+            }
             if knob.1 > cell_bottom + 1.0 {
                 let h = knob.1 - cell_bottom + 0.5 * s;
                 self.quad(
@@ -65,10 +79,13 @@ impl<'a> FrameBuilder<'a> {
             }
         }
         let hit = radius + 8.0 * s;
-        for (knob, kind) in [
-            (start_knob, SelectionHandle::Start),
-            (end_knob, SelectionHandle::End),
+        for (visible, knob, kind) in [
+            (start_visible, start_knob, SelectionHandle::Start),
+            (end_visible, end_knob, SelectionHandle::End),
         ] {
+            if !visible {
+                continue;
+            }
             self.bordered(
                 knob.0 - radius,
                 knob.1 - radius,
@@ -88,7 +105,11 @@ impl<'a> FrameBuilder<'a> {
 
         let msg = self.msg();
         let block_active = selection.mode == SelectionMode::Block;
-        let block_label = if block_active { "Block \u{2713}" } else { "Block" };
+        let block_label = if block_active {
+            format!("{} \u{2713}", msg.selection_block)
+        } else {
+            msg.selection_block.to_string()
+        };
         let mut items: Vec<(String, HitAction, bool)> = vec![
             (msg.copy_action.to_string(), HitAction::CopySelection, true),
             (msg.paste_action.to_string(), HitAction::PasteClipboard, false),
@@ -292,12 +313,16 @@ impl<'a> FrameBuilder<'a> {
             let Some(badge) = badges.get(index) else {
                 return;
             };
-            let labels = [
-                ("Open", HitAction::HintOpen(index), true),
-                ("Copy", HitAction::HintCopy(index), false),
-                ("Paste", HitAction::HintPaste(index), false),
-                ("Close", HitAction::HintClose, false),
+            let msg = self.msg();
+            let mut labels = vec![
+                (msg.hint_open, HitAction::HintOpen(index), true),
+                (msg.copy_action, HitAction::HintCopy(index), false),
+                (msg.paste_action, HitAction::HintPaste(index), false),
+                (msg.close, HitAction::HintClose, false),
             ];
+            if self.layout.rtl {
+                labels.reverse();
+            }
             let font = 12.0 * s;
             let pad_x = 12.0 * s;
             let gap = 4.0 * s;
@@ -390,6 +415,8 @@ impl<'a> FrameBuilder<'a> {
             return;
         };
         let s = self.s();
+        let rtl = self.layout.rtl;
+        let align = if rtl { Align::End } else { Align::Start };
         let query = list.query.clone();
         let title = list.title.clone();
         let placeholder = list.placeholder.clone();
@@ -409,10 +436,14 @@ impl<'a> FrameBuilder<'a> {
         self.register(area, HitAction::OverlayClose, None);
         let avail = self.overlay_area();
         let w = (560.0 * s).min(avail.w);
-        let row_h = 40.0 * s;
+        let row_h = LIST_OVERLAY_ROW_HEIGHT * s;
         let extra_h = 82.0 * s + 26.0 * s;
         let max_rows = (((avail.h - extra_h) / row_h).floor() as i32).clamp(1, 8) as usize;
         let visible_rows = items.len().clamp(1, max_rows);
+        let max_scroll = items.len().saturating_sub(visible_rows);
+        let scroll = self.ui.list_scroll.min(max_scroll);
+        self.ui.list_scroll = scroll;
+        self.ui.list_visible = visible_rows;
         let h = extra_h + visible_rows as f32 * row_h;
         let x = ((self.layout.width - w) * 0.5).clamp(avail.x, (avail.right() - w).max(avail.x));
         let preferred_y = (self.layout.height * 0.14).max(24.0 * s);
@@ -431,14 +462,14 @@ impl<'a> FrameBuilder<'a> {
         let pad = 16.0 * s;
         let font = 13.0 * s;
         let clip = Some((x + pad, y, x + w - pad, y + h));
-        self.text(
-            x + pad,
-            y + 10.0 * s,
+        self.text_aligned(
+            Rect::new(x + pad, y + 10.0 * s, w - 2.0 * pad, 14.0 * s * 1.35),
+            &title,
             14.0 * s,
             col(self.colors.fg, 0.98),
             FontFamily::Ui,
-            &title,
             true,
+            align,
             clip,
         );
         let shown = if query.is_empty() {
@@ -446,9 +477,9 @@ impl<'a> FrameBuilder<'a> {
         } else {
             query.as_str()
         };
-        self.text(
-            x + pad,
-            y + 34.0 * s,
+        self.text_aligned(
+            Rect::new(x + pad, y + 34.0 * s, w - 2.0 * pad, font * 1.35),
+            shown,
             font,
             if query.is_empty() {
                 self.colors.muted
@@ -456,8 +487,8 @@ impl<'a> FrameBuilder<'a> {
                 col(self.colors.fg, 0.98)
             },
             FontFamily::Ui,
-            shown,
             false,
+            align,
             clip,
         );
         let divider_y = y + 62.0 * s;
@@ -469,23 +500,19 @@ impl<'a> FrameBuilder<'a> {
             self.colors.border,
         );
         if items.is_empty() {
-            self.text(
-                x + pad,
-                divider_y + 12.0 * s,
+            self.text_aligned(
+                Rect::new(x + pad, divider_y + 12.0 * s, w - 2.0 * pad, font * 1.35),
+                self.msg().palette_empty,
                 font,
                 self.colors.muted,
                 FontFamily::Ui,
-                self.msg().palette_empty,
                 false,
+                align,
                 clip,
             );
             return;
         }
-        let first = if selected >= visible_rows {
-            selected + 1 - visible_rows
-        } else {
-            0
-        };
+        let first = scroll;
         let visible = items.len().saturating_sub(first).min(visible_rows);
         for row in 0..visible {
             let index = first + row;
@@ -503,26 +530,33 @@ impl<'a> FrameBuilder<'a> {
                 );
             }
             let label_y = ry + 4.0 * s;
-            self.text(
-                rect.x + 10.0 * s,
-                label_y,
+            let row_clip = Some((x + pad, ry, x + w - pad, ry + row_h));
+            self.text_aligned(
+                Rect::new(rect.x + 10.0 * s, label_y, rect.w - 20.0 * s, font * 1.35),
+                label,
                 font,
                 col(self.colors.fg, 0.97),
                 FontFamily::Ui,
-                label,
                 false,
-                Some((x + pad, ry, x + w - pad, ry + row_h)),
+                align,
+                row_clip,
             );
             if !sub.is_empty() {
-                self.text(
-                    rect.x + 10.0 * s,
-                    label_y + 16.0 * s,
-                    11.0 * s,
+                let sub_size = 11.0 * s;
+                self.text_aligned(
+                    Rect::new(
+                        rect.x + 10.0 * s,
+                        label_y + 16.0 * s,
+                        rect.w - 20.0 * s,
+                        sub_size * 1.35,
+                    ),
+                    sub,
+                    sub_size,
                     self.colors.muted,
                     FontFamily::Mono,
-                    sub,
                     false,
-                    Some((x + pad, ry, x + w - pad, ry + row_h)),
+                    align,
+                    row_clip,
                 );
             }
             self.register(rect, HitAction::OverlayItem(index), None);
@@ -534,14 +568,14 @@ impl<'a> FrameBuilder<'a> {
                 items.len(),
                 self.msg().palette_hint
             );
-            self.text(
-                x + pad,
-                y + h - 20.0 * s,
+            self.text_aligned(
+                Rect::new(x + pad, y + h - 20.0 * s, w - 2.0 * pad, 11.0 * s * 1.35),
+                &status,
                 11.0 * s,
                 self.colors.muted,
                 FontFamily::Ui,
-                &status,
                 false,
+                align,
                 clip,
             );
         }
@@ -617,7 +651,12 @@ impl<'a> FrameBuilder<'a> {
         let area = self.layout.term;
         let w = (430.0 * s).min((area.w - 24.0 * s).max(120.0));
         let h = 40.0 * s;
-        let x = area.right() - w - 12.0 * s;
+        let rtl = self.layout.rtl;
+        let x = if rtl {
+            area.x + 12.0 * s
+        } else {
+            area.right() - w - 12.0 * s
+        };
         let y = area.y + 10.0 * s;
         let bar = Rect::new(x, y, w, h);
         self.bordered(
@@ -654,8 +693,8 @@ impl<'a> FrameBuilder<'a> {
             text_color
         };
 
-        // Reserve the right side for the case/regex toggles and match counter
-        // so the query text never draws underneath them.
+        // Reserve the trailing edge (right in LTR, left in RTL) for the
+        // toggles and match counter so the query never draws underneath them.
         let counter_w = if counter.is_empty() {
             0.0
         } else {
@@ -666,42 +705,61 @@ impl<'a> FrameBuilder<'a> {
         let case_w = self.measure_w("Aa", FontFamily::Ui, small) + btn_pad * 2.0;
         let regex_w = self.measure_w(".*", FontFamily::Ui, small) + btn_pad * 2.0;
         let word_w = self.measure_w("W", FontFamily::Ui, small) + btn_pad * 2.0;
-        let nav_w = self.measure_w("↑", FontFamily::Ui, small).max(self.measure_w("↓", FontFamily::Ui, small)) + btn_pad * 2.0;
+        let nav_w = self.measure_w("↑", FontFamily::Ui, small)
+            .max(self.measure_w("↓", FontFamily::Ui, small))
+            + btn_pad * 2.0;
         let close_w = self.measure_w("×", FontFamily::Ui, small) + btn_pad * 2.0;
-        let mut right = x + w - pad;
-        let close_rect = Rect::new(right - close_w, y + 4.0 * s, close_w, btn_h);
-        right = close_rect.x - 3.0 * s;
-        let next_rect = Rect::new(right - nav_w, y + 4.0 * s, nav_w, btn_h);
-        right = next_rect.x - 3.0 * s;
-        let prev_rect = Rect::new(right - nav_w, y + 4.0 * s, nav_w, btn_h);
-        right = prev_rect.x - 6.0 * s;
+        let mut edge = if rtl { x + pad } else { x + w - pad };
+        let mut place = |width: f32, gap: f32| -> Rect {
+            if rtl {
+                let rect = Rect::new(edge, y + 4.0 * s, width, btn_h);
+                edge += width + gap;
+                rect
+            } else {
+                let rect = Rect::new(edge - width, y + 4.0 * s, width, btn_h);
+                edge -= width + gap;
+                rect
+            }
+        };
+        let close_rect = place(close_w, 3.0 * s);
+        let next_rect = place(nav_w, 3.0 * s);
+        let prev_rect = place(nav_w, 6.0 * s);
         if counter_w > 0.0 {
-            right -= counter_w;
-            self.text(
-                right,
-                y + (h - small * 1.35) * 0.5,
+            let counter_rect = place(counter_w, 6.0 * s);
+            self.text_aligned(
+                Rect::new(
+                    counter_rect.x,
+                    counter_rect.y + (counter_rect.h - small * 1.35) * 0.5,
+                    counter_rect.w,
+                    small * 1.35,
+                ),
+                &counter,
                 small,
                 self.colors.muted,
                 FontFamily::Ui,
-                &counter,
                 false,
+                if rtl { Align::Start } else { Align::End },
                 Some(bar.tuple()),
             );
-            right -= 6.0 * s;
         }
-        let regex_rect = Rect::new(right - regex_w, y + 4.0 * s, regex_w, btn_h);
-        let word_rect = Rect::new(regex_rect.x - 3.0 * s - word_w, y + 4.0 * s, word_w, btn_h);
-        let case_rect = Rect::new(word_rect.x - 3.0 * s - case_w, y + 4.0 * s, case_w, btn_h);
-        let input_right = (case_rect.x - 6.0 * s).max(x + pad);
-        let input_clip = Some((x + pad, y, input_right, y + h));
-        self.text(
-            x + pad,
-            y + (h - font * 1.35) * 0.5,
+        let regex_rect = place(regex_w, 3.0 * s);
+        let word_rect = place(word_w, 3.0 * s);
+        let case_rect = place(case_w, 6.0 * s);
+        let (input_left, input_right) = if rtl {
+            (edge, x + w - pad)
+        } else {
+            (x + pad, edge)
+        };
+        let input_left = input_left.min(input_right);
+        let input_clip = Some((input_left, y, input_right.max(input_left), y + h));
+        self.text_aligned(
+            Rect::new(input_left, y, (input_right - input_left).max(1.0), h),
+            &shown,
             font,
             color,
             FontFamily::Ui,
-            &shown,
             false,
+            if rtl { Align::End } else { Align::Start },
             input_clip,
         );
         for (rect, label, active, action) in [
@@ -749,6 +807,8 @@ impl<'a> FrameBuilder<'a> {
             return;
         };
         let s = self.s();
+        let rtl = self.layout.rtl;
+        let align = if rtl { Align::End } else { Align::Start };
         let query = palette.query.clone();
         let items = palette.items.clone();
         let selected = palette.selected;
@@ -762,7 +822,7 @@ impl<'a> FrameBuilder<'a> {
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.35]);
         let avail = self.overlay_area();
         let w = (560.0 * s).min(avail.w);
-        let row_h = 32.0 * s;
+        let row_h = PALETTE_ROW_HEIGHT * s;
         let header_h = 52.0 * s;
         let base_pad = 10.0 * s;
         let footer_extra = 20.0 * s;
@@ -777,6 +837,10 @@ impl<'a> FrameBuilder<'a> {
             items.len().min(fit_footer)
         };
         let has_footer = items.len() > visible_rows;
+        let max_scroll = items.len().saturating_sub(visible_rows);
+        let scroll = self.ui.palette_scroll.min(max_scroll);
+        self.ui.palette_scroll = scroll;
+        self.ui.palette_visible = visible_rows;
         let h = header_h
             + visible_rows as f32 * row_h
             + base_pad
@@ -808,9 +872,30 @@ impl<'a> FrameBuilder<'a> {
             query.clone()
         };
         let clip = Some((x + pad, y, x + w - pad, y + h));
-        self.text(
-            x + pad,
-            y + 10.0 * s,
+        let palette_close = Rect::new(
+            if rtl {
+                x + pad
+            } else {
+                x + w - pad - 28.0 * s
+            },
+            y + 8.0 * s,
+            28.0 * s,
+            28.0 * s,
+        );
+        let query_left = if rtl {
+            palette_close.right() + 8.0 * s
+        } else {
+            x + pad
+        };
+        let query_right = if rtl {
+            x + w - pad
+        } else {
+            palette_close.x - 8.0 * s
+        };
+        let query_clip = Some((query_left, y, query_right.max(query_left), y + h));
+        self.text_aligned(
+            Rect::new(query_left, y + 10.0 * s, (query_right - query_left).max(1.0), font * 1.35),
+            &shown,
             font,
             if query.is_empty() {
                 self.colors.muted
@@ -818,15 +903,9 @@ impl<'a> FrameBuilder<'a> {
                 col(self.colors.fg, 0.98)
             },
             FontFamily::Ui,
-            &shown,
             false,
-            clip,
-        );
-        let palette_close = Rect::new(
-            x + w - pad - 28.0 * s,
-            y + 8.0 * s,
-            28.0 * s,
-            28.0 * s,
+            align,
+            query_clip,
         );
         let palette_close_hover = self.hovered(&palette_close);
         if palette_close_hover {
@@ -862,23 +941,19 @@ impl<'a> FrameBuilder<'a> {
             if rename {
                 return;
             }
-            self.text(
-                x + pad,
-                divider_y + 10.0 * s,
+            self.text_aligned(
+                Rect::new(x + pad, divider_y + 10.0 * s, w - 2.0 * pad, 13.0 * s * 1.35),
+                msg.palette_empty,
                 13.0 * s,
                 self.colors.muted,
                 FontFamily::Ui,
-                msg.palette_empty,
                 false,
+                align,
                 clip,
             );
             return;
         }
-        let first = if selected >= visible_rows {
-            selected + 1 - visible_rows
-        } else {
-            0
-        };
+        let first = scroll;
         let visible = items.len().saturating_sub(first).min(visible_rows);
         for row in 0..visible {
             let index = first + row;
@@ -895,16 +970,21 @@ impl<'a> FrameBuilder<'a> {
                     self.colors.accent_bg,
                 );
             }
-            let text_y = ry + (row_h - 13.0 * s * 1.35) * 0.5;
-            self.text(
-                rect.x + 10.0 * s,
-                text_y,
+            let row_clip = Some((x + pad, ry, x + w - pad, ry + row_h));
+            self.text_aligned(
+                Rect::new(
+                    rect.x + 10.0 * s,
+                    ry + (row_h - 13.0 * s * 1.35) * 0.5,
+                    rect.w - 20.0 * s,
+                    13.0 * s * 1.35,
+                ),
+                &label,
                 13.0 * s,
                 col(self.colors.fg, 0.97),
                 FontFamily::Ui,
-                &label,
                 false,
-                Some((x + pad, ry, x + w - pad, ry + row_h)),
+                align,
+                row_clip,
             );
             self.register(rect, HitAction::PaletteItem(index), None);
         }
@@ -915,133 +995,95 @@ impl<'a> FrameBuilder<'a> {
                 items.len(),
                 self.msg().palette_hint
             );
-            self.text(
-                x + pad,
-                y + h - 20.0 * s,
+            self.text_aligned(
+                Rect::new(x + pad, y + h - 20.0 * s, w - 2.0 * pad, 11.0 * s * 1.35),
+                &status,
                 11.0 * s,
                 self.colors.muted,
                 FontFamily::Ui,
-                &status,
                 false,
+                align,
                 clip,
             );
         }
     }
 
     pub(crate) fn draw_paste_modal(&mut self) {
-        let s = self.s();
-        let area = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
-        self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.45]);
-        let w = (430.0 * s).min((self.layout.width - 28.0 * s).max(200.0));
-        let h = 176.0 * s;
-        let x = (self.layout.width - w) * 0.5;
-        let y = (self.layout.height - h) * 0.5;
-        self.bordered(
-            x,
-            y,
-            w,
-            h,
-            12.0 * s,
-            col(self.colors.panel_bg, 0.99),
-            1.0 * s,
-            self.colors.control_border,
-        );
-        let pad = 18.0 * s;
-        let clip = Some((x + pad, y, x + w - pad, y + h));
         let msg = self.msg();
-        self.text(
-            x + pad,
-            y + 16.0 * s,
-            15.0 * s,
-            col(self.colors.fg, 0.98),
-            FontFamily::Ui,
+        self.draw_confirm_modal(
             msg.paste_title,
-            true,
-            clip,
-        );
-        self.text(
-            x + pad,
-            y + 44.0 * s,
-            12.5 * s,
-            self.colors.muted,
-            FontFamily::Ui,
             msg.paste_line1,
-            false,
-            clip,
-        );
-        self.text(
-            x + pad,
-            y + 62.0 * s,
-            12.5 * s,
-            self.colors.muted,
-            FontFamily::Ui,
             msg.paste_line2,
-            false,
-            clip,
-        );
-        let btn_w = (w - 2.0 * pad - 10.0 * s) * 0.5;
-        let btn_h = 34.0 * s;
-        let btn_y = y + h - btn_h - 16.0 * s;
-        let paste_rect = Rect::new(x + pad, btn_y, btn_w, btn_h);
-        let cancel_rect = Rect::new(x + pad + btn_w + 10.0 * s, btn_y, btn_w, btn_h);
-        let hover_paste = self.hovered(&paste_rect);
-        self.rounded(
-            paste_rect.x,
-            paste_rect.y,
-            paste_rect.w,
-            paste_rect.h,
-            8.0 * s,
-            if hover_paste {
-                self.colors.accent_bg
-            } else {
-                self.colors.control_bg
-            },
-        );
-        self.text(
-            paste_rect.x + 14.0 * s,
-            paste_rect.y + (btn_h - 13.0 * s * 1.35) * 0.5,
-            13.0 * s,
-            col(self.colors.fg, 0.98),
-            FontFamily::Ui,
             msg.paste_confirm,
-            false,
-            clip,
-        );
-        self.register(paste_rect, HitAction::PasteConfirm, None);
-        let hover_cancel = self.hovered(&cancel_rect);
-        self.rounded(
-            cancel_rect.x,
-            cancel_rect.y,
-            cancel_rect.w,
-            cancel_rect.h,
-            8.0 * s,
-            if hover_cancel {
-                self.colors.control_bg_hover
-            } else {
-                self.colors.control_bg
-            },
-        );
-        self.text(
-            cancel_rect.x + 14.0 * s,
-            cancel_rect.y + (btn_h - 13.0 * s * 1.35) * 0.5,
-            13.0 * s,
-            col(self.colors.fg, 0.96),
-            FontFamily::Ui,
             msg.paste_cancel,
-            false,
-            clip,
+            HitAction::PasteConfirm,
+            HitAction::PasteCancel,
         );
-        self.register(cancel_rect, HitAction::PasteCancel, None);
     }
 
     pub(crate) fn draw_clipboard_read_modal(&mut self) {
+        let msg = self.msg();
+        self.draw_confirm_modal(
+            msg.clipboard_read_title,
+            msg.clipboard_read_line1,
+            msg.clipboard_read_line2,
+            msg.clipboard_read_confirm,
+            msg.clipboard_read_cancel,
+            HitAction::ClipboardReadConfirm,
+            HitAction::ClipboardReadCancel,
+        );
+    }
+
+    /// Shared confirmation modal used by unsafe-paste and clipboard-read
+    /// prompts. Sizes to wrapped content, stays within the viewport, mirrors
+    /// for RTL, and elides button labels that do not fit.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_confirm_modal(
+        &mut self,
+        title: &str,
+        line1: &str,
+        line2: &str,
+        confirm_label: &str,
+        cancel_label: &str,
+        confirm_action: HitAction,
+        cancel_action: HitAction,
+    ) {
         let s = self.s();
-        let area = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
-        self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.45]);
-        let w = (430.0 * s).min((self.layout.width - 28.0 * s).max(200.0));
-        let h = 176.0 * s;
-        let x = (self.layout.width - w) * 0.5;
-        let y = (self.layout.height - h) * 0.5;
+        let rtl = self.layout.rtl;
+        let full = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
+        self.quad(full.x, full.y, full.w, full.h, [0.0, 0.0, 0.0, 0.45]);
+        self.register(full, HitAction::Noop, None);
+        let margin = 14.0 * s;
+        let w = (430.0 * s)
+            .min((full.w - 2.0 * margin).max(120.0 * s))
+            .max(1.0);
+        let pad = 18.0 * s;
+        let content_w = (w - 2.0 * pad).max(1.0);
+        let title_size = 15.0 * s;
+        let body_size = 12.5 * s;
+        let title_line_h = title_size * 1.35;
+        let body_line_h = body_size * 1.35;
+        let title_lines = self.wrap_text(title, FontFamily::Ui, title_size, content_w);
+        let line1_lines = self.wrap_text(line1, FontFamily::Ui, body_size, content_w);
+        let line2_lines = self.wrap_text(line2, FontFamily::Ui, body_size, content_w);
+        let title_h = title_lines.len() as f32 * title_line_h;
+        let body_h = (line1_lines.len() + line2_lines.len()) as f32 * body_line_h
+            + if !line1_lines.is_empty() && !line2_lines.is_empty() {
+                3.0 * s
+            } else {
+                0.0
+            };
+        let btn_h = 34.0 * s;
+        let btn_gap = 10.0 * s;
+        let btn_row_gap = 14.0 * s;
+        let content_h = title_h + 10.0 * s + body_h;
+        let max_h = (full.h - 16.0 * s).max(1.0);
+        let min_h = (pad * 2.0 + title_line_h + 10.0 * s + btn_row_gap + btn_h).min(max_h);
+        let h = (pad + content_h + btn_row_gap + btn_h + pad)
+            .min(max_h)
+            .max(min_h);
+        let x = (full.w - w).max(0.0) * 0.5;
+        let y = (full.h - h).max(0.0) * 0.5;
         self.bordered(
             x,
             y,
@@ -1052,44 +1094,66 @@ impl<'a> FrameBuilder<'a> {
             1.0 * s,
             self.colors.control_border,
         );
-        let pad = 18.0 * s;
-        let clip = Some((x + pad, y, x + w - pad, y + h));
-        let msg = self.msg();
-        self.text(
-            x + pad,
-            y + 16.0 * s,
-            15.0 * s,
-            col(self.colors.fg, 0.98),
-            FontFamily::Ui,
-            msg.clipboard_read_title,
-            true,
-            clip,
-        );
-        self.text(
-            x + pad,
-            y + 44.0 * s,
-            12.5 * s,
-            self.colors.muted,
-            FontFamily::Ui,
-            msg.clipboard_read_line1,
-            false,
-            clip,
-        );
-        self.text(
-            x + pad,
-            y + 62.0 * s,
-            12.5 * s,
-            self.colors.muted,
-            FontFamily::Ui,
-            msg.clipboard_read_line2,
-            false,
-            clip,
-        );
-        let btn_w = (w - 2.0 * pad - 10.0 * s) * 0.5;
-        let btn_h = 34.0 * s;
-        let btn_y = y + h - btn_h - 16.0 * s;
-        let confirm_rect = Rect::new(x + pad, btn_y, btn_w, btn_h);
-        let cancel_rect = Rect::new(x + pad + btn_w + 10.0 * s, btn_y, btn_w, btn_h);
+        let btn_y = y + h - pad - btn_h;
+        let text_clip = Some((x + pad, y + pad, x + w - pad, (btn_y - 8.0 * s).max(y + pad)));
+        let align = if rtl { Align::End } else { Align::Start };
+        let mut ty = y + pad;
+        for line in &title_lines {
+            self.text_aligned(
+                Rect::new(x + pad, ty, content_w, title_line_h),
+                line,
+                title_size,
+                col(self.colors.fg, 0.98),
+                FontFamily::Ui,
+                true,
+                align,
+                text_clip,
+            );
+            ty += title_line_h;
+        }
+        ty += 10.0 * s;
+        for line in &line1_lines {
+            self.text_aligned(
+                Rect::new(x + pad, ty, content_w, body_line_h),
+                line,
+                body_size,
+                self.colors.muted,
+                FontFamily::Ui,
+                false,
+                align,
+                text_clip,
+            );
+            ty += body_line_h;
+        }
+        if !line1_lines.is_empty() && !line2_lines.is_empty() {
+            ty += 3.0 * s;
+        }
+        for line in &line2_lines {
+            self.text_aligned(
+                Rect::new(x + pad, ty, content_w, body_line_h),
+                line,
+                body_size,
+                self.colors.muted,
+                FontFamily::Ui,
+                false,
+                align,
+                text_clip,
+            );
+            ty += body_line_h;
+        }
+
+        let btn_w = ((w - 2.0 * pad - btn_gap) * 0.5).max(1.0);
+        let (confirm_x, cancel_x) = if rtl {
+            (x + pad + btn_w + btn_gap, x + pad)
+        } else {
+            (x + pad, x + pad + btn_w + btn_gap)
+        };
+        let confirm_rect = Rect::new(confirm_x, btn_y, btn_w, btn_h);
+        let cancel_rect = Rect::new(cancel_x, btn_y, btn_w, btn_h);
+        let label_size = 13.0 * s;
+        let label_max_w = (btn_w - 24.0 * s).max(1.0);
+        let confirm_shown = self.elide(confirm_label, FontFamily::Ui, label_size, label_max_w);
+        let cancel_shown = self.elide(cancel_label, FontFamily::Ui, label_size, label_max_w);
         let hover_confirm = self.hovered(&confirm_rect);
         self.rounded(
             confirm_rect.x,
@@ -1103,17 +1167,17 @@ impl<'a> FrameBuilder<'a> {
                 self.colors.control_bg
             },
         );
-        self.text(
-            confirm_rect.x + 12.0 * s,
-            confirm_rect.y + (btn_h - 13.0 * s * 1.35) * 0.5,
-            12.5 * s,
+        self.text_aligned(
+            confirm_rect,
+            &confirm_shown,
+            label_size,
             col(self.colors.fg, 0.98),
             FontFamily::Ui,
-            msg.clipboard_read_confirm,
             false,
-            clip,
+            Align::Center,
+            Some(confirm_rect.tuple()),
         );
-        self.register(confirm_rect, HitAction::ClipboardReadConfirm, None);
+        self.register(confirm_rect, confirm_action, None);
         let hover_cancel = self.hovered(&cancel_rect);
         self.rounded(
             cancel_rect.x,
@@ -1127,17 +1191,17 @@ impl<'a> FrameBuilder<'a> {
                 self.colors.control_bg
             },
         );
-        self.text(
-            cancel_rect.x + 12.0 * s,
-            cancel_rect.y + (btn_h - 13.0 * s * 1.35) * 0.5,
-            12.5 * s,
+        self.text_aligned(
+            cancel_rect,
+            &cancel_shown,
+            label_size,
             col(self.colors.fg, 0.96),
             FontFamily::Ui,
-            msg.clipboard_read_cancel,
             false,
-            clip,
+            Align::Center,
+            Some(cancel_rect.tuple()),
         );
-        self.register(cancel_rect, HitAction::ClipboardReadCancel, None);
+        self.register(cancel_rect, cancel_action, None);
     }
 }
 
@@ -1209,6 +1273,16 @@ pub struct ListOverlay {
     pub selected: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SelectionOverlay {
+    /// Visible selection of the focused pane, relative to the viewport.
+    pub selection: Selection,
+    /// False when the selection's start endpoint is scrolled off-screen.
+    pub start_visible: bool,
+    /// False when the selection's end endpoint is scrolled off-screen.
+    pub end_visible: bool,
+}
+
 pub struct FrameOverlays<'a> {
     pub search: Option<SearchOverlay>,
     pub palette: Option<PaletteOverlay>,
@@ -1217,8 +1291,8 @@ pub struct FrameOverlays<'a> {
     pub search_matches: &'a [SearchMatch],
     pub search_current: Option<usize>,
     pub split_handles: &'a [SplitHandleUi],
-    /// Visible selection of the focused pane, relative to the viewport.
-    pub selection: Option<Selection>,
+    /// Visible selection overlay of the focused pane.
+    pub selection: Option<SelectionOverlay>,
     pub selection_extras: &'a [(String, HitAction)],
     pub hints: Option<HintsOverlay>,
     pub list: Option<ListOverlay>,

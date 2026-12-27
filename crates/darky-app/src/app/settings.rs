@@ -42,7 +42,10 @@ impl App {
         self.ui.theme_menu_open = false;
         self.ui.starship_menu_open = false;
         self.ui.android_help = false;
+        self.ui.android_reset_confirm = false;
+        self.ui.android_restore_confirm = false;
         self.ui.settings_scroll = 0.0;
+        self.ui.dropdown_scroll = 0;
         self.ui.settings_notice = None;
         self.ui.shell_notice = None;
         self.ui.drag_slider = None;
@@ -54,7 +57,10 @@ impl App {
         self.ui.theme_menu_open = false;
         self.ui.starship_menu_open = false;
         self.ui.android_help = false;
+        self.ui.android_reset_confirm = false;
+        self.ui.android_restore_confirm = false;
         self.ui.settings_scroll = 0.0;
+        self.ui.dropdown_scroll = 0;
         self.ui.settings_notice = None;
         self.ui.shell_notice = None;
         self.ui.drag_slider = None;
@@ -424,7 +430,7 @@ impl App {
                         if crate::android::start_rootfs_backup() {
                             self.ui.android_backup_running = true;
                             self.show_toast(msg.android_backup_running, false);
-                        } else if !crate::android::rootfs_task_running() {
+                        } else if !crate::android::rootfs_backup_running() {
                             self.show_toast(msg.android_backup_failed, true);
                         }
                     }
@@ -562,6 +568,7 @@ impl App {
             HitAction::SettingsTab(tab) => {
                 self.ui.settings_tab = tab;
                 self.ui.settings_scroll = 0.0;
+                self.ui.dropdown_scroll = 0;
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
                         self.ui.drag_slider = None;
@@ -588,11 +595,13 @@ impl App {
             HitAction::ThemeMenuToggle => {
                 self.ui.theme_menu_open = !self.ui.theme_menu_open;
                 self.ui.starship_menu_open = false;
+                self.ui.dropdown_scroll = 0;
                 self.request_redraw();
             }
             HitAction::StarshipMenuToggle => {
                 self.ui.starship_menu_open = !self.ui.starship_menu_open;
                 self.ui.theme_menu_open = false;
+                self.ui.dropdown_scroll = 0;
                 self.request_redraw();
             }
             HitAction::Theme(id) => {
@@ -650,6 +659,7 @@ impl App {
                 self.ui.starship_menu_open = false;
                 self.ui.settings_notice = None;
                 self.ui.settings_scroll = 0.0;
+                self.ui.dropdown_scroll = 0;
                 self.apply_config();
                 self.schedule_save();
             }
@@ -718,7 +728,7 @@ impl App {
                 self.close_group_at(index);
                 self.after_tab_closed(event_loop);
                 let visible = self.ui.tab_list_visible.max(1);
-                let max_scroll = self.tabs.len().saturating_sub(visible);
+                let max_scroll = self.group_count().saturating_sub(visible);
                 self.ui.tab_list_scroll = self.ui.tab_list_scroll.min(max_scroll);
                 self.request_redraw();
             }
@@ -729,7 +739,7 @@ impl App {
             }
             HitAction::TabListScrollDown => {
                 let visible = self.ui.tab_list_visible.max(1);
-                let max_scroll = self.tabs.len().saturating_sub(visible);
+                let max_scroll = self.group_count().saturating_sub(visible);
                 self.ui.tab_list_scroll =
                     (self.ui.tab_list_scroll + visible).min(max_scroll);
                 self.request_redraw();

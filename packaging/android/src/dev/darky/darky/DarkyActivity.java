@@ -1,8 +1,10 @@
 package dev.darky.darky;
 
 import android.app.ActivityManager;
+import android.app.AlarmManager;
 import android.app.ApplicationExitInfo;
 import android.app.NativeActivity;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.ClipboardManager;
@@ -57,13 +59,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -84,6 +87,7 @@ public class DarkyActivity extends NativeActivity {
     static final String EXTRA_COMMAND = "dev.darky.darky.extra.COMMAND";
     static final String EXTRA_TOKEN = "dev.darky.darky.extra.TOKEN";
     private static final String POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
+    private static final int MAX_FILE_NAME_BYTES = 255;
     private static final int REQUEST_NOTIFICATIONS = 5102;
     private static final int REQUEST_PICK_FILE = 5103;
     static final String PREFS = "darky";
@@ -94,11 +98,15 @@ public class DarkyActivity extends NativeActivity {
             new WeakReference<DarkyActivity>(null);
     private boolean notificationPermissionRequested;
     private volatile String pickDestinationDir;
+    private volatile boolean nativeTeardownComplete;
     private final AtomicBoolean pickerActive = new AtomicBoolean(false);
     private final ExecutorService pickExecutor = Executors.newSingleThreadExecutor();
     private final AtomicLong lastAudibleBellMs = new AtomicLong(0L);
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private ClipboardManager.OnPrimaryClipChangedListener clipboardListener;
+    private volatile String cachedClipboardText;
+    private volatile boolean systemBarsLight;
     private DarkyImeView imeView;
 
     private native void nativeOnNotificationClicked(String id);
@@ -107,7 +115,9 @@ public class DarkyActivity extends NativeActivity {
     private native void nativeOnStorageStateChanged();
     private native void nativeOnNetworkChanged();
     private native void nativeOnUiModeChanged(int uiMode);
+    private native void nativeOnLocaleChanged(String localeTag);
     private native void nativeOnExitRequested();
+    private native void nativeOnActivityDestroyed();
     private native void nativeOnSharedFile(String guestPath);
     private native void nativeOnImeCommit(String text);
     private native void nativeOnImePreedit(String text);
@@ -134,8 +144,10 @@ public class DarkyActivity extends NativeActivity {
         }
         installImeInputView();
         installImeInsetsTracking();
+        applySystemBarsLight();
         requestNotificationPermissionIfNeeded();
         registerNetworkCallback();
+        registerClipboardListener();
         handleNotificationIntent(intent);
         handleRcIntent(intent);
         handleSendIntent(intent);
@@ -203,6 +215,7 @@ public class DarkyActivity extends NativeActivity {
             }
         }
         ensureImeViewFocused();
+        refreshClipboardCache();
         try {
             nativeOnStorageStateChanged();
         } catch (UnsatisfiedLinkError ignored) {
@@ -215,6 +228,7 @@ public class DarkyActivity extends NativeActivity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             ensureImeViewFocused();
+            refreshClipboardCache();
         }
     }
 
@@ -226,6 +240,16 @@ public class DarkyActivity extends NativeActivity {
             nativeOnUiModeChanged(uiMode);
         } catch (UnsatisfiedLinkError ignored) {
             // Native library is not loaded yet.
+        }
+        if (newConfig != null) {
+            try {
+                Locale locale = newConfig.getLocales().get(0);
+                if (locale != null) {
+                    nativeOnLocaleChanged(locale.toLanguageTag());
+                }
+            } catch (UnsatisfiedLinkError ignored) {
+                // Native library is not loaded yet.
+            }
         }
     }
 
@@ -242,6 +266,13 @@ public class DarkyActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        try {
+            // Let the Rust event loop flush state and exit before the native
+            // Activity teardown waits for android_main() to return.
+            nativeOnActivityDestroyed();
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library is not loaded yet.
+        }
         DarkyActivity active = activeInstance.get();
         if (active == this) {
             activeInstance = new WeakReference<DarkyActivity>(null);
@@ -254,8 +285,69 @@ public class DarkyActivity extends NativeActivity {
             }
             networkCallback = null;
         }
+        if (clipboardListener != null) {
+            try {
+                ClipboardManager manager = clipboardManager();
+                if (manager != null) {
+                    manager.removePrimaryClipChangedListener(clipboardListener);
+                }
+            } catch (RuntimeException ignored) {
+                // Callback was already unregistered by the framework.
+            }
+            clipboardListener = null;
+        }
         pickExecutor.shutdown();
+        boolean changingConfigurations = isChangingConfigurations();
         super.onDestroy();
+        if (!changingConfigurations) {
+            // winit cannot recreate its EventLoop in the same process. Exit
+            // cleanly after the native loop has saved its state so the next
+            // launch starts with a fresh process instead of a black Activity.
+            android.os.Process.killProcess(android.os.Process.myPid());
+        }
+    }
+
+    /**
+     * Called from Rust when an Activity was recreated in a process whose winit
+     * EventLoop cannot be reused. Schedules a fresh-process launch through the
+     * system AlarmManager and terminates this process.
+     */
+    public void relaunchFreshProcess() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent intent = new Intent(DarkyActivity.this, DarkyActivity.class);
+                intent.setAction(Intent.ACTION_MAIN);
+                intent.addCategory(Intent.CATEGORY_LAUNCHER);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                PendingIntent restart = PendingIntent.getActivity(
+                        DarkyActivity.this,
+                        1,
+                        intent,
+                        PendingIntent.FLAG_UPDATE_CURRENT
+                                | PendingIntent.FLAG_IMMUTABLE);
+                AlarmManager alarms =
+                        (AlarmManager) getSystemService(ALARM_SERVICE);
+                if (alarms != null) {
+                    alarms.set(
+                            AlarmManager.RTC,
+                            SystemClock.elapsedRealtime() + 500L,
+                            restart);
+                }
+                stopService(new Intent(DarkyActivity.this, DarkyService.class));
+                finishAndRemoveTask();
+                new android.os.Handler(Looper.getMainLooper()).postDelayed(
+                        new Runnable() {
+                            @Override
+                            public void run() {
+                                android.os.Process.killProcess(
+                                        android.os.Process.myPid());
+                            }
+                        },
+                        300L);
+            }
+        });
     }
 
     @Override
@@ -350,14 +442,89 @@ public class DarkyActivity extends NativeActivity {
         }
     }
 
-    private static File uniqueTarget(File dir, String baseName) {
-        File target = new File(dir, baseName);
-        int counter = 1;
-        while (target.exists()) {
-            target = new File(dir, counter + "-" + baseName);
-            counter++;
+    private static boolean fileEntryExists(File file) {
+        return file.exists()
+                || Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS);
+    }
+
+    /** Clamp a filename to at most {@code maxBytes} UTF-8 bytes without splitting code points. */
+    private static String clampFileNameBytes(String name, int maxBytes) {
+        if (name == null || name.isEmpty() || maxBytes <= 0) {
+            return "";
         }
-        return target;
+        if (name.getBytes(StandardCharsets.UTF_8).length <= maxBytes) {
+            return name;
+        }
+        StringBuilder out = new StringBuilder();
+        int used = 0;
+        for (int i = 0; i < name.length(); ) {
+            int cp = name.codePointAt(i);
+            int chars = Character.charCount(cp);
+            String part = name.substring(i, i + chars);
+            int bytes = part.getBytes(StandardCharsets.UTF_8).length;
+            if (used + bytes > maxBytes) {
+                break;
+            }
+            out.append(part);
+            used += bytes;
+            i += chars;
+        }
+        return out.toString();
+    }
+
+    /**
+     * Atomically reserve a fresh destination file. createNewFile() uses
+     * O_CREAT|O_EXCL, so concurrent imports cannot both select the same name.
+     */
+    private static File createUniqueFile(File dir, String baseName) throws IOException {
+        String safe = clampFileNameBytes(baseName, MAX_FILE_NAME_BYTES);
+        if (safe.isEmpty()) {
+            safe = "file";
+        }
+        for (int counter = 0; counter < 100000; counter++) {
+            String candidate;
+            if (counter == 0) {
+                candidate = safe;
+            } else {
+                String prefix = counter + "-";
+                int budget = MAX_FILE_NAME_BYTES
+                        - prefix.getBytes(StandardCharsets.UTF_8).length;
+                String suffix = clampFileNameBytes(safe, budget);
+                if (suffix.isEmpty()) {
+                    suffix = "file";
+                }
+                candidate = prefix + suffix;
+            }
+            File target = new File(dir, candidate);
+            if (fileEntryExists(target)) {
+                continue;
+            }
+            try {
+                if (target.createNewFile()) {
+                    return target;
+                }
+            } catch (IOException err) {
+                if (fileEntryExists(target)) {
+                    continue;
+                }
+                throw err;
+            }
+        }
+        throw new IOException("no free filename");
+    }
+
+    private static boolean moveIntoPlace(File temp, File target) {
+        try {
+            Files.move(
+                    temp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING);
+            return true;
+        } catch (IOException | RuntimeException err) {
+            temp.delete();
+            target.delete();
+            return false;
+        }
     }
 
     private static File guestDownloadsDir(Context context) {
@@ -436,10 +603,10 @@ public class DarkyActivity extends NativeActivity {
         if (dir == null) {
             return;
         }
-        String baseName = displayNameFor(uri);
-        File target = uniqueTarget(dir, baseName);
+        Context appContext = context.getApplicationContext();
+        String baseName = displayNameFor(appContext, uri);
         File temp = new File(dir, ".darky-share-" + System.nanoTime() + ".part");
-        try (InputStream in = context.getContentResolver().openInputStream(uri);
+        try (InputStream in = appContext.getContentResolver().openInputStream(uri);
                 FileOutputStream out = new FileOutputStream(temp)) {
             if (in == null) {
                 throw new IOException("input stream unavailable");
@@ -456,8 +623,14 @@ public class DarkyActivity extends NativeActivity {
             temp.delete();
             return;
         }
-        if (!temp.renameTo(target)) {
+        File target;
+        try {
+            target = createUniqueFile(dir, baseName);
+        } catch (IOException | RuntimeException err) {
             temp.delete();
+            return;
+        }
+        if (!moveIntoPlace(temp, target)) {
             return;
         }
         notifySharedFile("/root/Downloads/" + target.getName());
@@ -468,7 +641,6 @@ public class DarkyActivity extends NativeActivity {
         if (dir == null) {
             return;
         }
-        File target = uniqueTarget(dir, "shared-" + System.currentTimeMillis() + ".txt");
         File temp = new File(dir, ".darky-share-text-" + System.nanoTime() + ".part");
         try (FileOutputStream out = new FileOutputStream(temp)) {
             out.write(text.getBytes(StandardCharsets.UTF_8));
@@ -477,8 +649,15 @@ public class DarkyActivity extends NativeActivity {
             temp.delete();
             return;
         }
-        if (!temp.renameTo(target)) {
+        File target;
+        try {
+            target = createUniqueFile(
+                    dir, "shared-" + System.currentTimeMillis() + ".txt");
+        } catch (IOException | RuntimeException err) {
             temp.delete();
+            return;
+        }
+        if (!moveIntoPlace(temp, target)) {
             return;
         }
         notifySharedFile("/root/Downloads/" + target.getName());
@@ -898,19 +1077,30 @@ public class DarkyActivity extends NativeActivity {
             if (now - prev < 150L || !lastAudibleBellMs.compareAndSet(prev, now)) {
                 return;
             }
+            android.media.ToneGenerator tone = null;
             try {
-                final android.media.ToneGenerator tone = new android.media.ToneGenerator(
+                tone = new android.media.ToneGenerator(
                         android.media.AudioManager.STREAM_NOTIFICATION, 60);
                 tone.startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 80);
+                final android.media.ToneGenerator playing = tone;
                 new android.os.Handler(android.os.Looper.getMainLooper())
                         .postDelayed(new Runnable() {
                             @Override
                             public void run() {
-                                tone.release();
+                                playing.release();
                             }
                         }, 140);
+                tone = null;
             } catch (RuntimeException ignored) {
                 // Audio focus or ToneGenerator unavailable.
+            } finally {
+                if (tone != null) {
+                    try {
+                        tone.release();
+                    } catch (RuntimeException ignoredRelease) {
+                        // Best-effort cleanup after a failed start.
+                    }
+                }
             }
         }
     }
@@ -950,6 +1140,43 @@ public class DarkyActivity extends NativeActivity {
         });
     }
 
+    /** Called from Rust through JNI when the resolved light/dark theme changes. */
+    public void setSystemBarsLight(final boolean light) {
+        systemBarsLight = light;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                applySystemBarsLight();
+            }
+        });
+    }
+
+    private void applySystemBarsLight() {
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        boolean light = systemBarsLight;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(light ? mask : 0, mask);
+            }
+        } else {
+            View decor = window.getDecorView();
+            int flags = decor.getSystemUiVisibility();
+            flags &= ~(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                    | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+            if (light) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                        | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            decor.setSystemUiVisibility(flags);
+        }
+    }
+
     /**
      * Called from Rust through JNI for XTWINOPS 10t fullscreen. Uses
      * WindowInsetsController on API 30+ and legacy system UI flags otherwise.
@@ -980,6 +1207,9 @@ public class DarkyActivity extends NativeActivity {
                                     | WindowInsets.Type.navigationBars());
                         }
                     }
+                    // Never fall through to the deprecated legacy flags on API 30+.
+                    applySystemBarsLight();
+                    return;
                 }
                 int flags = enabled
                         ? (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
@@ -989,7 +1219,12 @@ public class DarkyActivity extends NativeActivity {
                                 | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                                 | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
                         : 0;
+                if (systemBarsLight) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                            | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
                 decor.setSystemUiVisibility(flags);
+                applySystemBarsLight();
             }
         });
     }
@@ -1018,10 +1253,11 @@ public class DarkyActivity extends NativeActivity {
             if (outAttrs == null) {
                 return null;
             }
-            // Match Termux: hide suggestions and force character-based input so
-            // Gboard commits every key immediately instead of drawing a
-            // composing/preedit overlay over the terminal cursor.
-            outAttrs.inputType = InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            // Use a general text field with suggestions disabled. Do not use
+            // TYPE_TEXT_VARIATION_VISIBLE_PASSWORD: several IMEs (Gboard,
+            // Samsung) treat it as a password field and force an English-only
+            // keyboard, breaking Persian/CJK input.
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
                     | EditorInfo.IME_FLAG_NO_EXTRACT_UI
@@ -1074,26 +1310,27 @@ public class DarkyActivity extends NativeActivity {
         }
     }
 
-    /** Called from Rust through JNI to focus the IME view and show the IME. */
-    public boolean showIme() {
-        Boolean shown = runOnMainThreadSync(new MainThreadTask<Boolean>() {
+    /**
+     * Called from Rust through JNI to focus the IME view and show the IME.
+     * Posting to the UI thread keeps native callers from ever blocking on the
+     * Android main looper during lifecycle handshakes.
+     */
+    public void showIme() {
+        runOnUiThread(new Runnable() {
             @Override
-            public Boolean run() {
+            public void run() {
                 ensureImeViewFocused();
                 View target = imeView != null ? imeView : imeDecorView();
                 if (target == null) {
-                    return Boolean.FALSE;
+                    return;
                 }
                 InputMethodManager imm =
                         (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-                if (imm == null) {
-                    return Boolean.FALSE;
+                if (imm != null) {
+                    imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT);
                 }
-                return Boolean.valueOf(
-                        imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT));
             }
-        }, Boolean.FALSE);
-        return Boolean.TRUE.equals(shown);
+        });
     }
 
     /** Called from Rust through JNI to hide the soft keyboard. */
@@ -1307,17 +1544,6 @@ public class DarkyActivity extends NativeActivity {
             }
         }
 
-        private int trimComposingChars(int count) {
-            if (count <= 0 || composing.isEmpty()) {
-                return count;
-            }
-            int start = Math.max(0, composing.length() - count);
-            int removed = composing.length() - start;
-            composing = composing.substring(0, start);
-            activity.notifyImePreedit(composing);
-            return count - removed;
-        }
-
         private int trimComposingCodePoints(int count) {
             if (count <= 0 || composing.isEmpty()) {
                 return count;
@@ -1363,7 +1589,9 @@ public class DarkyActivity extends NativeActivity {
         @Override
         public boolean deleteSurroundingText(int beforeLength, int afterLength) {
             if (beforeLength > 0 || afterLength > 0) {
-                int before = beforeLength > 0 ? trimComposingChars(beforeLength) : beforeLength;
+                int before = beforeLength > 0
+                        ? trimComposingCodePoints(beforeLength)
+                        : beforeLength;
                 if (before > 0 || afterLength > 0) {
                     activity.notifyImeDelete(before, afterLength);
                 }
@@ -1434,7 +1662,7 @@ public class DarkyActivity extends NativeActivity {
                     }
                 }
                 if (keyCode == KeyEvent.KEYCODE_DEL && !composing.isEmpty()) {
-                    trimComposingChars(1);
+                    trimComposingCodePoints(1);
                     return true;
                 }
                 flushComposing();
@@ -1596,12 +1824,13 @@ public class DarkyActivity extends NativeActivity {
         while (cleaned.startsWith(".")) {
             cleaned = cleaned.substring(1);
         }
-        return cleaned.isEmpty() ? "picked-file" : cleaned;
+        String bounded = clampFileNameBytes(cleaned, MAX_FILE_NAME_BYTES);
+        return bounded.isEmpty() ? "picked-file" : bounded;
     }
 
-    private String displayNameFor(Uri uri) {
+    private static String displayNameFor(Context context, Uri uri) {
         String name = null;
-        try (Cursor cursor = getContentResolver().query(
+        try (Cursor cursor = context.getContentResolver().query(
                 uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
                 int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
@@ -1692,15 +1921,10 @@ public class DarkyActivity extends NativeActivity {
         if (!dir.isDirectory() && !dir.mkdirs()) {
             return null;
         }
-        String baseName = displayNameFor(uri);
-        File target = new File(dir, baseName);
-        int counter = 1;
-        while (target.exists()) {
-            target = new File(dir, counter + "-" + baseName);
-            counter++;
-        }
-        File temp = new File(dir, "." + target.getName() + ".part");
-        try (InputStream in = getApplicationContext().getContentResolver().openInputStream(uri);
+        Context appContext = getApplicationContext();
+        String baseName = displayNameFor(appContext, uri);
+        File temp = new File(dir, ".darky-pick-" + System.nanoTime() + ".part");
+        try (InputStream in = appContext.getContentResolver().openInputStream(uri);
                 FileOutputStream out = new FileOutputStream(temp)) {
             if (in == null) {
                 throw new IOException("input stream unavailable");
@@ -1717,8 +1941,14 @@ public class DarkyActivity extends NativeActivity {
             temp.delete();
             return null;
         }
-        if (!temp.renameTo(target)) {
+        File target;
+        try {
+            target = createUniqueFile(dir, baseName);
+        } catch (IOException | RuntimeException err) {
             temp.delete();
+            return null;
+        }
+        if (!moveIntoPlace(temp, target)) {
             return null;
         }
         return target.getName();
@@ -1750,115 +1980,97 @@ public class DarkyActivity extends NativeActivity {
         editor.apply();
     }
 
-    private interface MainThreadTask<T> {
-        T run();
-    }
-
-    /**
-     * Run a short clipboard operation on the Android UI thread. Framework
-     * services such as ClipboardManager live behind the main looper; calling
-     * them from a native helper thread can throw on some ROMs.
-     */
-    private <T> T runOnMainThreadSync(final MainThreadTask<T> task, final T fallback) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            try {
-                return task.run();
-            } catch (RuntimeException err) {
-                return fallback;
-            }
-        }
-        final Object[] result = new Object[1];
-        final CountDownLatch latch = new CountDownLatch(1);
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    result[0] = task.run();
-                } catch (RuntimeException ignored) {
-                    // Keep the fallback result.
-                } finally {
-                    latch.countDown();
-                }
-            }
-        });
-        try {
-            if (!latch.await(2, TimeUnit.SECONDS)) {
-                return fallback;
-            }
-        } catch (InterruptedException err) {
-            Thread.currentThread().interrupt();
-            return fallback;
-        }
-        @SuppressWarnings("unchecked")
-        T value = (T) result[0];
-        return value != null ? value : fallback;
-    }
-
     private ClipboardManager clipboardManager() {
         return (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
     }
 
-    /** Called from Rust through JNI. Safely writes plain text from any thread. */
-    public boolean clipboardStoreText(final String text) {
-        if (text == null) {
-            return false;
+    private void registerClipboardListener() {
+        if (clipboardListener != null) {
+            return;
         }
-        Boolean stored = runOnMainThreadSync(new MainThreadTask<Boolean>() {
-            @Override
-            public Boolean run() {
-                try {
-                    ClipboardManager manager = clipboardManager();
-                    if (manager == null) {
-                        return Boolean.FALSE;
-                    }
-                    manager.setPrimaryClip(ClipData.newPlainText("Darky", text));
-                    return Boolean.TRUE;
-                } catch (RuntimeException err) {
-                    return Boolean.FALSE;
-                }
+        try {
+            ClipboardManager manager = clipboardManager();
+            if (manager == null) {
+                return;
             }
-        }, Boolean.FALSE);
-        return Boolean.TRUE.equals(stored);
+            clipboardListener = new ClipboardManager.OnPrimaryClipChangedListener() {
+                @Override
+                public void onPrimaryClipChanged() {
+                    refreshClipboardCache();
+                }
+            };
+            manager.addPrimaryClipChangedListener(clipboardListener);
+        } catch (RuntimeException ignored) {
+            clipboardListener = null;
+        }
     }
 
-    /** Called from Rust through JNI. Safely reads clipboard text from any thread. */
-    public String clipboardLoadText() {
-        return runOnMainThreadSync(new MainThreadTask<String>() {
+    /**
+     * Read clipboard text on the UI thread and cache it for lock-free JNI
+     * reads. Must be called on the main thread.
+     */
+    private void refreshClipboardCache() {
+        try {
+            ClipboardManager manager = clipboardManager();
+            if (manager == null) {
+                return;
+            }
+            ClipData clip = manager.getPrimaryClip();
+            if (clip == null) {
+                cachedClipboardText = null;
+                return;
+            }
+            String value = null;
+            int count = clip.getItemCount();
+            for (int i = 0; i < count; i++) {
+                ClipData.Item item = clip.getItemAt(i);
+                if (item == null) {
+                    continue;
+                }
+                CharSequence text = item.getText();
+                if (text == null) {
+                    try {
+                        text = item.coerceToText(DarkyActivity.this);
+                    } catch (RuntimeException ignored) {
+                        // Fall through to the next item.
+                    }
+                }
+                if (text != null) {
+                    value = text.toString();
+                    break;
+                }
+            }
+            cachedClipboardText = value;
+        } catch (RuntimeException ignored) {
+            // Android 10+ can deny reads while the app is unfocused.
+        }
+    }
+
+    /** Called from Rust through JNI. Queues a plain-text clipboard write. */
+    public void clipboardStoreText(final String text) {
+        if (text == null) {
+            return;
+        }
+        runOnUiThread(new Runnable() {
             @Override
-            public String run() {
+            public void run() {
                 try {
                     ClipboardManager manager = clipboardManager();
                     if (manager == null) {
-                        return null;
+                        return;
                     }
-                    ClipData clip = manager.getPrimaryClip();
-                    if (clip == null) {
-                        return null;
-                    }
-                    int count = clip.getItemCount();
-                    for (int i = 0; i < count; i++) {
-                        ClipData.Item item = clip.getItemAt(i);
-                        if (item == null) {
-                            continue;
-                        }
-                        CharSequence text = item.getText();
-                        if (text == null) {
-                            try {
-                                text = item.coerceToText(DarkyActivity.this);
-                            } catch (RuntimeException ignored) {
-                                // Fall through to the next item.
-                            }
-                        }
-                        if (text != null) {
-                            return text.toString();
-                        }
-                    }
+                    manager.setPrimaryClip(ClipData.newPlainText("Darky", text));
+                    cachedClipboardText = text;
                 } catch (RuntimeException ignored) {
-                    // Android 10+ can deny reads while the app is unfocused.
+                    // Clipboard service unavailable or denied.
                 }
-                return null;
             }
-        }, null);
+        });
+    }
+
+    /** Called from Rust through JNI. Returns the last UI-thread clipboard snapshot. */
+    public String clipboardLoadText() {
+        return cachedClipboardText;
     }
 
     /** Called from Rust through JNI for Kitty OSC 5522 image/png writes. */
@@ -1866,9 +2078,9 @@ public class DarkyActivity extends NativeActivity {
         if (png == null || png.length == 0) {
             return;
         }
-        runOnMainThreadSync(new MainThreadTask<Boolean>() {
+        runOnUiThread(new Runnable() {
             @Override
-            public Boolean run() {
+            public void run() {
                 try {
                     java.io.File file = new java.io.File(
                             getCacheDir(), DarkyClipboardProvider.FILE_NAME);
@@ -1885,14 +2097,13 @@ public class DarkyActivity extends NativeActivity {
                     ClipboardManager manager = clipboardManager();
                     if (manager != null) {
                         manager.setPrimaryClip(clip);
-                        return Boolean.TRUE;
+                        cachedClipboardText = null;
                     }
                 } catch (java.io.IOException | RuntimeException ignored) {
                     // Cache is unavailable or unwritable; keep the previous clipboard.
                 }
-                return Boolean.FALSE;
             }
-        }, Boolean.FALSE);
+        });
     }
 
     /** Called from Rust through JNI (on the Java main thread). */
@@ -1931,6 +2142,15 @@ public class DarkyActivity extends NativeActivity {
         }
     }
 
+    /**
+     * Called from Rust after the event loop flushed state, closed PTYs and
+     * finished native teardown. exitSession waits for this before killing the
+     * process instead of using a fixed short timer.
+     */
+    public void onNativeTeardownComplete() {
+        nativeTeardownComplete = true;
+    }
+
     private void exitSession() {
         boolean notified = false;
         try {
@@ -1945,14 +2165,22 @@ public class DarkyActivity extends NativeActivity {
             android.os.Process.killProcess(android.os.Process.myPid());
             return;
         }
-        // Rust saves the session and closes PTYs with a short timeout (~500ms)
-        // before exiting; this fallback guarantees process termination if the
-        // event loop is no longer running.
-        new android.os.Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+        // Wait for Rust's teardown acknowledgment (state saved, PTYs closed)
+        // before terminating; keep a conservative timeout as a last resort if
+        // the event loop is no longer running.
+        final android.os.Handler handler =
+                new android.os.Handler(Looper.getMainLooper());
+        final long deadline = SystemClock.elapsedRealtime() + 5000L;
+        handler.post(new Runnable() {
             @Override
             public void run() {
-                android.os.Process.killProcess(android.os.Process.myPid());
+                if (nativeTeardownComplete
+                        || SystemClock.elapsedRealtime() >= deadline) {
+                    android.os.Process.killProcess(android.os.Process.myPid());
+                } else {
+                    handler.postDelayed(this, 25L);
+                }
             }
-        }, 1200);
+        });
     }
 }

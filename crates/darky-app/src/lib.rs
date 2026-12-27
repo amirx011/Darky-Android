@@ -98,17 +98,17 @@ use darky_term::{
     MimeClipboardRequest, MouseEncoding, MouseMode, NotificationAction, NotificationEvent,
     NotificationOccasion, PointerShape, Rgb, ShellMark, Terminal, WindowOp,
 };
-use i18n::{detect_lang, fmt_arg, fmt_num, messages, Lang};
+use i18n::{detect_lang, fmt_arg, fmt_args, fmt_num, messages, Lang};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
-    compute_layout, FrameBuilder, FrameOverlays, HintBadge, HintsOverlay, HitAction, HitBox,
-    Insets, Layout, ListOverlay, ListOverlayItem, MeasureCache, MobileKey, PaletteOverlay,
-    PaneView, Rect, SearchMatch, SearchOverlay, SelectionHandle, SliderKind, SplitHandleUi,
-    UiState,
+    compute_layout, FrameBuilder, FrameOverlays, GridGeom, HintBadge, HintsOverlay, HitAction,
+    HitBox, Insets, Layout, ListOverlay, ListOverlayItem, MeasureCache, MobileKey, PaletteOverlay,
+    PaneView, Rect, SearchMatch, SearchOverlay, SelectionHandle, SelectionOverlay, SliderKind,
+    SplitHandleUi, UiState,
 };
 use winit::application::ApplicationHandler;
 #[cfg(not(target_os = "android"))]
@@ -361,6 +361,11 @@ struct App {
     last_drawn_blink_phase: bool,
     toast_until: Option<Instant>,
     selection_drag: bool,
+    /// Last `(tab_id, selection, lang)` used to compute the cached selection
+    /// metadata actions shown in the mobile selection toolbar.
+    selection_extras_key: Option<(usize, Selection, Lang)>,
+    /// Cached selection metadata actions (Open URL, Select Output, Share).
+    selection_extras: Vec<(String, HitAction)>,
     /// Becomes true once a drag has actually made a range or a double/triple
     /// click selected a word/line, so a single click does not become selection.
     selection_drag_keep: bool,
@@ -372,6 +377,8 @@ struct App {
     last_cols: usize,
     last_rows: usize,
     last_cell_px: (u32, u32),
+    last_cell_w: f32,
+    last_cell_h: f32,
     /// System-bar bottom inset observed while the IME was hidden (Android).
     #[cfg(target_os = "android")]
     ime_base_bottom: Option<f32>,
@@ -486,10 +493,14 @@ struct TouchGesture {
     mouse_sent: bool,
     /// Drag started on a scrollable settings/panel surface rather than the terminal.
     panel: bool,
+    /// Drag started inside an open dropdown menu, so it scrolls the menu rows.
+    dropdown: bool,
     /// Touch started inside the mobile keybar.
     keybar: bool,
     /// A horizontal keybar swipe already changed the page.
     keybar_swiped: bool,
+    /// Fractional pixels accumulated while drag-scrolling an overlay.
+    scroll_accum: f32,
 }
 
 /// A finger currently on the surface. Kept separately from `TouchGesture` so
@@ -682,6 +693,8 @@ impl App {
             last_drawn_blink_phase: true,
             toast_until: None,
             selection_drag: false,
+            selection_extras_key: None,
+            selection_extras: Vec::new(),
             selection_drag_keep: false,
             selection_handle_drag: None,
             mouse_button_down: None,
@@ -691,6 +704,8 @@ impl App {
             last_cols: 80,
             last_rows: 24,
             last_cell_px: (8, 16),
+            last_cell_w: 8.0,
+            last_cell_h: 16.0,
             #[cfg(target_os = "android")]
             ime_base_bottom: None,
             #[cfg(target_os = "android")]
@@ -1213,12 +1228,24 @@ impl ExportStyle {
         out
     }
 
-    fn css(self) -> String {
+    fn css(self, default_fg: [u8; 3], default_bg: [u8; 3]) -> String {
+        // Reverse video swaps the effective foreground and background. Resolve
+        // both (falling back to the terminal theme defaults) instead of using
+        // `filter:invert(100%)`, which has no background to invert on a bare
+        // span and leaves the text unreadable.
+        let (fg, bg) = if self.reverse {
+            (
+                Some(self.bg.unwrap_or(default_bg)),
+                Some(self.fg.unwrap_or(default_fg)),
+            )
+        } else {
+            (self.fg, self.bg)
+        };
         let mut css = String::new();
-        if let Some([r, g, b]) = self.fg {
+        if let Some([r, g, b]) = fg {
             css.push_str(&format!("color:#{r:02x}{g:02x}{b:02x};"));
         }
-        if let Some([r, g, b]) = self.bg {
+        if let Some([r, g, b]) = bg {
             css.push_str(&format!("background-color:#{r:02x}{g:02x}{b:02x};"));
         }
         if self.bold {
@@ -1244,9 +1271,6 @@ impl ExportStyle {
         }
         if self.dim {
             css.push_str("opacity:0.65;");
-        }
-        if self.reverse {
-            css.push_str("filter:invert(100%);");
         }
         if self.hidden {
             css.push_str("visibility:hidden;");
@@ -2101,11 +2125,18 @@ mod tests {
         ];
         assert_eq!(last_command_output_range(&marks), Some((7, 9)));
         // Only non-zero D marks are error jump targets.
-        assert_eq!(error_jump_target(&marks, 12, -1), Some(9));
-        assert_eq!(error_jump_target(&marks, 12, 1), None);
-        assert_eq!(error_jump_target(&marks, 8, -1), None);
-        assert_eq!(error_jump_target(&marks, 8, 1), Some(9));
-        assert_eq!(error_jump_target(&marks, 9, -1), None);
+        assert_eq!(error_jump_target(&marks, 12, u64::MAX, -1), Some(9));
+        assert_eq!(error_jump_target(&marks, 12, u64::MAX, 1), None);
+        assert_eq!(error_jump_target(&marks, 8, u64::MAX, -1), None);
+        assert_eq!(error_jump_target(&marks, 8, u64::MAX, 1), Some(9));
+        assert_eq!(error_jump_target(&marks, 9, u64::MAX, -1), None);
+        // Markers past the forward cap (live screen at scroll offset 0) are
+        // skipped so repeated forward jumps cannot trap on them.
+        assert_eq!(error_jump_target(&marks, 7, 9, 1), Some(9));
+        assert_eq!(error_jump_target(&marks, 9, 9, 1), None);
+        assert_eq!(select_jump_target([4, 8, 9, 14], 8, 12, 1), Some(9));
+        assert_eq!(select_jump_target([4, 8, 9, 14], 12, 12, 1), None);
+        assert_eq!(select_jump_target([4, 8, 9, 14], 12, u64::MAX, -1), Some(9));
         // Open output without D has no finished range.
         let running = vec![test_mark('C', 3, None)];
         assert_eq!(last_command_output_range(&running), None);
@@ -2180,14 +2211,16 @@ mod tests {
         assert_eq!(next_silence_monitor(Some(10)), Some(30));
         assert_eq!(next_silence_monitor(Some(30)), Some(60));
         assert_eq!(next_silence_monitor(Some(60)), None);
-        let (title, body) = silence_notification_messages("Build", 30);
+        let (title, body) = silence_notification_messages(Lang::En, "Build", 30);
         assert!(title.contains("Build") && title.contains("30"));
         assert!(!body.is_empty());
-        let (title, body) = finish_notice_messages("Build", Some(127));
+        let (title, body) = finish_notice_messages(Lang::En, "Build", Some(127));
         assert!(title.contains("Build"));
         assert_eq!(body, "Exit code 127");
-        let (_, body) = finish_notice_messages("Build", None);
+        let (_, body) = finish_notice_messages(Lang::En, "Build", None);
         assert_eq!(body, "Command finished");
+        let (_, body) = finish_notice_messages(Lang::Fa, "Build", Some(127));
+        assert!(body.contains('۱') && body.contains('۲') && body.contains('۷'));
     }
 
     #[test]
@@ -2376,6 +2409,109 @@ mod tests {
         );
     }
 
+    #[test]
+    fn selection_handle_updates_block_axes_independently() {
+        let block = Selection {
+            anchor: (2, 4),
+            head: (0, 1),
+            mode: SelectionMode::Block,
+        };
+        // Dragging the end corner to column 0 must clamp the column at the
+        // start column instead of letting the row comparison drag it past it.
+        let next = update_selection_handle(block, SelectionHandle::End, 2, 0);
+        assert_eq!(next.anchor, (0, 1));
+        assert_eq!(next.head, (2, 1));
+        // Likewise dragging the start corner past the end column clamps only
+        // that axis.
+        let next = update_selection_handle(block, SelectionHandle::Start, 1, 9);
+        assert_eq!(next.anchor, (1, 4));
+        assert_eq!(next.head, (2, 4));
+
+        let linear = Selection {
+            anchor: (2, 4),
+            head: (0, 1),
+            mode: SelectionMode::Linear,
+        };
+        let next = update_selection_handle(linear, SelectionHandle::Start, 1, 9);
+        assert_eq!(next.anchor, (1, 9));
+        assert_eq!(next.head, (2, 4));
+        let next = update_selection_handle(linear, SelectionHandle::End, 3, 0);
+        assert_eq!(next.anchor, (0, 1));
+        assert_eq!(next.head, (3, 0));
+    }
+
+    #[test]
+    fn offscreen_selection_endpoints_hide_and_lock_handles() {
+        let mut term = Terminal::new(10, 3, 100);
+        term.feed(b"line0\r\nline1\r\nline2\r\nline3\r\nline4\r\nline5");
+        assert_eq!(term.scrolled_lines, 3);
+        let full = Selection {
+            anchor: (0, 0),
+            head: (5, 2),
+            mode: SelectionMode::Linear,
+        };
+        assert_eq!(selection_handle_visibility(&term, full), (false, true));
+        assert!(view_selection(&term, Some(full)).is_some());
+
+        let visible = Selection {
+            anchor: (3, 0),
+            head: (5, 2),
+            mode: SelectionMode::Linear,
+        };
+        assert_eq!(selection_handle_visibility(&term, visible), (true, true));
+
+        // A selection spanning the whole viewport still renders its
+        // highlight but exposes no edge-clamped handles when both endpoints
+        // are scrolled away.
+        term.scroll_offset = 2;
+        let (start_visible, end_visible) = selection_handle_visibility(&term, full);
+        assert!(!start_visible && !end_visible);
+        assert!(view_selection(&term, Some(full)).is_some());
+        let partial = Selection {
+            anchor: (2, 0),
+            head: (4, 2),
+            mode: SelectionMode::Linear,
+        };
+        assert_eq!(
+            selection_handle_visibility(&term, partial),
+            (true, false)
+        );
+        assert!(terminal_row_in_viewport(&term, 3));
+        assert!(!terminal_row_in_viewport(&term, 4));
+    }
+
+    #[test]
+    fn ssh_manager_entries_respect_sftp_flag() {
+        let data = snippets::SnippetsFile {
+            snippets: Vec::new(),
+            ssh_hosts: vec![snippets::SshHost {
+                name: "files".into(),
+                hostname: Some("files.example.com".into()),
+                user: Some("ops".into()),
+                port: Some(2222),
+                identity_file: None,
+                bookmark: true,
+                sftp: true,
+            }],
+        };
+        let entries = list_entries_for(ListMode::SshHosts, "files", &data, &[]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].value, "sftp -P 2222 -- ops@files.example.com");
+        assert_eq!(
+            list_action(ListMode::SshHosts, &entries[0], false),
+            ListAction::Ssh {
+                label: "files".into(),
+                argv: vec![
+                    "sftp".into(),
+                    "-P".into(),
+                    "2222".into(),
+                    "--".into(),
+                    "ops@files.example.com".into(),
+                ],
+            }
+        );
+    }
+
     fn test_hint(label: &str, value: &str) -> hints::HintMatch {
         hints::HintMatch {
             label: label.to_string(),
@@ -2455,6 +2591,41 @@ mod tests {
     }
 
     #[test]
+    fn html_export_swaps_colors_for_reverse_video() {
+        let mut term = Terminal::new(40, 4, 100);
+        term.feed(
+            b"\x1b[7mrev\x1b[0m \x1b[7;38;2;200;100;50;48;2;10;20;30mswap\x1b[0m",
+        );
+        let html = export_scrollback(&term, ExportFormat::Html);
+        assert!(!html.contains("filter:invert"), "{html:?}");
+        let fg = term.theme_default_fg();
+        let bg = term.theme_default_bg();
+        let default_reverse = format!(
+            "color:#{:02x}{:02x}{:02x};background-color:#{:02x}{:02x}{:02x};",
+            bg[0], bg[1], bg[2], fg[0], fg[1], fg[2]
+        );
+        assert!(html.contains(&default_reverse), "{html:?}");
+        let explicit_reverse =
+            "color:#0a141e;background-color:#c86432;";
+        assert!(html.contains(explicit_reverse), "{html:?}");
+    }
+
+    #[test]
+    fn ime_commit_applies_modifiers_to_every_character() {
+        let term = Terminal::new(40, 2, 100);
+        assert_eq!(
+            encode_ime_commit(&term, "abc", KITTY_MOD_CTRL),
+            vec![0x01, 0x02, 0x03]
+        );
+        assert_eq!(encode_ime_commit(&term, "ab", KITTY_MOD_SHIFT), b"AB");
+        assert_eq!(
+            encode_ime_commit(&term, "ab", KITTY_MOD_ALT),
+            b"\x1ba\x1bb"
+        );
+        assert_eq!(encode_ime_commit(&term, "hi", 0), b"hi");
+    }
+
+    #[test]
     fn snippet_ssh_and_unicode_list_entries_activate_correctly() {
         let mut stage = snippets::Snippet::new("Deploy", "ops", "make deploy");
         stage.auto_enter = false;
@@ -2514,6 +2685,7 @@ mod tests {
                     "ssh".into(),
                     "-p".into(),
                     "2222".into(),
+                    "--".into(),
                     "deploy@prod.example.com".into()
                 ]
             }
@@ -2537,6 +2709,31 @@ mod tests {
         assert_eq!(list_selection_step(0, 3, -1), 2);
         assert_eq!(list_selection_step(2, 3, 1), 0);
         assert_eq!(list_selection_step(5, 0, 1), 0);
+    }
+
+    #[test]
+    fn overlay_touch_scroll_helpers_clamp_and_track_selection() {
+        // Touch drags move whole rows inside a visible window.
+        assert_eq!(overlay_scroll_offset(0, 40, 5, 1), 1);
+        assert_eq!(overlay_scroll_offset(0, 40, 5, -1), 0);
+        assert_eq!(overlay_scroll_offset(0, 40, 5, 999), 35);
+        assert_eq!(overlay_scroll_offset(35, 40, 5, 999), 35);
+        assert_eq!(overlay_scroll_offset(0, 3, 5, 2), 0);
+        assert_eq!(overlay_scroll_offset(4, 3, 0, 1), 2);
+
+        // Keyboard navigation scrolls just enough to reveal the selection.
+        assert_eq!(scroll_selection_into_view(0, 7, 5, 40), 3);
+        assert_eq!(scroll_selection_into_view(10, 2, 5, 40), 2);
+        assert_eq!(scroll_selection_into_view(10, 12, 5, 40), 10);
+        assert_eq!(scroll_selection_into_view(999, 0, 5, 40), 0);
+        assert_eq!(scroll_selection_into_view(10, 0, 5, 0), 0);
+
+        // Touch scrolling keeps the highlighted row inside the viewport.
+        assert_eq!(clamp_selection_to_window(0, 10, 5, 40), 10);
+        assert_eq!(clamp_selection_to_window(39, 0, 5, 40), 4);
+        assert_eq!(clamp_selection_to_window(12, 10, 5, 40), 12);
+        assert_eq!(clamp_selection_to_window(15, 10, 5, 40), 14);
+        assert_eq!(clamp_selection_to_window(5, 0, 5, 0), 0);
     }
 
     #[test]

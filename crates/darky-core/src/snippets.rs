@@ -78,6 +78,9 @@ impl SshHost {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or(&self.name);
+        // Terminate option parsing so a host name starting with `-` can never
+        // be interpreted as an ssh/sftp option or ProxyCommand.
+        args.push("--".into());
         if let Some(user) = self.user.as_deref().filter(|v| !v.is_empty()) {
             args.push(format!("{user}@{target}"));
         } else {
@@ -133,13 +136,13 @@ pub fn load_snippets_from(path: &Path) -> SnippetsFile {
         return SnippetsFile::default();
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        crate::config::backup_corrupt_file(path);
         return SnippetsFile::default();
     };
     if let Some(list) = value.as_array() {
         let snippets = list
-            .clone()
-            .into_iter()
-            .filter_map(|item| serde_json::from_value::<Snippet>(item).ok())
+            .iter()
+            .filter_map(|item| serde_json::from_value::<Snippet>(item.clone()).ok())
             .filter(|snippet| !snippet.name.trim().is_empty() && !snippet.command.is_empty())
             .collect();
         return SnippetsFile {
@@ -147,26 +150,45 @@ pub fn load_snippets_from(path: &Path) -> SnippetsFile {
             ssh_hosts: Vec::new(),
         };
     }
-    let mut parsed: SnippetsFile = serde_json::from_value(value).unwrap_or_default();
-    parsed.snippets.retain(|s| !s.name.trim().is_empty() && !s.command.is_empty());
-    parsed.ssh_hosts.retain(|h| !h.name.trim().is_empty());
-    parsed
+    if !value.is_object() {
+        crate::config::backup_corrupt_file(path);
+        return SnippetsFile::default();
+    }
+    let snippets = value
+        .get("snippets")
+        .and_then(|value| value.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| serde_json::from_value::<Snippet>(item.clone()).ok())
+                .filter(|snippet| {
+                    !snippet.name.trim().is_empty() && !snippet.command.is_empty()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let ssh_hosts = value
+        .get("ssh_hosts")
+        .or_else(|| value.get("sshHosts"))
+        .and_then(|value| value.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| serde_json::from_value::<SshHost>(item.clone()).ok())
+                .filter(|host| !host.name.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    SnippetsFile {
+        snippets,
+        ssh_hosts,
+    }
 }
 
 pub fn save_snippets_to(path: &Path, data: &SnippetsFile) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
-    }
     let json = serde_json::to_string_pretty(data)
         .map_err(|err| format!("could not encode snippets: {err}"))?;
-    let tmp = path.with_extension(format!("json.{}.darky-tmp", std::process::id()));
-    fs::write(&tmp, format!("{json}\n"))
-        .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        format!("could not replace {}: {err}", path.display())
-    })
+    let mut bytes = json.into_bytes();
+    bytes.push(b'\n');
+    crate::config::write_atomic(path, &bytes)
 }
 
 pub fn load_snippets() -> SnippetsFile {
@@ -177,64 +199,96 @@ pub fn save_snippets(data: &SnippetsFile) -> Result<(), String> {
     save_snippets_to(&snippets_path(), data)
 }
 
+/// Split an `ssh_config` directive into its keyword and value. OpenSSH
+/// accepts either whitespace or a single `=` between the keyword and value.
+fn split_ssh_directive(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    let sep = line.find(|c: char| c.is_whitespace() || c == '=')?;
+    let key = line[..sep].trim();
+    if key.is_empty() {
+        return None;
+    }
+    let mut rest = line[sep..].trim_start();
+    if let Some(after_eq) = rest.strip_prefix('=') {
+        rest = after_eq.trim_start();
+    }
+    Some((key, rest.trim()))
+}
+
 /// Parse `Host` entries from an OpenSSH client configuration. Wildcard
 /// patterns and negations are skipped because they are not concrete targets.
+/// As in OpenSSH, the first obtained value for each option wins, including
+/// across repeated stanzas for the same host.
 pub fn parse_ssh_config(raw: &str) -> Vec<SshHost> {
     let mut hosts: Vec<SshHost> = Vec::new();
-    let mut current: Vec<SshHost> = Vec::new();
-    let flush = |current: &mut Vec<SshHost>, hosts: &mut Vec<SshHost>| {
-        hosts.append(current);
-    };
+    let mut current: Vec<usize> = Vec::new();
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut parts = line.splitn(2, char::is_whitespace);
-        let key = parts.next().unwrap_or("").to_ascii_lowercase();
-        let value = parts.next().unwrap_or("").trim();
+        let Some((key, value)) = split_ssh_directive(line) else {
+            continue;
+        };
+        let key = key.to_ascii_lowercase();
         let value = value.trim_matches('"');
         match key.as_str() {
             "host" => {
-                flush(&mut current, &mut hosts);
+                current.clear();
                 for alias in value.split_whitespace() {
                     if alias.contains('*') || alias.contains('?') || alias.starts_with('!') {
                         continue;
                     }
-                    current.push(SshHost {
-                        name: alias.to_string(),
-                        ..SshHost::default()
-                    });
+                    let index = match hosts.iter().position(|host| host.name == alias) {
+                        Some(index) => index,
+                        None => {
+                            hosts.push(SshHost {
+                                name: alias.to_string(),
+                                ..SshHost::default()
+                            });
+                            hosts.len() - 1
+                        }
+                    };
+                    current.push(index);
                 }
             }
             "hostname" => {
-                for host in &mut current {
-                    host.hostname = Some(value.to_string());
+                for &index in &current {
+                    let host = &mut hosts[index];
+                    if host.hostname.is_none() {
+                        host.hostname = Some(value.to_string());
+                    }
                 }
             }
             "user" => {
-                for host in &mut current {
-                    host.user = Some(value.to_string());
+                for &index in &current {
+                    let host = &mut hosts[index];
+                    if host.user.is_none() {
+                        host.user = Some(value.to_string());
+                    }
                 }
             }
             "port" => {
                 if let Ok(port) = value.parse::<u16>() {
-                    for host in &mut current {
-                        host.port = Some(port);
+                    for &index in &current {
+                        let host = &mut hosts[index];
+                        if host.port.is_none() {
+                            host.port = Some(port);
+                        }
                     }
                 }
             }
             "identityfile" => {
-                for host in &mut current {
-                    host.identity_file = Some(value.to_string());
+                for &index in &current {
+                    let host = &mut hosts[index];
+                    if host.identity_file.is_none() {
+                        host.identity_file = Some(value.to_string());
+                    }
                 }
             }
             _ => {}
         }
     }
-    flush(&mut current, &mut hosts);
-    let mut seen = std::collections::HashSet::new();
-    hosts.retain(|host| seen.insert(host.name.clone()));
     hosts
 }
 
@@ -282,7 +336,7 @@ mod tests {
         let loaded = load_snippets_from(&path);
         assert_eq!(loaded, data);
         assert!(!loaded.snippets[0].auto_enter);
-        assert_eq!(loaded.ssh_hosts[0].command(), "ssh -p 2222 -i ~/.ssh/prod deploy@prod.example.com");
+        assert_eq!(loaded.ssh_hosts[0].command(), "ssh -p 2222 -i ~/.ssh/prod -- deploy@prod.example.com");
 
         fs::write(
             &path,
@@ -295,6 +349,52 @@ mod tests {
         assert!(from_array.snippets[0].auto_enter);
         let _ = fs::remove_file(&path);
         assert!(load_snippets_from(&path).snippets.is_empty());
+    }
+
+    #[test]
+    fn snippets_object_skips_invalid_entries_individually_and_backs_up_corrupt() {
+        let path = temp_path("partial");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut backup = path.as_os_str().to_os_string();
+        backup.push(".darky-backup");
+        let backup = PathBuf::from(backup);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&backup);
+
+        fs::write(
+            &path,
+            r#"{
+                "snippets": [
+                    {"name":"ok","command":"echo ok"},
+                    {"name":"","command":"drop me"},
+                    {"name":"bad","command":7}
+                ],
+                "sshHosts": [
+                    {"name":"prod","hostname":"prod.example.com","port":"nope"},
+                    {"name":"files","hostname":"files.example.com","sftp":true}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_snippets_from(&path);
+        assert_eq!(loaded.snippets.len(), 1);
+        assert_eq!(loaded.snippets[0].name, "ok");
+        assert_eq!(loaded.ssh_hosts.len(), 1);
+        assert_eq!(loaded.ssh_hosts[0].name, "files");
+        assert!(loaded.ssh_hosts[0].sftp);
+
+        // A corrupt whole file still loads empty, but is preserved before a
+        // later save can overwrite it.
+        fs::write(&path, "not json").unwrap();
+        assert_eq!(load_snippets_from(&path), SnippetsFile::default());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "not json");
+
+        save_snippets_to(&path, &loaded).unwrap();
+        assert_eq!(load_snippets_from(&path), loaded);
+        let tmp = crate::config::temp_path_for(&path);
+        assert!(!tmp.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&backup);
     }
 
     #[test]
@@ -323,9 +423,54 @@ mod tests {
         assert_eq!(hosts[0].hostname.as_deref(), Some("prod.example.com"));
         assert_eq!(hosts[0].user.as_deref(), Some("deploy"));
         assert_eq!(hosts[0].port, Some(2200));
-        assert_eq!(hosts[1].command(), "ssh -p 2200 deploy@prod.example.com");
-        assert_eq!(hosts[2].command(), "ssh -i ~/.ssh/stage stage.example.com");
+        assert_eq!(hosts[1].command(), "ssh -p 2200 -- deploy@prod.example.com");
+        assert_eq!(hosts[2].command(), "ssh -i ~/.ssh/stage -- stage.example.com");
         assert!(hosts.iter().all(|h| !h.bookmark));
+    }
+
+    #[test]
+    fn ssh_config_accepts_equals_and_keeps_first_value() {
+        let raw = r#"
+            Host=prod
+                HostName=first.example.com
+                HostName second.example.com
+                User=deploy
+                User other
+                Port=2200
+                Port=2222
+                IdentityFile=~/.ssh/first
+                IdentityFile ~/.ssh/second
+
+            Host prod
+                HostName duplicate.example.com
+                User duplicate
+                IdentityFile ~/.ssh/duplicate
+        "#;
+        let hosts = parse_ssh_config(raw);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].name, "prod");
+        assert_eq!(hosts[0].hostname.as_deref(), Some("first.example.com"));
+        assert_eq!(hosts[0].user.as_deref(), Some("deploy"));
+        assert_eq!(hosts[0].port, Some(2200));
+        assert_eq!(hosts[0].identity_file.as_deref(), Some("~/.ssh/first"));
+
+        let spaced = parse_ssh_config(
+            "Host spaced\n  HostName = host.example.com\n  User = ops\n  Port = 2022\n",
+        );
+        assert_eq!(spaced.len(), 1);
+        assert_eq!(spaced[0].hostname.as_deref(), Some("host.example.com"));
+        assert_eq!(spaced[0].user.as_deref(), Some("ops"));
+        assert_eq!(spaced[0].port, Some(2022));
+    }
+
+    #[test]
+    fn ssh_argv_terminates_options_before_target() {
+        let host = SshHost {
+            name: "-oProxyCommand=evil".into(),
+            ..SshHost::default()
+        };
+        assert_eq!(host.argv(), vec!["ssh", "--", "-oProxyCommand=evil"]);
+        assert_eq!(host.sftp_argv(), vec!["sftp", "--", "-oProxyCommand=evil"]);
     }
 
     #[test]
@@ -347,12 +492,13 @@ mod tests {
                 "2222",
                 "-i",
                 "~/.ssh/files",
+                "--",
                 "ops@files.example.com"
             ]
         );
         assert_eq!(
             host.sftp_command(),
-            "sftp -P 2222 -i ~/.ssh/files ops@files.example.com"
+            "sftp -P 2222 -i ~/.ssh/files -- ops@files.example.com"
         );
         assert!(host.argv().starts_with(&["ssh".to_string(), "-p".to_string()]));
     }
