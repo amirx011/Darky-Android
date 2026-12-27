@@ -108,6 +108,7 @@ use ui::{
     compute_layout, FrameBuilder, FrameOverlays, GridGeom, HintBadge, HintsOverlay, HitAction,
     HitBox, Insets, Layout, ListOverlay, ListOverlayItem, MeasureCache, MobileKey, PaletteOverlay,
     PaneView, Rect, SearchMatch, SearchOverlay, SelectionHandle, SelectionOverlay, SliderKind,
+    ZmodemConfirmOverlay,
     SplitHandleUi, UiState,
 };
 use winit::application::ApplicationHandler;
@@ -451,11 +452,25 @@ struct App {
     last_shift_tap: Option<Instant>,
     /// Active ZModem relay, if any.
     zmodem: Option<zmodem::ZmodemBridge>,
+    /// A ZModem transfer waiting for explicit user confirmation.
+    pending_zmodem: Option<PendingZmodem>,
     /// Pending Android file-picker result for a ZModem upload.
     zmodem_pick: Option<ZmodemPick>,
     /// Last pointer icon id sent to Android (avoids repeated JNI calls).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     last_pointer_icon: Option<i32>,
+}
+
+/// A detected ZModem transfer that must be confirmed by the user before any
+/// tool is spawned or file picker opened.
+struct PendingZmodem {
+    tab_id: usize,
+    pty_id: u32,
+    kind: zmodem::ZmodemKind,
+    protocol: Vec<u8>,
+    destination: String,
+    host_dir: Option<std::path::PathBuf>,
+    guest_cwd: Option<String>,
 }
 
 /// Pending file-picker callback for a guest-initiated ZModem upload.
@@ -763,6 +778,7 @@ impl App {
             last_alt_tap: None,
             last_shift_tap: None,
             zmodem: None,
+            pending_zmodem: None,
             zmodem_pick: None,
             last_pointer_icon: None,
         }
@@ -1317,6 +1333,43 @@ pub(crate) fn wake_event_loop() {
 
 
 
+/// URL schemes allowed for helper/Android `ACTION_VIEW` intents. Content
+/// URIs are never opened here: they can grant external apps access to private
+/// providers such as `dev.darky.darky.documents`.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) fn url_allowed(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("sms:")
+        || lower.starts_with("geo:")
+}
+
+/// Stricter allowlist for links originating from terminal output (OSC 8,
+/// Ctrl+Click, hints, and selection actions).
+pub(crate) fn terminal_url_allowed(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+}
+
+fn open_terminal_url(url: &str) {
+    if !terminal_url_allowed(url) {
+        eprintln!("darky: refusing unsupported terminal URL: {url}");
+        return;
+    }
+    open_url(url);
+}
+
 fn open_url(url: &str) {
     #[cfg(target_os = "android")]
     {
@@ -1389,6 +1442,50 @@ mod tests {
             abs_row,
             exit_code,
         }
+    }
+
+    #[test]
+    fn url_allowlists_reject_content_and_non_terminal_schemes() {
+        let documents =
+            "content://dev.darky.darky.documents/document/root%2F.ssh%2Fid_ed25519";
+        assert!(!url_allowed(documents));
+        assert!(!terminal_url_allowed(documents));
+        assert!(!url_allowed(
+            "content://dev.darky.darky.fileprovider/shared/secret"
+        ));
+        assert!(url_allowed("https://example.com"));
+        assert!(url_allowed("mailto:a@b.com"));
+        assert!(url_allowed("tel:12345"));
+        assert!(!terminal_url_allowed("tel:12345"));
+        assert!(!terminal_url_allowed("file:///etc/passwd"));
+        assert!(!terminal_url_allowed("javascript:alert(1)"));
+        assert!(terminal_url_allowed("http://example.com"));
+        assert!(terminal_url_allowed("HTTPS://example.com"));
+        assert!(terminal_url_allowed("mailto:a@b.com"));
+        assert!(!terminal_url_allowed("https://example.com/\x1b]"));
+    }
+
+    #[test]
+    fn android_packaging_hardening_invariants() {
+        let manifest = include_str!("../../../packaging/android/AndroidManifest.xml");
+        assert!(manifest.contains("android:usesCleartextTraffic=\"false\""));
+        assert!(!manifest.contains("android:usesCleartextTraffic=\"true\""));
+
+        let notifications = include_str!(
+            "../../../packaging/android/src/dev/darky/darky/DarkyNotifications.java"
+        );
+        assert!(notifications.contains("SecureRandom"));
+        assert!(notifications.contains("new byte[16]"));
+        assert!(notifications.contains("EXTRA_INTERNAL_NONCE"));
+        assert!(notifications.contains("ACTION_EXIT"));
+        assert!(notifications.contains("ACTION_NOTIFICATION_CLICK"));
+
+        let activity = include_str!(
+            "../../../packaging/android/src/dev/darky/darky/DarkyActivity.java"
+        );
+        assert!(activity.contains("hasValidInternalNonce(intent)"));
+        assert!(activity.matches("hasValidInternalNonce(intent)").count() >= 4);
+        assert!(activity.contains("cleaned.startsWith(\".\") || cleaned.startsWith(\"-\")"));
     }
 
     #[test]

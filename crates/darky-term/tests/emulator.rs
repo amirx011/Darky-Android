@@ -1955,10 +1955,10 @@ fn decsca_selective_erase_and_rectangle_operations() {
     a.feed(b"\x1b[1;1;1;2;1;7$t");
     assert!(!a.lines()[0].cells[0].attrs.bold && !a.lines()[0].cells[0].attrs.reverse);
 
-    // DECRQCRA checksum reply.
+    // DECRQCRA is disabled: it must never echo screen contents back.
     let mut q = Terminal::new(6, 2, 10);
-    q.feed(b"AB\x1b[1;0;1;1;1;2*y");
-    assert_eq!(q.take_responses(), b"\x1bP1!~0083\x1b\\");
+    q.feed(b"AB\x1b[1;0;1;1;1;2*y\x1b[1;1;1;1;1;1*y");
+    assert!(q.take_responses().is_empty());
 
     // DECIC/DECDC and DECBI/DECFI horizontal edits.
     let mut e = Terminal::new(6, 2, 10);

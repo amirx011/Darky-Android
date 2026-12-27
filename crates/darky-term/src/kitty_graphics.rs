@@ -1722,6 +1722,103 @@ fn decode_payload(
     }
 }
 
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+fn temp_host_roots() -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from("/tmp"), PathBuf::from("/dev/shm")];
+    if let Some(tmpdir) = env_path("TMPDIR") {
+        roots.push(tmpdir);
+    }
+    if let Some(guest_tmp) = env_path("DARKY_ANDROID_GUEST_TMP") {
+        roots.push(guest_tmp.join("shm"));
+        roots.push(guest_tmp.join("tmp"));
+        roots.push(guest_tmp);
+    }
+    roots
+}
+
+fn allowed_host_roots() -> Vec<PathBuf> {
+    let mut roots = temp_host_roots();
+    roots.push(PathBuf::from("/root"));
+    roots.push(PathBuf::from("/sdcard"));
+    for key in ["HOME", "DARKY_ANDROID_GUEST_HOME"] {
+        if let Some(path) = env_path(key) {
+            roots.push(path);
+        }
+    }
+    if let Some(rootfs) = env_path("DARKY_ANDROID_GUEST_ROOTFS") {
+        roots.push(rootfs.join("root"));
+    }
+    roots
+}
+
+fn path_allowed_by_roots(path: &Path, roots: &[PathBuf], reject_hidden: bool) -> bool {
+    let path = lexical_normalize(path);
+    for root in roots {
+        let lexical_root = lexical_normalize(root);
+        let mut variants = vec![lexical_root.clone()];
+        if let Ok(canonical_root) = fs::canonicalize(&lexical_root) {
+            if canonical_root != lexical_root {
+                variants.push(canonical_root);
+            }
+        }
+        for root in variants {
+            let Ok(relative) = path.strip_prefix(&root) else {
+                continue;
+            };
+            if reject_hidden
+                && relative.components().any(|component| match component {
+                    std::path::Component::Normal(part) => {
+                        part.to_string_lossy().starts_with('.')
+                    }
+                    _ => false,
+                })
+            {
+                return false;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn allowed_host_path(path: &Path) -> bool {
+    path_allowed_by_roots(path, &allowed_host_roots(), true)
+}
+
+fn allowed_temp_path(path: &Path) -> bool {
+    path_allowed_by_roots(path, &temp_host_roots(), true)
+}
+
+fn path_contains_parent_dir(raw: &str) -> bool {
+    raw.split('/').any(|part| part == "..")
+}
+
 fn load_external_payload(
     transmit: &str,
     b64_path: &str,
@@ -1734,6 +1831,13 @@ fn load_external_payload(
     if raw_str.contains('\0') {
         return Err("EINVAL:nul in path");
     }
+    if path_contains_parent_dir(raw_str) {
+        return Err(if transmit == "f" {
+            "EPERM:path not allowed"
+        } else {
+            "EINVAL:invalid path"
+        });
+    }
     let guest_path = match transmit {
         "s" => {
             let name = raw_str.strip_prefix('/').unwrap_or(raw_str);
@@ -1743,7 +1847,10 @@ fn load_external_payload(
             format!("/dev/shm/{name}")
         }
         "t" => {
-            if !raw_str.contains("tty-graphics-protocol") {
+            let filename = Path::new(raw_str)
+                .file_name()
+                .and_then(|name| name.to_str());
+            if !filename.is_some_and(|name| name.contains("tty-graphics-protocol")) {
                 return Err("EPERM:temp file must contain tty-graphics-protocol");
             }
             raw_str.to_string()
@@ -1754,13 +1861,45 @@ fn load_external_payload(
     let host_path = resolver
         .and_then(|f| f(&guest_path))
         .unwrap_or_else(|| PathBuf::from(&guest_path));
+    if matches!(transmit, "t" | "s") {
+        if transmit == "t" {
+            let host_filename = host_path
+                .file_name()
+                .and_then(|name| name.to_str());
+            if !host_filename.is_some_and(|name| name.contains("tty-graphics-protocol")) {
+                return Err("EPERM:temp file must contain tty-graphics-protocol");
+            }
+        }
+        if !allowed_temp_path(&host_path) {
+            return Err("EPERM:path not allowed");
+        }
+    } else if transmit == "f" && !allowed_host_path(&host_path) {
+        return Err("EPERM:path not allowed");
+    }
+    // Reject symlinks before canonicalizing or opening; cleanup must never
+    // follow a link to delete its target.
+    match fs::symlink_metadata(&host_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("EPERM:symlinks not allowed");
+        }
+        Ok(_) => {}
+        Err(_) if matches!(transmit, "t" | "s") => {
+            return Err("ENOENT:file not found");
+        }
+        Err(_) => {}
+    }
     let canonical = fs::canonicalize(&host_path).map_err(|_| "ENOENT:file not found")?;
+    let allowed = if matches!(transmit, "t" | "s") {
+        allowed_temp_path(&canonical)
+    } else {
+        allowed_host_path(&canonical)
+    };
+    if !allowed {
+        return Err("EPERM:path not allowed");
+    }
     let meta = fs::metadata(&canonical).map_err(|_| "ENOENT:file not found")?;
     if !meta.is_file() {
         return Err("EINVAL:not a regular file");
-    }
-    if !allowed_host_path(&canonical) {
-        return Err("EPERM:path not allowed");
     }
     let mut file = fs::File::open(&canonical).map_err(|_| "EACCES:cannot open")?;
     if offset > 0 {
@@ -1776,47 +1915,11 @@ fn load_external_payload(
         return Err("EFBIG:file exceeds limit");
     }
     if matches!(transmit, "t" | "s") {
+        // Only unlink the path we validated; never resolve and delete a
+        // separate canonical target.
         let _ = fs::remove_file(&host_path);
-        if canonical != host_path {
-            let _ = fs::remove_file(&canonical);
-        }
     }
     Ok(buf)
-}
-
-fn allowed_host_path(canonical: &Path) -> bool {
-    let mut roots = vec![
-        PathBuf::from("/tmp"),
-        PathBuf::from("/dev/shm"),
-        PathBuf::from("/root"),
-        PathBuf::from("/sdcard"),
-    ];
-    for key in [
-        "HOME",
-        "TMPDIR",
-        "DARKY_ANDROID_GUEST_TMP",
-        "DARKY_ANDROID_GUEST_HOME",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            if !value.is_empty() {
-                let path = PathBuf::from(value);
-                if key == "DARKY_ANDROID_GUEST_TMP" {
-                    roots.push(path.join("shm"));
-                    roots.push(path.join("tmp"));
-                }
-                roots.push(path);
-            }
-        }
-    }
-    if let Some(rootfs) = std::env::var_os("DARKY_ANDROID_GUEST_ROOTFS") {
-        if !rootfs.is_empty() {
-            roots.push(PathBuf::from(rootfs).join("root"));
-        }
-    }
-    roots.into_iter().any(|root| {
-        let root = fs::canonicalize(&root).unwrap_or(root);
-        canonical.starts_with(root)
-    })
 }
 
 fn decode_raw(
@@ -1995,6 +2098,122 @@ mod tests {
         assert!(
             graphics.responses.is_empty(),
             "quiet=1 from first chunk should suppress final OK reply"
+        );
+    }
+
+    fn unique_temp_entry(tag: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "darky-kitty-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        path
+    }
+
+    fn encoded(path: &Path) -> String {
+        STANDARD.encode(path.to_string_lossy().as_bytes())
+    }
+
+    #[test]
+    fn kitty_temp_payload_requires_marker_in_last_component_and_temp_root() {
+        let dir = unique_temp_entry("tty-graphics-protocol-dir");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("payload.bin");
+        fs::write(&file, [1u8, 2, 3]).unwrap();
+        // Marker only in a parent directory name is not enough.
+        assert_eq!(
+            load_external_payload("t", &encoded(&file), None, 0, None),
+            Err("EPERM:temp file must contain tty-graphics-protocol")
+        );
+        assert!(file.exists());
+
+        let outside = Path::new("/root/tty-graphics-protocol-outside");
+        assert_eq!(
+            load_external_payload("t", &encoded(outside), None, 0, None),
+            Err("EPERM:path not allowed")
+        );
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join("tty-graphics-protocol-home"));
+        if let Some(home) = home {
+            assert_eq!(
+                load_external_payload("t", &encoded(&home), None, 0, None),
+                Err("EPERM:path not allowed")
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        let ok = unique_temp_entry("tty-graphics-protocol-ok");
+        fs::write(&ok, [4u8, 5, 6]).unwrap();
+        assert_eq!(
+            load_external_payload("t", &encoded(&ok), None, 0, None),
+            Ok(vec![4, 5, 6])
+        );
+        assert!(!ok.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kitty_temp_payload_rejects_symlink_without_deleting_target() {
+        let target = unique_temp_entry("symlink-target");
+        let link = unique_temp_entry("tty-graphics-protocol-link");
+        fs::write(&target, [9u8, 8, 7]).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            load_external_payload("t", &encoded(&link), None, 0, None),
+            Err("EPERM:symlinks not allowed")
+        );
+        assert!(target.exists(), "symlink target must never be removed");
+        assert!(fs::symlink_metadata(&link).is_ok());
+        let _ = fs::remove_file(&target);
+        let _ = fs::remove_file(&link);
+    }
+
+    #[test]
+    fn kitty_regular_payload_rejects_hidden_paths_before_existence_check() {
+        let hidden_missing = std::env::temp_dir().join(".darky-kitty-hidden-missing");
+        assert_eq!(
+            load_external_payload("f", &encoded(&hidden_missing), None, 0, None),
+            Err("EPERM:path not allowed")
+        );
+        let visible_missing = unique_temp_entry("missing");
+        assert_eq!(
+            load_external_payload("f", &encoded(&visible_missing), None, 0, None),
+            Err("ENOENT:file not found")
+        );
+
+        let hidden_dir = unique_temp_entry("hidden-dir");
+        fs::create_dir_all(&hidden_dir).unwrap();
+        let hidden_file = hidden_dir.join(".secret");
+        fs::write(&hidden_file, [1u8]).unwrap();
+        assert_eq!(
+            load_external_payload("f", &encoded(&hidden_file), None, 0, None),
+            Err("EPERM:path not allowed")
+        );
+        assert!(hidden_file.exists());
+        let _ = fs::remove_dir_all(&hidden_dir);
+
+        // Existing and non-existing paths outside allowlisted roots get the
+        // same uniform EPERM before any size or existence oracle.
+        let outside_existing = Path::new("/etc/hosts");
+        let outside_missing = Path::new("/etc/darky-definitely-missing");
+        assert_eq!(
+            load_external_payload("f", &encoded(outside_existing), None, 0, None),
+            Err("EPERM:path not allowed")
+        );
+        assert_eq!(
+            load_external_payload("f", &encoded(outside_missing), None, 0, None),
+            Err("EPERM:path not allowed")
+        );
+        let traversal = Path::new("/tmp/../etc/passwd");
+        assert_eq!(
+            load_external_payload("f", &encoded(traversal), None, 0, None),
+            Err("EPERM:path not allowed")
         );
     }
 }

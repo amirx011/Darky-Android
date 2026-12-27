@@ -16,6 +16,12 @@ use std::thread;
 pub const DOWNLOAD_MARKER: &[u8] = b"**\x18B00";
 pub const UPLOAD_MARKER: &[u8] = b"**\x18B01";
 
+/// Standard ZModem cancellation sequence (5x CAN, 5x BS, CR).
+pub const CANCEL_SEQUENCE: &[u8] = b"\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r";
+
+/// A ZRQINIT/ZRINIT frame is 8 marker bytes plus 12 bytes of hex headers.
+const HEADER_FRAME_LEN: usize = 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZmodemKind {
     Download,
@@ -103,43 +109,88 @@ fn guest_command(
     Ok(cmd)
 }
 
+/// Hardened lrzsz flags. `rz` uses restricted mode (`-R`) and never `-y`, so
+/// an existing file is not silently overwritten; `sz` terminates options with
+/// `--` before the file path.
+fn tool_flags(download: bool) -> &'static [&'static str] {
+    if download {
+        &["-q", "-R", "-b"]
+    } else {
+        &["-q", "-b", "--"]
+    }
+}
+
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn guest_argv(download: bool, guest_file: Option<&str>) -> Vec<String> {
+    let mut argv = vec![if download {
+        "/usr/bin/rz".to_string()
+    } else {
+        "/usr/bin/sz".to_string()
+    }];
+    argv.extend(tool_flags(download).iter().map(|arg| (*arg).to_string()));
+    if !download {
+        argv.push(guest_file.unwrap_or("/tmp/darky-upload").to_string());
+    }
+    argv
+}
+
 fn spawn_tool(
     download: bool,
     host_file: &Path,
     guest_cwd: Option<&str>,
-    _guest_file: Option<&str>,
+    guest_file: Option<&str>,
 ) -> Result<Command, String> {
-    let _ = guest_cwd;
+    let _ = (guest_cwd, guest_file);
     #[cfg(target_os = "android")]
     if darky_core::pty::android_guest_active() {
-        let guest_argv: Vec<String> = if download {
-            vec![
-                "/usr/bin/rz".to_string(),
-                "-q".to_string(),
-                "-y".to_string(),
-                "-b".to_string(),
-            ]
-        } else {
-            vec![
-                "/usr/bin/sz".to_string(),
-                "-q".to_string(),
-                "-b".to_string(),
-                _guest_file
-                    .unwrap_or("/tmp/darky-upload")
-                    .to_string(),
-            ]
-        };
+        let guest_argv = guest_argv(download, guest_file);
         return guest_command(&guest_argv, guest_cwd, host_file);
     }
     if download {
         let mut cmd = Command::new("rz");
-        cmd.arg("-q").arg("-y").arg("-b").current_dir(host_file);
+        cmd.args(tool_flags(true)).current_dir(host_file);
         Ok(cmd)
     } else {
         let mut cmd = Command::new("sz");
-        cmd.arg("-q").arg("-b").arg(host_file);
+        cmd.args(tool_flags(false)).arg(host_file);
         Ok(cmd)
     }
+}
+
+/// Strip repeated ZModem initiation headers while a confirmation modal or the
+/// Android file picker is pending so they never leak into terminal output.
+/// Incomplete marker/frame prefixes are held in `tail` for the next chunk.
+pub fn strip_pending_headers(
+    tail: &mut Vec<u8>,
+    incoming: &[u8],
+    kind: ZmodemKind,
+) -> Vec<u8> {
+    let marker = match kind {
+        ZmodemKind::Download => DOWNLOAD_MARKER,
+        ZmodemKind::Upload => UPLOAD_MARKER,
+    };
+    let mut combined = std::mem::take(tail);
+    combined.extend_from_slice(incoming);
+    let mut visible = Vec::with_capacity(combined.len());
+    let mut i = 0;
+    while i < combined.len() {
+        let rest = &combined[i..];
+        if rest.starts_with(marker) {
+            if rest.len() < HEADER_FRAME_LEN {
+                tail.extend_from_slice(rest);
+                break;
+            }
+            i += HEADER_FRAME_LEN;
+            continue;
+        }
+        if rest.len() < marker.len() && marker.starts_with(rest) {
+            tail.extend_from_slice(rest);
+            break;
+        }
+        visible.push(combined[i]);
+        i += 1;
+    }
+    visible
 }
 
 impl ZmodemBridge {
@@ -344,6 +395,58 @@ mod tests {
                 kind: ZmodemKind::Upload,
                 start: 7
             })
+        );
+    }
+
+    #[test]
+    fn spawn_flags_disable_overwrite_and_terminate_options() {
+        assert_eq!(tool_flags(true), &["-q", "-R", "-b"]);
+        assert!(!tool_flags(true).contains(&"-y"));
+        assert_eq!(tool_flags(false), &["-q", "-b", "--"]);
+        assert_eq!(
+            guest_argv(true, None),
+            vec!["/usr/bin/rz", "-q", "-R", "-b"]
+        );
+        assert_eq!(
+            guest_argv(false, Some("-weird name")),
+            vec!["/usr/bin/sz", "-q", "-b", "--", "-weird name"]
+        );
+    }
+
+    #[test]
+    fn pending_headers_are_stripped_and_split_frames_are_held() {
+        let upload_frame = b"**\x18B0100000023be50\r\n";
+        let mut tail = Vec::new();
+        let mut visible = strip_pending_headers(&mut tail, upload_frame, ZmodemKind::Upload);
+        assert!(visible.is_empty());
+        visible.extend_from_slice(&strip_pending_headers(
+            &mut tail,
+            upload_frame,
+            ZmodemKind::Upload,
+        ));
+        assert!(visible.is_empty());
+        visible.extend_from_slice(&strip_pending_headers(
+            &mut tail,
+            b"ok\r\n",
+            ZmodemKind::Upload,
+        ));
+        assert_eq!(visible.as_slice(), b"ok\r\n");
+
+        let mut tail = Vec::new();
+        let visible = strip_pending_headers(&mut tail, b"before **\x18", ZmodemKind::Download);
+        assert_eq!(visible.as_slice(), b"before ");
+        assert_eq!(tail.as_slice(), b"**\x18");
+        let second = format!("B00{}visible", "0".repeat(14));
+        let visible = strip_pending_headers(&mut tail, second.as_bytes(), ZmodemKind::Download);
+        assert_eq!(visible.as_slice(), b"visible");
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn cancel_sequence_is_standard_five_can_five_bs_cr() {
+        assert_eq!(
+            CANCEL_SEQUENCE,
+            b"\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r"
         );
     }
 }

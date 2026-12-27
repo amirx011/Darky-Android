@@ -410,7 +410,7 @@ impl App {
         };
         self.select_hint_range(index);
         match hint.kind {
-            hints::HintKind::Url | hints::HintKind::Hyperlink => open_url(&hint.value),
+            hints::HintKind::Url | hints::HintKind::Hyperlink => open_terminal_url(&hint.value),
             hints::HintKind::Path
             | hints::HintKind::Hash
             | hints::HintKind::Ipv4

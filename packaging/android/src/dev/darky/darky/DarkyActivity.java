@@ -84,6 +84,7 @@ public class DarkyActivity extends NativeActivity {
     static final String ACTION_NOTIFICATION_CLICK = "dev.darky.darky.action.NOTIFICATION_CLICK";
     static final String ACTION_RUN_COMMAND = "dev.darky.darky.action.RUN_COMMAND";
     static final String EXTRA_NOTIFICATION_ID = "dev.darky.darky.extra.NOTIFICATION_ID";
+    static final String EXTRA_INTERNAL_NONCE = "dev.darky.darky.extra.INTERNAL_NONCE";
     static final String EXTRA_COMMAND = "dev.darky.darky.extra.COMMAND";
     static final String EXTRA_TOKEN = "dev.darky.darky.extra.TOKEN";
     private static final String POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
@@ -139,8 +140,16 @@ public class DarkyActivity extends NativeActivity {
         activeInstance = new WeakReference<DarkyActivity>(this);
         Intent intent = getIntent();
         if (intent != null && ACTION_EXIT.equals(intent.getAction())) {
-            exitSession();
-            return;
+            if (hasValidInternalNonce(intent)) {
+                exitSession();
+                return;
+            }
+            intent = null;
+        }
+        if (intent != null
+                && ACTION_NOTIFICATION_CLICK.equals(intent.getAction())
+                && !hasValidInternalNonce(intent)) {
+            intent = null;
         }
         installImeInputView();
         installImeInsetsTracking();
@@ -151,6 +160,13 @@ public class DarkyActivity extends NativeActivity {
         handleNotificationIntent(intent);
         handleRcIntent(intent);
         handleSendIntent(intent);
+    }
+
+    private static boolean hasValidInternalNonce(Intent intent) {
+        return intent != null
+                && tokensEqual(
+                        DarkyNotifications.INTERNAL_NONCE,
+                        intent.getStringExtra(EXTRA_INTERNAL_NONCE));
     }
 
     private void registerNetworkCallback() {
@@ -358,7 +374,14 @@ public class DarkyActivity extends NativeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         if (intent != null && ACTION_EXIT.equals(intent.getAction())) {
-            exitSession();
+            if (hasValidInternalNonce(intent)) {
+                exitSession();
+            }
+            return;
+        }
+        if (intent != null
+                && ACTION_NOTIFICATION_CLICK.equals(intent.getAction())
+                && !hasValidInternalNonce(intent)) {
             return;
         }
         handleNotificationIntent(intent);
@@ -1824,7 +1847,7 @@ public class DarkyActivity extends NativeActivity {
             }
         }
         String cleaned = out.toString().trim();
-        while (cleaned.startsWith(".")) {
+        while (cleaned.startsWith(".") || cleaned.startsWith("-")) {
             cleaned = cleaned.substring(1);
         }
         String bounded = clampFileNameBytes(cleaned, MAX_FILE_NAME_BYTES);

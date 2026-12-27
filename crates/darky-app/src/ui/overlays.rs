@@ -11,6 +11,7 @@ impl<'a> FrameBuilder<'a> {
             || self.ui.settings_open
             || self.overlays.paste_confirm
             || self.overlays.clipboard_read_confirm
+            || self.overlays.zmodem_confirm.is_some()
             || self.overlays.palette.is_some()
         {
             return;
@@ -1034,6 +1035,30 @@ impl<'a> FrameBuilder<'a> {
         );
     }
 
+    pub(crate) fn draw_zmodem_confirm_modal(&mut self, confirm: ZmodemConfirmOverlay) {
+        let msg = self.msg();
+        let (line1, line_template) = match confirm.kind {
+            crate::zmodem::ZmodemKind::Download => (
+                msg.zmodem_confirm_download,
+                msg.zmodem_confirm_destination_download,
+            ),
+            crate::zmodem::ZmodemKind::Upload => (
+                msg.zmodem_confirm_upload,
+                msg.zmodem_confirm_destination_upload,
+            ),
+        };
+        let line2 = crate::i18n::fmt_arg(line_template, confirm.destination);
+        self.draw_confirm_modal(
+            msg.zmodem_confirm_title,
+            line1,
+            &line2,
+            msg.zmodem_confirm_allow,
+            msg.zmodem_confirm_cancel,
+            HitAction::ZmodemConfirm,
+            HitAction::ZmodemCancel,
+        );
+    }
+
     /// Shared confirmation modal used by unsafe-paste and clipboard-read
     /// prompts. Sizes to wrapped content, stays within the viewport, mirrors
     /// for RTL, and elides button labels that do not fit.
@@ -1283,11 +1308,18 @@ pub struct SelectionOverlay {
     pub end_visible: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ZmodemConfirmOverlay<'a> {
+    pub kind: crate::zmodem::ZmodemKind,
+    pub destination: &'a str,
+}
+
 pub struct FrameOverlays<'a> {
     pub search: Option<SearchOverlay>,
     pub palette: Option<PaletteOverlay>,
     pub paste_confirm: bool,
     pub clipboard_read_confirm: bool,
+    pub zmodem_confirm: Option<ZmodemConfirmOverlay<'a>>,
     pub search_matches: &'a [SearchMatch],
     pub search_current: Option<usize>,
     pub split_handles: &'a [SplitHandleUi],

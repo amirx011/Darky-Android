@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 
+import java.security.SecureRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Notification channels and builders shared by the activity and service. */
@@ -22,8 +23,23 @@ final class DarkyNotifications {
     private static final int NOTIFICATION_MESSAGE_SPAN = 64;
     private static final int NOTIFICATION_CUSTOM_BASE = 10000;
     private static final AtomicInteger nextMessageId = new AtomicInteger(0);
+    /** Per-process 128-bit secret authenticating internal notification intents. */
+    static final String INTERNAL_NONCE = generateInternalNonce();
 
     private DarkyNotifications() {}
+
+    private static String generateInternalNonce() {
+        byte[] bytes = new byte[16];
+        new SecureRandom().nextBytes(bytes);
+        final char[] hex = "0123456789abcdef".toCharArray();
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int value = bytes[i] & 0xff;
+            out[i * 2] = hex[value >>> 4];
+            out[i * 2 + 1] = hex[value & 0x0f];
+        }
+        return new String(out);
+    }
 
     static void ensureChannels(Context context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
@@ -76,6 +92,7 @@ final class DarkyNotifications {
             open.setAction(DarkyActivity.ACTION_NOTIFICATION_CLICK);
             open.putExtra(DarkyActivity.EXTRA_NOTIFICATION_ID, notificationId);
         }
+        open.putExtra(DarkyActivity.EXTRA_INTERNAL_NONCE, INTERNAL_NONCE);
         return PendingIntent.getActivity(
                 context,
                 requestCode,
@@ -98,6 +115,7 @@ final class DarkyNotifications {
 
         Intent exit = new Intent(context, DarkyActivity.class);
         exit.setAction(DarkyActivity.ACTION_EXIT);
+        exit.putExtra(DarkyActivity.EXTRA_INTERNAL_NONCE, INTERNAL_NONCE);
         exit.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent exitIntent = PendingIntent.getActivity(
                 context,

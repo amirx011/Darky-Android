@@ -475,7 +475,7 @@ impl App {
                     // Send standard ZModem cancel (5x CAN + 5x BS + CR) so remote rz exits.
                     let _ = self
                         .pty
-                        .write_bytes(pending.pty_id, b"\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r");
+                        .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
                 }
                 self.show_toast(messages(self.lang).zmodem_picker_failed, true);
             }
@@ -489,7 +489,7 @@ impl App {
                 let Some(guest_path) = result else {
                     let _ = self
                         .pty
-                        .write_bytes(pending.pty_id, b"\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r");
+                        .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
                     self.show_toast(messages(self.lang).zmodem_no_file, true);
                     return;
                 };
@@ -523,6 +523,134 @@ impl App {
         }
     }
 
+    fn zmodem_download_target() -> (std::path::PathBuf, Option<&'static str>) {
+        if cfg!(target_os = "android") && darky_core::pty::android_guest_active() {
+            let guest_dir = if darky_core::pty::android_storage_access() {
+                "/sdcard/Download"
+            } else {
+                "/root/Downloads"
+            };
+            let host = darky_core::pty::guest_to_host(guest_dir);
+            (host, Some(guest_dir))
+        } else {
+            let dir = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .map(|home| home.join("Downloads"))
+                .filter(|path| path.is_dir())
+                .unwrap_or_else(std::env::temp_dir);
+            (dir, None)
+        }
+    }
+
+    pub(crate) fn confirm_zmodem(&mut self) {
+        let Some(pending) = self.pending_zmodem.take() else {
+            return;
+        };
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == pending.tab_id)
+        {
+            tab.zmodem_tail.clear();
+        }
+        self.request_redraw();
+        match pending.kind {
+            zmodem::ZmodemKind::Download => {
+                let Some(host_dir) = pending.host_dir else {
+                    return;
+                };
+                let _ = std::fs::create_dir_all(&host_dir);
+                let pty = Arc::clone(&self.pty);
+                match zmodem::ZmodemBridge::spawn_download(
+                    pending.tab_id,
+                    pending.pty_id,
+                    pty,
+                    &host_dir,
+                    pending.guest_cwd.as_deref(),
+                ) {
+                    Ok(mut bridge) => {
+                        if bridge.send(&pending.protocol) {
+                            let detail = bridge.detail.clone();
+                            self.zmodem = Some(bridge);
+                            let msg = messages(self.lang);
+                            self.show_toast(
+                                fmt_arg(msg.zmodem_download_started, &detail),
+                                false,
+                            );
+                        } else {
+                            let _ = bridge.finish();
+                            let _ = self
+                                .pty
+                                .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
+                            let msg = messages(self.lang);
+                            self.show_toast(msg.zmodem_download_start_failed, true);
+                        }
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .pty
+                            .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
+                        let msg = messages(self.lang);
+                        self.show_toast(fmt_arg(msg.zmodem_error, &err.to_string()), true);
+                    }
+                }
+            }
+            zmodem::ZmodemKind::Upload => {
+                #[cfg(target_os = "android")]
+                if darky_core::pty::android_guest_active() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let proxy = self.proxy.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("darky-zmodem-pick".into())
+                        .spawn(move || {
+                            let picked = crate::android::pick_file();
+                            let _ = tx.send(picked);
+                            proxy.wake_up();
+                        });
+                    if spawned.is_ok() {
+                        self.zmodem_pick = Some(ZmodemPick {
+                            tab_id: pending.tab_id,
+                            pty_id: pending.pty_id,
+                            protocol: pending.protocol,
+                            rx,
+                        });
+                        let msg = messages(self.lang);
+                        self.show_toast(msg.zmodem_choose_file, false);
+                        return;
+                    }
+                    let _ = self
+                        .pty
+                        .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
+                    let msg = messages(self.lang);
+                    self.show_toast(msg.zmodem_picker_open_failed, true);
+                    return;
+                }
+                let _ = self
+                    .pty
+                    .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
+                let msg = messages(self.lang);
+                self.show_toast(msg.zmodem_upload_needs_file, true);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_zmodem(&mut self) {
+        let Some(pending) = self.pending_zmodem.take() else {
+            return;
+        };
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == pending.tab_id)
+        {
+            tab.zmodem_tail.clear();
+        }
+        let _ = self
+            .pty
+            .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
+        self.request_redraw();
+    }
+
     pub(crate) fn filter_zmodem_data(&mut self, index: usize, data: Vec<u8>) -> Vec<u8> {
         let Some(tab) = self.tabs.get(index) else {
             return data;
@@ -543,41 +671,29 @@ impl App {
                 self.finish_zmodem_bridge();
             }
         }
+        let pending_kind = self
+            .pending_zmodem
+            .as_ref()
+            .filter(|pending| pending.tab_id == tab_id)
+            .map(|pending| pending.kind);
+        if let Some(kind) = pending_kind {
+            // Guest `rz`/`sz` repeats initiation headers while the confirmation
+            // modal is open. Strip them so they never print as garbage.
+            let tail = &mut self.tabs[index].zmodem_tail;
+            return zmodem::strip_pending_headers(tail, &data, kind);
+        }
         let upload_pick = self
             .zmodem_pick
             .as_ref()
             .is_some_and(|pending| pending.tab_id == tab_id);
         if upload_pick {
-            // Guest `rz` repeats ZRINIT headers while the file picker is open.
-            // Strip them so they never print as terminal garbage; hold a split
-            // header in zmodem_tail until its remaining bytes arrive.
-            const ZRINIT_FRAME_LEN: usize = 20;
-            let mut combined = std::mem::take(&mut self.tabs[index].zmodem_tail);
-            combined.extend_from_slice(&data);
-            let mut visible = Vec::with_capacity(combined.len());
-            let mut i = 0;
-            while i < combined.len() {
-                let rest = &combined[i..];
-                if rest.starts_with(zmodem::UPLOAD_MARKER) {
-                    if rest.len() < ZRINIT_FRAME_LEN {
-                        self.tabs[index].zmodem_tail.extend_from_slice(rest);
-                        break;
-                    }
-                    i += ZRINIT_FRAME_LEN;
-                    continue;
-                }
-                if rest.len() < zmodem::UPLOAD_MARKER.len()
-                    && zmodem::UPLOAD_MARKER.starts_with(rest)
-                {
-                    self.tabs[index].zmodem_tail.extend_from_slice(rest);
-                    break;
-                }
-                visible.push(combined[i]);
-                i += 1;
-            }
-            return visible;
+            let tail = &mut self.tabs[index].zmodem_tail;
+            return zmodem::strip_pending_headers(tail, &data, zmodem::ZmodemKind::Upload);
         }
-        if self.zmodem.is_some() || self.zmodem_pick.is_some() {
+        if self.zmodem.is_some()
+            || self.pending_zmodem.is_some()
+            || self.zmodem_pick.is_some()
+        {
             return data;
         }
         let mut combined = std::mem::take(&mut self.tabs[index].zmodem_tail);
@@ -586,100 +702,43 @@ impl App {
             let prefix = combined[..found.start].to_vec();
             let protocol = combined[found.start..].to_vec();
             let pty_id = self.tabs[index].pty;
-            match found.kind {
-                zmodem::ZmodemKind::Download => {
-                    if let Some(pty_id) = pty_id {
-                        let pty = Arc::clone(&self.pty);
-                        let (host_dir, guest_cwd) =
-                            if cfg!(target_os = "android") && darky_core::pty::android_guest_active()
-                            {
-                                let guest_dir = if darky_core::pty::android_storage_access() {
-                                    "/sdcard/Download"
-                                } else {
-                                    "/root/Downloads"
-                                };
-                                let host = darky_core::pty::guest_to_host(guest_dir);
-                                let _ = std::fs::create_dir_all(&host);
-                                (host, Some(guest_dir))
-                            } else {
-                                let dir = std::env::var_os("HOME")
-                                    .map(std::path::PathBuf::from)
-                                    .map(|home| home.join("Downloads"))
-                                    .filter(|path| path.is_dir())
-                                    .unwrap_or_else(std::env::temp_dir);
-                                (dir, None)
-                            };
-                        match zmodem::ZmodemBridge::spawn_download(
+            if let Some(pty_id) = pty_id {
+                match found.kind {
+                    zmodem::ZmodemKind::Download => {
+                        let (host_dir, guest_cwd) = Self::zmodem_download_target();
+                        let destination = guest_cwd
+                            .map(str::to_string)
+                            .unwrap_or_else(|| host_dir.display().to_string());
+                        self.pending_zmodem = Some(PendingZmodem {
                             tab_id,
                             pty_id,
-                            pty,
-                            &host_dir,
-                            guest_cwd,
-                        ) {
-                            Ok(mut bridge) => {
-                                if bridge.send(&protocol) {
-                                    let detail = bridge.detail.clone();
-                                    self.zmodem = Some(bridge);
-                                    self.show_toast(
-                                        fmt_arg(
-                                            messages(self.lang).zmodem_download_started,
-                                            &detail,
-                                        ),
-                                        false,
-                                    );
-                                    return prefix;
-                                }
-                                let _ = bridge.finish();
-                                self.show_toast(
-                                    messages(self.lang).zmodem_download_start_failed,
-                                    true,
-                                );
-                            }
-                            Err(err) => {
-                                self.show_toast(
-                                    fmt_arg(messages(self.lang).zmodem_error, &err.to_string()),
-                                    true,
-                                );
-                            }
-                        }
+                            kind: found.kind,
+                            protocol,
+                            destination,
+                            host_dir: Some(host_dir),
+                            guest_cwd: guest_cwd.map(str::to_string),
+                        });
+                        self.request_redraw();
+                        return prefix;
                     }
-                }
-                zmodem::ZmodemKind::Upload => {
-                    if let Some(pty_id) = pty_id {
-                        #[cfg(target_os = "android")]
-                        if darky_core::pty::android_guest_active() {
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            let proxy = self.proxy.clone();
-                            let spawned = std::thread::Builder::new()
-                                .name("darky-zmodem-pick".into())
-                                .spawn(move || {
-                                    let picked = crate::android::pick_file();
-                                    let _ = tx.send(picked);
-                                    proxy.wake_up();
-                                });
-                            if spawned.is_ok() {
-                                self.zmodem_pick = Some(ZmodemPick {
-                                    tab_id,
-                                    pty_id,
-                                    protocol,
-                                    rx,
-                                });
-                                self.show_toast(
-                                    messages(self.lang).zmodem_choose_file,
-                                    false,
-                                );
-                                return prefix;
-                            }
-                            self.show_toast(messages(self.lang).zmodem_picker_open_failed, true);
-                        }
-                        #[cfg(not(target_os = "android"))]
-                        {
-                            let _ = pty_id;
-                            self.show_toast(
-                                messages(self.lang).zmodem_upload_needs_file,
-                                true,
-                            );
-                        }
+                    zmodem::ZmodemKind::Upload => {
+                        let destination = self
+                            .tabs
+                            .get(index)
+                            .map(|tab| tab.cwd.clone())
+                            .filter(|cwd| !cwd.is_empty())
+                            .unwrap_or_else(|| "/".to_string());
+                        self.pending_zmodem = Some(PendingZmodem {
+                            tab_id,
+                            pty_id,
+                            kind: found.kind,
+                            protocol,
+                            destination,
+                            host_dir: None,
+                            guest_cwd: None,
+                        });
+                        self.request_redraw();
+                        return prefix;
                     }
                 }
             }

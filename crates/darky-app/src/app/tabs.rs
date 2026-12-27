@@ -288,6 +288,13 @@ impl App {
             self.finish_zmodem_bridge();
         }
         if self
+            .pending_zmodem
+            .as_ref()
+            .is_some_and(|pending| pending.tab_id == closing_id)
+        {
+            self.pending_zmodem = None;
+        }
+        if self
             .zmodem_pick
             .as_ref()
             .is_some_and(|pending| pending.tab_id == closing_id)

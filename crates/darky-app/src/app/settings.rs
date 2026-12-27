@@ -320,6 +320,8 @@ impl App {
             HitAction::PasteCancel => self.cancel_paste(),
             HitAction::ClipboardReadConfirm => self.confirm_clipboard_read(),
             HitAction::ClipboardReadCancel => self.cancel_clipboard_read(),
+            HitAction::ZmodemConfirm => self.confirm_zmodem(),
+            HitAction::ZmodemCancel => self.cancel_zmodem(),
             HitAction::Osc52ReadPolicyToggle => {
                 self.config.osc52_read_policy =
                     next_osc52_read_policy(&self.config.osc52_read_policy).to_string();
@@ -756,7 +758,7 @@ impl App {
                 self.ui.keybar_scroll = 0.0;
                 self.request_redraw();
             }
-            HitAction::SelectionOpenUrl(url) => open_url(&url),
+            HitAction::SelectionOpenUrl(url) => open_terminal_url(&url),
             HitAction::SelectionOutputBlock => self.select_output_block_for_selection(),
             HitAction::SelectionShare => self.share_selection(),
         }

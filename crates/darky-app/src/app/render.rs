@@ -320,11 +320,18 @@ impl App {
             }
         });
         let selection_extras = &self.selection_extras;
+        let zmodem_confirm = self.pending_zmodem.as_ref().map(|pending| {
+            ZmodemConfirmOverlay {
+                kind: pending.kind,
+                destination: pending.destination.as_str(),
+            }
+        });
         let overlays = FrameOverlays {
             search: search_overlay,
             palette: palette_overlay,
             paste_confirm: self.pending_paste.is_some(),
             clipboard_read_confirm: self.pending_clipboard_read.is_some(),
+            zmodem_confirm,
             search_matches: &self.search_matches,
             search_current: if self.search_matches.is_empty() {
                 None

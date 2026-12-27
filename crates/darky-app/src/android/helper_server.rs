@@ -29,24 +29,7 @@ fn canonical_allowed_share_path(path: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn url_allowed(url: &str) -> bool {
-    if url.is_empty() || url.chars().any(|c| c.is_control()) {
-        return false;
-    }
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("tel:")
-        || lower.starts_with("sms:")
-        || lower.starts_with("geo:")
-    {
-        return true;
-    }
-    if let Some(rest) = lower.strip_prefix("content://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        return authority == "dev.darky.darky" || authority.starts_with("dev.darky.darky.");
-    }
-    false
+    crate::url_allowed(url)
 }
 
 pub(crate) fn dispatch_android_helper(

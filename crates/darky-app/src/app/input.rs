@@ -272,6 +272,14 @@ impl App {
             }
             return true;
         }
+        if self.pending_zmodem.is_some() {
+            match code {
+                KITTY_KEY_ENTER => self.confirm_zmodem(),
+                KITTY_KEY_ESCAPE => self.cancel_zmodem(),
+                _ => {}
+            }
+            return true;
+        }
         if self.ui.tab_list_open {
             match code {
                 KITTY_KEY_ESCAPE => {
@@ -478,6 +486,7 @@ impl App {
             || self.ui.settings_open
             || self.pending_paste.is_some()
             || self.pending_clipboard_read.is_some()
+            || self.pending_zmodem.is_some()
             || self.ui.tab_list_open
             || self.hints_open
             || self.list_mode.is_some()
@@ -894,7 +903,9 @@ impl App {
         if event.state == ElementState::Pressed
             && matches!(event.logical_key, Key::Named(NamedKey::BrowserBack))
         {
-            if self.pending_paste.is_some() {
+            if self.pending_zmodem.is_some() {
+                self.cancel_zmodem();
+            } else if self.pending_paste.is_some() {
                 self.cancel_paste();
                 self.set_soft_keyboard(false);
             } else if self.pending_clipboard_read.is_some() {
@@ -973,6 +984,16 @@ impl App {
                 match &event.logical_key {
                     Key::Named(NamedKey::Enter) => self.confirm_clipboard_read(),
                     Key::Named(NamedKey::Escape) => self.cancel_clipboard_read(),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if self.pending_zmodem.is_some() {
+            if event.state == ElementState::Pressed {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Enter) => self.confirm_zmodem(),
+                    Key::Named(NamedKey::Escape) => self.cancel_zmodem(),
                     _ => {}
                 }
             }
@@ -1089,6 +1110,7 @@ impl App {
             || self.ui.starship_menu_open
             || self.pending_paste.is_some()
             || self.pending_clipboard_read.is_some()
+            || self.pending_zmodem.is_some()
         {
             return;
         }
@@ -1369,6 +1391,16 @@ impl App {
 
         match state {
             ElementState::Pressed => {
+                if self.pending_zmodem.is_some() {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        match hit.action {
+                            HitAction::ZmodemConfirm => self.confirm_zmodem(),
+                            HitAction::ZmodemCancel => self.cancel_zmodem(),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
                 if self.pending_clipboard_read.is_some() {
                     if let Some(hit) = self.ui.hit_at(x, y).cloned() {
                         match hit.action {
@@ -1582,7 +1614,7 @@ impl App {
                                 return;
                             }
                         } else if let Some(url) = self.link_at(x, y) {
-                            open_url(&url);
+                            open_terminal_url(&url);
                             return;
                         }
                     }
@@ -1729,6 +1761,7 @@ impl App {
     ) -> bool {
         if self.pending_paste.is_some()
             || self.pending_clipboard_read.is_some()
+            || self.pending_zmodem.is_some()
             || self.hints_open
         {
             return false;
@@ -2641,7 +2674,10 @@ impl App {
             self.scroll_overlay_by_rows(rows);
             return;
         }
-        if self.pending_paste.is_some() || self.pending_clipboard_read.is_some() {
+        if self.pending_paste.is_some()
+            || self.pending_clipboard_read.is_some()
+            || self.pending_zmodem.is_some()
+        {
             return;
         }
         if self.modifiers.control_key() {

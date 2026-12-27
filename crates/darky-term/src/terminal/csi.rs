@@ -60,9 +60,10 @@ impl Terminal {
                 b'$' => self.csi_dollar(&params, final_byte),
                 b'\'' => self.csi_apostrophe(&params, final_byte),
                 b'*' => {
-                    if final_byte == b'y' {
-                        self.decrqcra(&params);
-                    }
+                    // DECRQCRA (`CSI ... * y`) is a screen-scraping oracle
+                    // (untrusted output could read visible text back through
+                    // PTY responses), so it is intentionally a no-op.
+                    let _ = final_byte;
                 }
                 b'!' => {}
                 b' ' => handled = false,
@@ -724,25 +725,6 @@ impl Terminal {
         for row in top..=bottom {
             self.mark_row(row);
         }
-    }
-
-    pub(crate) fn decrqcra(&mut self, params: &[Vec<u16>]) {
-        let pid = params
-            .first()
-            .and_then(|g| g.first().copied())
-            .unwrap_or(0);
-        let cols = self.cols;
-        let rows = self.rows;
-        let mut sum: u16 = 0;
-        if let Some((x1, y1, x2, y2)) = param_rect(params, 2, cols, rows) {
-            let s = self.active_screen();
-            for y in y1..=y2 {
-                for x in x1..=x2 {
-                    sum = sum.wrapping_add(s.lines[y].cells[x].ch as u32 as u16);
-                }
-            }
-        }
-        self.push_response(format!("\x1bP{}!~{:04X}\x1b\\", pid, sum).as_bytes());
     }
 
     pub(crate) fn csi_private(&mut self, params: &[Vec<u16>], final_byte: u8) {

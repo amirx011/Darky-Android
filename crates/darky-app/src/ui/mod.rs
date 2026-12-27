@@ -389,6 +389,9 @@ impl<'a> FrameBuilder<'a> {
         if self.overlays.clipboard_read_confirm {
             self.draw_clipboard_read_modal();
         }
+        if let Some(confirm) = self.overlays.zmodem_confirm {
+            self.draw_zmodem_confirm_modal(confirm);
+        }
         if self.ui.android_help {
             self.overlay_layer = true;
             self.draw_android_help_modal(full);

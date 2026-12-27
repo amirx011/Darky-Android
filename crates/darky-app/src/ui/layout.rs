@@ -440,6 +440,8 @@ pub enum HitAction {
     PasteCancel,
     ClipboardReadConfirm,
     ClipboardReadCancel,
+    ZmodemConfirm,
+    ZmodemCancel,
     SearchBar,
     SearchCase,
     SearchRegex,
