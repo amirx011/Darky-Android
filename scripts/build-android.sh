@@ -270,31 +270,11 @@ while IFS= read -r native_lib; do
     check_page_alignment "$native_lib"
 done < <(find "$ANDROID_STAGE" -path '*/native/*' -type f -name '*.so*' | sort)
 
-echo "==> Compiling Android Java layer"
-JAVA_SRC="$ROOT/packaging/android/src"
-CLASSES_DIR="$STAGE/classes"
-mkdir -p "$CLASSES_DIR"
-mapfile -t JAVA_SOURCES < <(find "$JAVA_SRC" -type f -name '*.java' -print | sort)
-if [ ${#JAVA_SOURCES[@]} -eq 0 ]; then
-    echo "build-android: no Java sources found under $JAVA_SRC" >&2
-    exit 1
-fi
-"$JAVAC" -source 8 -target 8 -Xlint:-options \
-    -bootclasspath "$PLATFORM_JAR" \
-    -classpath "$PLATFORM_JAR" \
-    -d "$CLASSES_DIR" \
-    "${JAVA_SOURCES[@]}"
-"$JAR" --create --file "$STAGE/classes.jar" -C "$CLASSES_DIR" .
-"$BUILD_TOOLS/d8" --lib "$PLATFORM_JAR" --min-api "$MIN_SDK" \
-    --output "$STAGE" "$STAGE/classes.jar"
-if [ ! -s "$STAGE/classes.dex" ]; then
-    echo "build-android: d8 did not produce classes.dex" >&2
-    exit 1
-fi
-
-echo "==> Packaging APK"
+echo "==> Packaging APK resources"
 "$BUILD_TOOLS/aapt2" compile --dir "$ROOT/packaging/android/res" \
     -o "$STAGE/res.zip"
+GEN_DIR="$STAGE/gen"
+mkdir -p "$GEN_DIR"
 # Debug APKs are debuggable so adb run-as can inspect app data during the
 # emulator end-to-end checks; release APKs keep the manifest unchanged.
 DEBUG_LINK_FLAGS=()
@@ -303,6 +283,7 @@ if [ "$RELEASE" -ne 1 ]; then
 fi
 "$BUILD_TOOLS/aapt2" link \
     -o "$STAGE/base.apk" \
+    --java "$GEN_DIR" \
     -I "$PLATFORM_JAR" \
     "${DEBUG_LINK_FLAGS[@]}" \
     --manifest "$ROOT/packaging/android/AndroidManifest.xml" \
@@ -312,6 +293,29 @@ fi
     --version-code "$VERSION_CODE" \
     --version-name "$VERSION" \
     --auto-add-overlay
+
+echo "==> Compiling Android Java layer"
+JAVA_SRC="$ROOT/packaging/android/src"
+CLASSES_DIR="$STAGE/classes"
+mkdir -p "$CLASSES_DIR"
+mapfile -t JAVA_SOURCES < <(find "$JAVA_SRC" -type f -name '*.java' -print | sort)
+mapfile -t R_SOURCES < <(find "$GEN_DIR" -type f -name '*.java' -print | sort)
+if [ ${#JAVA_SOURCES[@]} -eq 0 ]; then
+    echo "build-android: no Java sources found under $JAVA_SRC" >&2
+    exit 1
+fi
+"$JAVAC" -source 8 -target 8 -Xlint:-options \
+    -bootclasspath "$PLATFORM_JAR" \
+    -classpath "$PLATFORM_JAR" \
+    -d "$CLASSES_DIR" \
+    "${JAVA_SOURCES[@]}" "${R_SOURCES[@]}"
+"$JAR" --create --file "$STAGE/classes.jar" -C "$CLASSES_DIR" .
+"$BUILD_TOOLS/d8" --lib "$PLATFORM_JAR" --min-api "$MIN_SDK" \
+    --output "$STAGE" "$STAGE/classes.jar"
+if [ ! -s "$STAGE/classes.dex" ]; then
+    echo "build-android: d8 did not produce classes.dex" >&2
+    exit 1
+fi
 
 # Add the native libraries uncompressed so zipalign can align them, and add
 # the bundled Debian guest assets (which are already compressed archives or

@@ -1051,10 +1051,13 @@ public class DarkyActivity extends NativeActivity {
             @Override
             public void run() {
                 try {
-                    new android.app.AlertDialog.Builder(DarkyActivity.this)
+                    int style = systemBarsLight
+                            ? R.style.DarkyDialogLight
+                            : R.style.DarkyDialogDark;
+                    new android.app.AlertDialog.Builder(DarkyActivity.this, style)
                             .setTitle(title == null || title.isEmpty() ? "Darky" : title)
                             .setMessage(message == null ? "" : message)
-                            .setPositiveButton("OK", null)
+                            .setPositiveButton(getString(R.string.dialog_ok), null)
                             .show();
                 } catch (RuntimeException ignored) {
                     // Activity is finishing or no UI thread window is available.
@@ -1576,6 +1579,20 @@ public class DarkyActivity extends NativeActivity {
             }
         }
 
+        private static int utf16CharsToTrailingCodePoints(CharSequence text, int utf16Count) {
+            int len = text.length();
+            if (utf16Count <= 0 || len == 0) {
+                return 0;
+            }
+            int start = Math.max(0, len - utf16Count);
+            // Avoid splitting a surrogate pair.
+            if (start > 0 && Character.isLowSurrogate(text.charAt(start))
+                    && Character.isHighSurrogate(text.charAt(start - 1))) {
+                start--;
+            }
+            return Character.codePointCount(text, start, len);
+        }
+
         private int trimComposingCodePoints(int count) {
             if (count <= 0 || composing.isEmpty()) {
                 return count;
@@ -1622,7 +1639,8 @@ public class DarkyActivity extends NativeActivity {
         public boolean deleteSurroundingText(int beforeLength, int afterLength) {
             if (beforeLength > 0 || afterLength > 0) {
                 int before = beforeLength > 0
-                        ? trimComposingCodePoints(beforeLength)
+                        ? trimComposingCodePoints(
+                                utf16CharsToTrailingCodePoints(composing, beforeLength))
                         : beforeLength;
                 if (before > 0 || afterLength > 0) {
                     activity.notifyImeDelete(before, afterLength);
@@ -1789,7 +1807,7 @@ public class DarkyActivity extends NativeActivity {
                 intent.setType("text/plain");
                 intent.putExtra(Intent.EXTRA_TEXT, text);
                 try {
-                    startActivity(Intent.createChooser(intent, "Share"));
+                    startActivity(Intent.createChooser(intent, getString(R.string.share)));
                 } catch (RuntimeException ignored) {
                     // No activity can handle the share intent.
                 }
@@ -1826,7 +1844,7 @@ public class DarkyActivity extends NativeActivity {
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 intent.setClipData(ClipData.newUri(getContentResolver(), name, uri));
                 try {
-                    startActivity(Intent.createChooser(intent, "Share"));
+                    startActivity(Intent.createChooser(intent, getString(R.string.share)));
                 } catch (RuntimeException ignored) {
                     // No activity can handle the share intent.
                 }
@@ -1929,7 +1947,10 @@ public class DarkyActivity extends NativeActivity {
         }
         final Uri uri = data.getData();
         try {
-            Toast.makeText(getApplicationContext(), "Importing file…", Toast.LENGTH_SHORT).show();
+            Toast.makeText(
+                    getApplicationContext(),
+                    getString(R.string.importing_file),
+                    Toast.LENGTH_SHORT).show();
         } catch (RuntimeException ignored) {
             // Toast can fail if the activity is already finishing.
         }

@@ -36,6 +36,7 @@ public final class AndroidLayerTests {
         run("internal nonce and notification intent", AndroidLayerTests::testNotificationNonceGuard);
         run("DocumentsProvider path safety", AndroidLayerTests::testDocumentsProviderPaths);
         run("DocumentsProvider symlink escape", AndroidLayerTests::testDocumentsProviderSymlinkEscape);
+        run("IME UTF-16 surrogate deletion", AndroidLayerTests::testUtf16TrailingCodePoints);
 
         System.out.println();
         System.out.println("Java tests: " + passed + " passed, " + failures.size() + " failed");
@@ -126,6 +127,30 @@ public final class AndroidLayerTests {
                 "two-byte code point exactly fills 255");
         String tight = sanitize(repeat("a", 254) + "س");
         check(tight.equals(repeat("a", 254)), "two-byte code point dropped when it would overflow");
+    }
+
+    private static int utf16TrailingCodePoints(String text, int utf16Count) throws Exception {
+        Class<?> connection = Class.forName("dev.darky.darky.DarkyActivity$DarkyInputConnection");
+        Method method = connection.getDeclaredMethod(
+                "utf16CharsToTrailingCodePoints", CharSequence.class, int.class);
+        method.setAccessible(true);
+        try {
+            return (Integer) method.invoke(null, text, utf16Count);
+        } catch (InvocationTargetException error) {
+            Throwable cause = error.getCause();
+            if (cause instanceof Exception) {
+                throw (Exception) cause;
+            }
+            throw error;
+        }
+    }
+
+    private static void testUtf16TrailingCodePoints() throws Exception {
+        String sample = "a\uD83D\uDE80b";
+        check(utf16TrailingCodePoints(sample, 1) == 1, "1 UTF-16 char deletes trailing b");
+        check(utf16TrailingCodePoints(sample, 3) == 2, "3 UTF-16 chars delete rocket + b");
+        check(utf16TrailingCodePoints(sample, 2) == 2,
+                "2 UTF-16 chars must not split the surrogate pair");
     }
 
     private static String repeat(String value, int count) {

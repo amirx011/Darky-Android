@@ -32,11 +32,29 @@ trap 'rm -rf "$BUILD_DIR"' EXIT
 mkdir -p "$BUILD_DIR/prod" "$BUILD_DIR/stub" "$BUILD_DIR/test"
 
 mapfile -t sources < <(find "$ROOT/packaging/android/src" -type f -name '*.java' | sort)
+mkdir -p "$BUILD_DIR/gen/dev/darky/darky"
+cat >"$BUILD_DIR/gen/dev/darky/darky/R.java" <<'JAVA'
+package dev.darky.darky;
+
+public final class R {
+    public static final class string {
+        public static final int app_name = 0x7f010001;
+        public static final int widget_open = 0x7f010002;
+        public static final int dialog_ok = 0x7f010003;
+        public static final int importing_file = 0x7f010004;
+        public static final int share = 0x7f010005;
+    }
+    public static final class style {
+        public static final int DarkyDialogDark = 0x7f020001;
+        public static final int DarkyDialogLight = 0x7f020002;
+    }
+}
+JAVA
 javac -source 8 -target 8 -Xlint:-options \
     -bootclasspath "$ANDROID_JAR_PATH" \
     -classpath "$ANDROID_JAR_PATH" \
     -d "$BUILD_DIR/prod" \
-    "${sources[@]}"
+    "${sources[@]}" "$BUILD_DIR/gen/dev/darky/darky/R.java"
 
 javac -source 8 -target 8 -Xlint:-options \
     -d "$BUILD_DIR/stub" \

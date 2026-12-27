@@ -203,7 +203,7 @@ class DarkyHelperTests(unittest.TestCase):
 
     def test_version_and_help_requests(self) -> None:
         self.assertEqual(
-            self.assertHelperSuccess(["version"], stdout=b"0.5.0\n"),
+            self.assertHelperSuccess(["version"], stdout=b"1.0.0\n"),
             expected_command(["version"]),
         )
         help_text = b"Usage: darky <command> [args...]\n"

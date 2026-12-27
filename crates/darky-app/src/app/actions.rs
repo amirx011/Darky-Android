@@ -274,6 +274,7 @@ impl App {
             .is_some_and(|tab| tab.terminal.bracketed_paste);
         if self.config.confirm_paste && is_unsafe_paste(&text, bracketed) {
             self.pending_paste = Some(text);
+            self.set_soft_keyboard(false);
             self.request_redraw();
             return;
         }

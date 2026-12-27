@@ -163,6 +163,46 @@ pub fn request_storage_access_settings() {
     request_storage_permission();
 }
 
+fn start_settings_intent(
+    env: &mut jni::Env<'_>,
+    activity: &JObject<'_>,
+    action_name: &str,
+    package_uri: Option<&str>,
+) -> jni::errors::Result<()> {
+    let action = env.new_string(action_name)?;
+    let intent_class = env.find_class(jni_str!("android/content/Intent"))?;
+    let intent = env.new_object(
+        &intent_class,
+        jni_sig!((java.lang.String) -> void),
+        &[JValue::Object(action.as_ref())],
+    )?;
+    if let Some(uri_text) = package_uri {
+        let uri_class = env.find_class(jni_str!("android/net/Uri"))?;
+        let package = env.new_string(uri_text)?;
+        let uri = env
+            .call_static_method(
+                &uri_class,
+                jni_str!("parse"),
+                jni_sig!((java.lang.String) -> android.net.Uri),
+                &[JValue::Object(package.as_ref())],
+            )?
+            .l()?;
+        env.call_method(
+            &intent,
+            jni_str!("setData"),
+            jni_sig!((android.net.Uri) -> android.content.Intent),
+            &[JValue::Object(uri.as_ref())],
+        )?;
+    }
+    env.call_method(
+        activity,
+        jni_str!("startActivity"),
+        jni_sig!((android.content.Intent) -> void),
+        &[JValue::Object(intent.as_ref())],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn request_storage_permission() {
     let app = APP.read().ok().and_then(|guard| guard.clone());
     let Some(app) = app else {
@@ -187,37 +227,38 @@ pub(crate) fn request_storage_permission() {
             if manager {
                 return Ok(());
             }
-            let uri_class = env.find_class(jni_str!("android/net/Uri"))?;
-            let package = env.new_string("package:dev.darky.darky")?;
-            let uri = env
-                .call_static_method(
-                    &uri_class,
-                    jni_str!("parse"),
-                    jni_sig!((java.lang.String) -> android.net.Uri),
-                    &[JValue::Object(package.as_ref())],
-                )?
-                .l()?;
-            let action =
-                env.new_string("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
-            let intent_class = env.find_class(jni_str!("android/content/Intent"))?;
-            let intent = env.new_object(
-                &intent_class,
-                jni_sig!((java.lang.String) -> void),
-                &[JValue::Object(action.as_ref())],
-            )?;
-            env.call_method(
-                &intent,
-                jni_str!("setData"),
-                jni_sig!((android.net.Uri) -> android.content.Intent),
-                &[JValue::Object(uri.as_ref())],
-            )?;
-            env.call_method(
-                activity,
-                jni_str!("startActivity"),
-                jni_sig!((android.content.Intent) -> void),
-                &[JValue::Object(intent.as_ref())],
-            )?;
-            Ok(())
+            // OEM ROMs vary in which settings screen exists. Try the
+            // app-scoped all-files page first, then the global page, then
+            // app details. Clear any pending JNI exception between attempts.
+            let attempts = [
+                (
+                    "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION",
+                    Some("package:dev.darky.darky"),
+                ),
+                ("android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION", None),
+                (
+                    "android.settings.APPLICATION_DETAILS_SETTINGS",
+                    Some("package:dev.darky.darky"),
+                ),
+            ];
+            let mut last_err = None;
+            for (action, data) in attempts {
+                match start_settings_intent(env, activity, action, data) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        if env.exception_check() {
+                            env.exception_clear();
+                        }
+                        env.exception_clear();
+                        last_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                Err(err)
+            } else {
+                Ok(())
+            }
         });
         if let Some(Err(err)) = result {
             log::warn!("could not request storage permission: {err:?}");

@@ -35,15 +35,39 @@ impl App {
     /// Reconcile the mobile keyboard flag with the IME state so that system
     /// Back (which hides the keyboard without notifying the app) keeps taps
     /// and the Kbd button in sync.
+    /// Reconcile the requested keyboard flag with a reported IME visibility.
+    /// A recent explicit request gets a short grace window because the OS
+    /// reports the old state asynchronously while the IME animates.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn apply_reported_keyboard_visibility(
+        &mut self,
+        visible: bool,
+        now: std::time::Instant,
+    ) {
+        if visible == self.ui.mobile_keyboard {
+            self.ui.ime_request_grace_until = None;
+        } else if self
+            .ui
+            .ime_request_grace_until
+            .is_none_or(|until| now >= until)
+        {
+            self.ui.mobile_keyboard = visible;
+            self.ui.ime_request_grace_until = None;
+            self.request_redraw();
+        }
+    }
+
     #[cfg(target_os = "android")]
     pub(crate) fn sync_keyboard_state(&mut self, bottom: f32) {
         let Some(base) = self.ime_base_bottom else {
             self.ime_base_bottom = Some(bottom);
             return;
         };
-        let visible = crate::android::ime_visible_reported()
-            .unwrap_or(bottom > base + 64.0 * self.ui_scale());
-        if self.ui.mobile_keyboard != visible {
+        let reported = crate::android::ime_visible_reported();
+        let visible = reported.unwrap_or(bottom > base + 64.0 * self.ui_scale());
+        if let Some(visible) = reported {
+            self.apply_reported_keyboard_visibility(visible, std::time::Instant::now());
+        } else if self.ui.mobile_keyboard != visible {
             self.ui.mobile_keyboard = visible;
             self.request_redraw();
         }
@@ -207,15 +231,7 @@ impl App {
             .zip(rep_titles.iter())
             .filter_map(|(&index, title)| {
                 let tab = self.tabs.get(index)?;
-                Some(TabInfo {
-                    title: title.as_str(),
-                    cwd: tab.cwd.as_str(),
-                    tab_color: tab.tab_color,
-                    read_only: tab.read_only,
-                    has_bell_badge: tab.has_bell_badge,
-                    has_unread_activity: tab.has_unread_activity,
-                    silence_alert: tab.monitor_silence_secs.is_some() && tab.silence_notified,
-                })
+                Some(build_tab_info(title.as_str(), tab, &self.tabs))
             })
             .collect();
         let theme_ref = resolve_theme(
@@ -470,5 +486,50 @@ impl App {
             self.config.background_blur,
         );
         gpu.queue.present(frame);
+    }
+}
+
+
+/// Build the tab-strip view model for a representative pane, aggregating
+/// alert badges across every split pane in the same tab group.
+pub(crate) fn build_tab_info<'a>(title: &'a str, tab: &'a Tab, tabs: &[Tab]) -> TabInfo<'a> {
+    let group_panes = tabs.iter().filter(|other| other.group == tab.group);
+    let mut has_bell_badge = false;
+    let mut has_unread_activity = false;
+    let mut silence_alert = false;
+    for other in group_panes {
+        has_bell_badge |= other.has_bell_badge;
+        has_unread_activity |= other.has_unread_activity;
+        silence_alert |= other.monitor_silence_secs.is_some() && other.silence_notified;
+    }
+    TabInfo {
+        title,
+        cwd: tab.cwd.as_str(),
+        tab_color: tab.tab_color,
+        read_only: tab.read_only,
+        has_bell_badge,
+        has_unread_activity,
+        silence_alert,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_pane_bell_badge_aggregates_to_representative_tab() {
+        let representative = crate::test_tab(1, 7);
+        let mut other_pane = crate::test_tab(2, 7);
+        other_pane.has_bell_badge = true;
+        other_pane.has_unread_activity = true;
+        other_pane.monitor_silence_secs = Some(60);
+        other_pane.silence_notified = true;
+        let tabs = vec![representative, other_pane];
+
+        let info = build_tab_info("tab", &tabs[0], &tabs);
+        assert!(info.has_bell_badge);
+        assert!(info.has_unread_activity);
+        assert!(info.silence_alert);
     }
 }

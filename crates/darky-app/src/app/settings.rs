@@ -1,5 +1,19 @@
 use crate::*;
 
+/// Write XON to the specific pane whose flow-control banner was tapped.
+pub(crate) fn resume_flow_on_pane(
+    tabs: &mut [Tab],
+    tab_id: usize,
+    mut write: impl FnMut(u32, &[u8]),
+) {
+    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.flow_paused = false;
+        if let Some(pty_id) = tab.pty {
+            write(pty_id, b"\x11");
+        }
+    }
+}
+
 impl App {
     pub(crate) fn toggle_block_selection(&mut self) {
         self.selection_block = !self.selection_block;
@@ -668,10 +682,15 @@ impl App {
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
                 self.ui.settings_notice = None;
+                self.ui.shell_notice = None;
+                self.ui.android_reset_confirm = false;
+                self.ui.android_restore_confirm = false;
+                self.ui.drag_slider = None;
                 self.ui.settings_scroll = 0.0;
                 self.ui.dropdown_scroll = 0;
                 self.apply_config();
                 self.schedule_save();
+                self.request_redraw();
             }
             HitAction::CopySelection => self.copy_selection(),
             HitAction::PasteClipboard => self.paste_into_terminal(),
@@ -693,14 +712,11 @@ impl App {
                 self.request_redraw();
             }
             HitAction::ZoomToggle => self.toggle_pane_zoom(),
-            HitAction::FlowResume => {
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    tab.flow_paused = false;
-                    let pty_id = tab.pty;
-                    if let Some(id) = pty_id {
-                        let _ = self.pty.write_bytes(id, b"\x11");
-                    }
-                }
+            HitAction::FlowResume(tab_id) => {
+                let pty = Arc::clone(&self.pty);
+                resume_flow_on_pane(&mut self.tabs, tab_id, |id, data| {
+                    let _ = pty.write_bytes(id, data);
+                });
                 self.request_redraw();
             }
             HitAction::PaletteCommand(id) => self.execute_palette(&id),
@@ -763,5 +779,36 @@ impl App {
             HitAction::SelectionOutputBlock => self.select_output_block_for_selection(),
             HitAction::SelectionShare => self.share_selection(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_resume_writes_xon_to_inactive_split_pane_only() {
+        let mut focused = crate::test_tab(1, 1);
+        focused.pty = Some(10);
+        focused.flow_paused = true;
+        let mut inactive = crate::test_tab(2, 1);
+        inactive.pty = Some(20);
+        inactive.flow_paused = true;
+        let mut tabs = vec![focused, inactive];
+
+        let inactive_pane_id = tabs[1].id;
+        let action = HitAction::FlowResume(inactive_pane_id);
+        let tab_id = match action {
+            HitAction::FlowResume(tab_id) => tab_id,
+            other => panic!("unexpected action: {other:?}"),
+        };
+        let mut writes = Vec::new();
+        resume_flow_on_pane(&mut tabs, tab_id, |pty_id, bytes| {
+            writes.push((pty_id, bytes.to_vec()));
+        });
+
+        assert_eq!(writes, vec![(20, vec![0x11])]);
+        assert!(tabs[0].flow_paused, "focused pane must remain paused");
+        assert!(!tabs[1].flow_paused, "inactive pane must resume");
     }
 }

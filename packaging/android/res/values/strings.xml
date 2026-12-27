@@ -2,4 +2,7 @@
 <resources>
     <string name="app_name">Darky</string>
     <string name="widget_open">Open terminal</string>
+    <string name="dialog_ok">OK</string>
+    <string name="importing_file">Importing file…</string>
+    <string name="share">Share</string>
 </resources>

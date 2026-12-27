@@ -13,6 +13,10 @@ impl<'a> FrameBuilder<'a> {
             || self.overlays.clipboard_read_confirm
             || self.overlays.zmodem_confirm.is_some()
             || self.overlays.palette.is_some()
+            || self.overlays.list.is_some()
+            || self.overlays.hints.is_some()
+            || self.overlays.search.is_some()
+            || self.ui.tab_list_open
         {
             return;
         }
@@ -170,7 +174,8 @@ impl<'a> FrameBuilder<'a> {
         let sel_top = oy + start.0 as f32 * ch;
         let sel_bottom = oy + (end.0 as f32 + 1.0) * ch;
         let above = sel_top - tb_h - 12.0 * s;
-        let below = sel_bottom + 14.0 * s;
+        let handle_clearance = stem + radius + 12.0 * s;
+        let below = sel_bottom + handle_clearance;
         let ty = if above >= min_y {
             above.min(max_y).max(min_y)
         } else if below <= max_y {
@@ -315,11 +320,11 @@ impl<'a> FrameBuilder<'a> {
                 return;
             };
             let msg = self.msg();
-            let mut labels = vec![
-                (msg.hint_open, HitAction::HintOpen(index), true),
-                (msg.copy_action, HitAction::HintCopy(index), false),
-                (msg.paste_action, HitAction::HintPaste(index), false),
-                (msg.close, HitAction::HintClose, false),
+            let mut labels: Vec<(String, HitAction, bool)> = vec![
+                (msg.hint_open.to_string(), HitAction::HintOpen(index), true),
+                (msg.copy_action.to_string(), HitAction::HintCopy(index), false),
+                (msg.paste_action.to_string(), HitAction::HintPaste(index), false),
+                (msg.close.to_string(), HitAction::HintClose, false),
             ];
             if self.layout.rtl {
                 labels.reverse();
@@ -329,14 +334,63 @@ impl<'a> FrameBuilder<'a> {
             let gap = 4.0 * s;
             let btn_h = 30.0 * s;
             let container_pad = 4.0 * s;
-            let widths: Vec<f32> = labels
+            let max_row_w = (clip.w - 12.0 * s).max(120.0 * s) - 2.0 * container_pad;
+            let shown_labels: Vec<String> = labels
                 .iter()
-                .map(|(label, _, _)| self.measure_w(label, FontFamily::Ui, font) + 2.0 * pad_x)
+                .map(|(label, _, _)| {
+                    let natural = self.measure_w(label, FontFamily::Ui, font) + 2.0 * pad_x;
+                    if natural > max_row_w {
+                        self.elide(
+                            label,
+                            FontFamily::Ui,
+                            font,
+                            (max_row_w - 2.0 * pad_x).max(10.0),
+                        )
+                    } else {
+                        label.clone()
+                    }
+                })
                 .collect();
-            let tb_w = widths.iter().sum::<f32>()
-                + gap * (labels.len().saturating_sub(1)) as f32
+            let widths: Vec<f32> = shown_labels
+                .iter()
+                .map(|label| {
+                    (self.measure_w(label, FontFamily::Ui, font) + 2.0 * pad_x)
+                        .min(max_row_w)
+                        .max(1.0)
+                })
+                .collect();
+            let mut rows: Vec<Vec<usize>> = Vec::new();
+            let mut row: Vec<usize> = Vec::new();
+            let mut row_w = 0.0;
+            for (i, width) in widths.iter().copied().enumerate() {
+                let next_w = if row.is_empty() {
+                    width
+                } else {
+                    row_w + gap + width
+                };
+                if !row.is_empty() && next_w > max_row_w {
+                    rows.push(std::mem::take(&mut row));
+                    row_w = width;
+                } else {
+                    row_w = next_w;
+                }
+                row.push(i);
+            }
+            if !row.is_empty() {
+                rows.push(row);
+            }
+            let row_widths: Vec<f32> = rows
+                .iter()
+                .map(|row| {
+                    row.iter().map(|&i| widths[i]).sum::<f32>()
+                        + gap * row.len().saturating_sub(1) as f32
+                })
+                .collect();
+            let tb_w = row_widths.iter().copied().fold(0.0_f32, f32::max) + 2.0 * container_pad;
+            let row_count = rows.len().max(1);
+            let tb_h = btn_h * row_count as f32
+                + gap * row_count.saturating_sub(1) as f32
                 + 2.0 * container_pad;
-            let tb_h = btn_h + 2.0 * container_pad;
             let cx = grid.origin_x + (badge.col as f32 + 0.5) * grid.cell_w;
             let cy = grid.origin_y + badge.row as f32 * grid.cell_h;
             let tx = (cx - tb_w * 0.5).clamp(
@@ -359,36 +413,44 @@ impl<'a> FrameBuilder<'a> {
                 1.0 * s,
                 self.colors.control_border,
             );
-            let mut bx = tx + container_pad;
-            for (i, (label, action, emphasized)) in labels.into_iter().enumerate() {
-                let rect = Rect::new(bx, ty + container_pad, widths[i], btn_h);
-                let hovered = self.hovered(&rect);
-                let fill = if emphasized {
-                    col(c.accent, if hovered { 0.30 } else { 0.20 })
-                } else if hovered {
-                    c.control_bg_hover
-                } else {
-                    c.control_bg
-                };
-                self.rounded(rect.x, rect.y, rect.w, rect.h, 8.0 * s, fill);
-                let tw = self.measure_w(label, FontFamily::Ui, font);
-                let line_h = font * 1.35;
-                self.text(
-                    rect.x + (rect.w - tw) * 0.5,
-                    rect.y + (rect.h - line_h) * 0.5,
-                    font,
-                    if emphasized {
-                        col(c.accent, 1.0)
+            let inner_w = tb_w - 2.0 * container_pad;
+            let mut by = ty + container_pad;
+            for (row_index, row) in rows.iter().enumerate() {
+                let mut bx = tx + container_pad + (inner_w - row_widths[row_index]).max(0.0) * 0.5;
+                for &i in row {
+                    let (_, action, emphasized) = &labels[i];
+                    let label = shown_labels[i].as_str();
+                    let emphasized = *emphasized;
+                    let rect = Rect::new(bx, by, widths[i], btn_h);
+                    let hovered = self.hovered(&rect);
+                    let fill = if emphasized {
+                        col(c.accent, if hovered { 0.30 } else { 0.20 })
+                    } else if hovered {
+                        c.control_bg_hover
                     } else {
-                        col(c.fg, 0.95)
-                    },
-                    FontFamily::Ui,
-                    label,
-                    emphasized,
-                    None,
-                );
-                self.register(rect, action, None);
-                bx += widths[i] + gap;
+                        c.control_bg
+                    };
+                    self.rounded(rect.x, rect.y, rect.w, rect.h, 8.0 * s, fill);
+                    let tw = self.measure_w(label, FontFamily::Ui, font);
+                    let line_h = font * 1.35;
+                    self.text(
+                        rect.x + (rect.w - tw).max(0.0) * 0.5,
+                        rect.y + (rect.h - line_h) * 0.5,
+                        font,
+                        if emphasized {
+                            col(c.accent, 1.0)
+                        } else {
+                            col(c.fg, 0.95)
+                        },
+                        FontFamily::Ui,
+                        label,
+                        emphasized,
+                        Some((rect.x, rect.y, rect.right(), rect.bottom())),
+                    );
+                    self.register(rect, action.clone(), None);
+                    bx += widths[i] + gap;
+                }
+                by += btn_h + gap;
             }
         }
     }
@@ -409,6 +471,83 @@ impl<'a> FrameBuilder<'a> {
             (term.w - margin * 2.0).max(1.0),
             (term.h - margin * 2.0).max(1.0),
         )
+    }
+
+    /// Draw an overlay text input, appending the IME preedit and a visible
+    /// caret. The tail is kept in view so long queries stay readable.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_input_tail(
+        &mut self,
+        rect: Rect,
+        query: &str,
+        placeholder: &str,
+        preedit: &str,
+        font: f32,
+        text_color: [f32; 4],
+        placeholder_color: [f32; 4],
+        family: FontFamily,
+        align: Align,
+        clip: Option<(f32, f32, f32, f32)>,
+    ) {
+        let max_w = rect.w.max(0.0);
+        let line_h = font * 1.35;
+        let y = rect.y + (rect.h - line_h) * 0.5;
+        if query.is_empty() && preedit.is_empty() {
+            let shown = fit_input_tail(placeholder, max_w, |candidate| {
+                self.measure_w(candidate, family, font)
+            });
+            let w = self.measure_w(&shown, family, font);
+            let x = match align {
+                Align::Start => rect.x,
+                Align::Center => rect.x + (rect.w - w) * 0.5,
+                Align::End => rect.right() - w,
+            };
+            self.text(
+                x,
+                y,
+                font,
+                placeholder_color,
+                family,
+                &shown,
+                false,
+                clip,
+            );
+            return;
+        }
+        let full = format!("{query}{preedit}|");
+        let (ellipsis, start) = input_tail_start(&full, max_w, |candidate| {
+            self.measure_w(candidate, family, font)
+        });
+        let accent = col(self.colors.accent, 1.0);
+        let query_end = query.len();
+        let preedit_end = query_end + preedit.len();
+        let caret_end = full.len();
+        let mut spans: Vec<TextSpan> = Vec::new();
+        let mut shown = String::new();
+        if ellipsis {
+            spans.push(TextSpan::new("…", text_color));
+            shown.push('…');
+        }
+        for (seg_start, seg_end, color) in [
+            (0usize, query_end, text_color),
+            (query_end, preedit_end, accent),
+            (preedit_end, caret_end, accent),
+        ] {
+            let a = seg_start.max(start);
+            let b = seg_end.min(caret_end);
+            if a < b {
+                let part = &full[a..b];
+                spans.push(TextSpan::new(part, color));
+                shown.push_str(part);
+            }
+        }
+        let w = self.measure_w(&shown, family, font);
+        let x = match align {
+            Align::Start => rect.x,
+            Align::Center => rect.x + (rect.w - w) * 0.5,
+            Align::End => rect.right() - w,
+        };
+        self.text_spans(x, y, font, family, spans, clip);
     }
 
     pub(crate) fn draw_list_overlay(&mut self) {
@@ -473,22 +612,16 @@ impl<'a> FrameBuilder<'a> {
             align,
             clip,
         );
-        let shown = if query.is_empty() {
-            placeholder.as_str()
-        } else {
-            query.as_str()
-        };
-        self.text_aligned(
+        let preedit = self.ui.preedit.clone();
+        self.draw_input_tail(
             Rect::new(x + pad, y + 34.0 * s, w - 2.0 * pad, font * 1.35),
-            shown,
+            &query,
+            &placeholder,
+            &preedit,
             font,
-            if query.is_empty() {
-                self.colors.muted
-            } else {
-                col(self.colors.fg, 0.98)
-            },
+            col(self.colors.fg, 0.98),
+            self.colors.muted,
             FontFamily::Ui,
-            false,
             align,
             clip,
         );
@@ -683,16 +816,7 @@ impl<'a> FrameBuilder<'a> {
         let small = font * 0.88;
         let text_color = col(self.colors.fg, 0.96);
         let msg = self.msg();
-        let shown = if query.is_empty() {
-            msg.search_placeholder.to_string()
-        } else {
-            query.clone()
-        };
-        let color = if query.is_empty() {
-            self.colors.muted
-        } else {
-            text_color
-        };
+        let preedit = self.ui.preedit.clone();
 
         // Reserve the trailing edge (right in LTR, left in RTL) for the
         // toggles and match counter so the query never draws underneath them.
@@ -753,13 +877,15 @@ impl<'a> FrameBuilder<'a> {
         };
         let input_left = input_left.min(input_right);
         let input_clip = Some((input_left, y, input_right.max(input_left), y + h));
-        self.text_aligned(
+        self.draw_input_tail(
             Rect::new(input_left, y, (input_right - input_left).max(1.0), h),
-            &shown,
+            &query,
+            msg.search_placeholder,
+            &preedit,
             font,
-            color,
+            text_color,
+            self.colors.muted,
             FontFamily::Ui,
-            false,
             if rtl { Align::End } else { Align::Start },
             input_clip,
         );
@@ -863,15 +989,12 @@ impl<'a> FrameBuilder<'a> {
         let pad = 16.0 * s;
         let font = 14.0 * s;
         let msg = self.msg();
-        let shown = if query.is_empty() {
-            if rename {
-                msg.rename_tab_placeholder.to_string()
-            } else {
-                msg.palette_placeholder.to_string()
-            }
+        let placeholder = if rename {
+            msg.rename_tab_placeholder
         } else {
-            query.clone()
+            msg.palette_placeholder
         };
+        let preedit = self.ui.preedit.clone();
         let clip = Some((x + pad, y, x + w - pad, y + h));
         let palette_close = Rect::new(
             if rtl {
@@ -894,17 +1017,20 @@ impl<'a> FrameBuilder<'a> {
             palette_close.x - 8.0 * s
         };
         let query_clip = Some((query_left, y, query_right.max(query_left), y + h));
-        self.text_aligned(
-            Rect::new(query_left, y + 10.0 * s, (query_right - query_left).max(1.0), font * 1.35),
-            &shown,
+        self.draw_input_tail(
+            Rect::new(
+                query_left,
+                y + 10.0 * s,
+                (query_right - query_left).max(1.0),
+                font * 1.35,
+            ),
+            &query,
+            placeholder,
+            &preedit,
             font,
-            if query.is_empty() {
-                self.colors.muted
-            } else {
-                col(self.colors.fg, 0.98)
-            },
+            col(self.colors.fg, 0.98),
+            self.colors.muted,
             FontFamily::Ui,
-            false,
             align,
             query_clip,
         );
@@ -1078,9 +1204,10 @@ impl<'a> FrameBuilder<'a> {
         let full = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
         self.quad(full.x, full.y, full.w, full.h, [0.0, 0.0, 0.0, 0.45]);
         self.register(full, HitAction::Noop, None);
+        let safe = self.modal_safe_rect();
         let margin = 14.0 * s;
         let w = (430.0 * s)
-            .min((full.w - 2.0 * margin).max(120.0 * s))
+            .min((safe.w - 2.0 * margin).max(120.0 * s))
             .max(1.0);
         let pad = 18.0 * s;
         let content_w = (w - 2.0 * pad).max(1.0);
@@ -1102,13 +1229,13 @@ impl<'a> FrameBuilder<'a> {
         let btn_gap = 10.0 * s;
         let btn_row_gap = 14.0 * s;
         let content_h = title_h + 10.0 * s + body_h;
-        let max_h = (full.h - 16.0 * s).max(1.0);
+        let max_h = (safe.h - 16.0 * s).max(1.0);
         let min_h = (pad * 2.0 + title_line_h + 10.0 * s + btn_row_gap + btn_h).min(max_h);
         let h = (pad + content_h + btn_row_gap + btn_h + pad)
             .min(max_h)
             .max(min_h);
-        let x = (full.w - w).max(0.0) * 0.5;
-        let y = (full.h - h).max(0.0) * 0.5;
+        let x = safe.x + ((safe.w - w).max(0.0) * 0.5);
+        let y = safe.y + ((safe.h - h).max(0.0) * 0.5);
         self.bordered(
             x,
             y,

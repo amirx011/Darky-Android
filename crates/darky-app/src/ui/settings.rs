@@ -585,7 +585,8 @@ impl<'a> FrameBuilder<'a> {
                 bar_w * 0.5,
                 col(self.colors.fg, 0.08),
             );
-            let thumb_h = (bar_h * (body.h / content_h)).clamp(24.0 * s, bar_h);
+            let min_thumb = (24.0 * s).min(bar_h);
+            let thumb_h = (bar_h * (body.h / content_h.max(1.0))).clamp(min_thumb, bar_h);
             let thumb_y = bar_y + (bar_h - thumb_h) * (self.ui.settings_scroll / max_scroll);
             self.rounded(
                 bar_x,
@@ -1788,8 +1789,9 @@ impl<'a> FrameBuilder<'a> {
         self.quad(full.x, full.y, full.w, full.h, [0.0, 0.0, 0.0, 0.72]);
         self.register(full, HitAction::Noop, None);
 
+        let safe = self.modal_safe_rect();
         let pad = 20.0 * s;
-        let card_w = (430.0 * s).min((full.w - 24.0 * s).max(180.0));
+        let card_w = (430.0 * s).min((safe.w - 24.0 * s).max(180.0));
         let content_w = (card_w - 2.0 * pad).max(60.0);
         let body_size = 11.0 * s;
         let line_h = body_size * 1.4;
@@ -1812,14 +1814,14 @@ impl<'a> FrameBuilder<'a> {
         let text_h = line_h * (error_lines.len().max(hint_lines.len()) as f32);
         let bar_h = 12.0 * s;
         let btn_h = 34.0 * s;
-        let max_card_h = (full.h - 24.0 * s).max(1.0);
+        let max_card_h = (safe.h - 24.0 * s).max(1.0);
         let card_h = (pad + 24.0 * s + line_h + 10.0 * s + text_h + 16.0 * s
             + if failed { btn_h + 12.0 * s } else { bar_h }
             + pad)
             .min(max_card_h);
         let card = Rect::new(
-            full.center_x() - card_w * 0.5,
-            full.center_y() - card_h * 0.5,
+            safe.x + (safe.w - card_w).max(0.0) * 0.5,
+            safe.y + (safe.h - card_h).max(0.0) * 0.5,
             card_w,
             card_h,
         );
@@ -1886,14 +1888,14 @@ impl<'a> FrameBuilder<'a> {
         }
         if failed {
             let button_y = card.bottom() - pad - btn_h;
-            let error_clip = Some((
+            let error_clip = (
                 card.x + 4.0 * s,
                 y,
                 card.right() - 4.0 * s,
                 (button_y - 8.0 * s).max(y),
-            ));
+            );
             for line in &error_lines {
-                if y + line_h > error_clip.unwrap().3 + 0.5 {
+                if y + line_h > error_clip.3 + 0.5 {
                     break;
                 }
                 self.text_aligned(
@@ -1904,7 +1906,7 @@ impl<'a> FrameBuilder<'a> {
                     FontFamily::Ui,
                     false,
                     align,
-                    error_clip,
+                    Some(error_clip),
                 );
                 y += line_h;
             }
@@ -1938,14 +1940,14 @@ impl<'a> FrameBuilder<'a> {
             }
         } else {
             let bar_y = card.bottom() - pad - bar_h;
-            let hint_clip = Some((
+            let hint_clip = (
                 card.x + 4.0 * s,
                 y,
                 card.right() - 4.0 * s,
                 (bar_y - 8.0 * s).max(y),
-            ));
+            );
             for line in &hint_lines {
-                if y + line_h > hint_clip.unwrap().3 + 0.5 {
+                if y + line_h > hint_clip.3 + 0.5 {
                     break;
                 }
                 self.text_aligned(
@@ -1956,7 +1958,7 @@ impl<'a> FrameBuilder<'a> {
                     FontFamily::Ui,
                     false,
                     align,
-                    hint_clip,
+                    Some(hint_clip),
                 );
                 y += line_h;
             }
@@ -1993,8 +1995,9 @@ impl<'a> FrameBuilder<'a> {
         self.quad(full.x, full.y, full.w, full.h, [0.0, 0.0, 0.0, 0.46]);
         self.register(full, HitAction::Noop, None);
 
+        let safe = self.modal_safe_rect();
         let pad = 18.0 * s;
-        let card_w = (440.0 * s).min((full.w - 24.0 * s).max(180.0));
+        let card_w = (440.0 * s).min((safe.w - 24.0 * s).max(180.0));
         let content_w = (card_w - 2.0 * pad).max(60.0);
         let title_size = 15.0 * s;
         let body_size = 11.0 * s;
@@ -2013,10 +2016,10 @@ impl<'a> FrameBuilder<'a> {
             content_h += lines.len() as f32 * line_h + paragraph_gap;
         }
         let buttons_h = btn_h * 2.0 + btn_gap;
-        let card_h = (pad + content_h + buttons_h + pad).min(full.h - 16.0 * s);
+        let card_h = (pad + content_h + buttons_h + pad).min((safe.h - 16.0 * s).max(1.0));
         let card = Rect::new(
-            full.center_x() - card_w * 0.5,
-            full.center_y() - card_h * 0.5,
+            safe.x + (safe.w - card_w).max(0.0) * 0.5,
+            safe.y + (safe.h - card_h).max(0.0) * 0.5,
             card_w,
             card_h,
         );
@@ -2177,7 +2180,11 @@ impl<'a> FrameBuilder<'a> {
         let track_h = 4.0 * s;
         let track = Rect::new(inner_x, track_y, inner_w, track_h);
         let (min, max) = kind.range();
-        let t = ((value - min) / (max - min)).clamp(0.0, 1.0);
+        let t = if value.is_finite() && max > min {
+            ((value - min) / (max - min)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let full_track = Rect::new(inner_x, track_y - 8.0 * s, inner_w, 20.0 * s);
         self.rounded(
             track.x,
@@ -2197,10 +2204,9 @@ impl<'a> FrameBuilder<'a> {
             col(self.colors.accent, 0.95),
         );
         let knob_size = 12.0 * s;
-        let knob_x = (track.x + track.w * t - knob_size * 0.5).clamp(
-            track.x - knob_size * 0.5 + 2.0 * s,
-            track.right() - knob_size * 0.5 - 2.0 * s,
-        );
+        let knob_min = track.x - knob_size * 0.5 + 2.0 * s;
+        let knob_max = (track.right() - knob_size * 0.5 - 2.0 * s).max(knob_min);
+        let knob_x = (track.x + track.w * t - knob_size * 0.5).clamp(knob_min, knob_max);
         let knob_y = track.center_y() - knob_size * 0.5;
         self.rounded(
             knob_x,

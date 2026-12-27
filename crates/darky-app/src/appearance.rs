@@ -189,6 +189,13 @@ impl SystemAppearance {
         Self { rx }
     }
 
+    /// Inert watcher for unit tests that never spawns a polling thread.
+    #[cfg(test)]
+    pub(crate) fn inert() -> Self {
+        let (_tx, rx) = mpsc::channel();
+        Self { rx }
+    }
+
     /// Drain pending notifications and return the newest preference.
     pub fn poll(&mut self) -> Option<Option<bool>> {
         let mut latest = None;

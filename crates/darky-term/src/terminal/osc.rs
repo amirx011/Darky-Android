@@ -182,7 +182,7 @@ impl Terminal {
                 // extra `;aid=...` parameters after the exit code).
                 let mut parts = rest.split(';');
                 let marker = parts.next().and_then(|p| p.chars().next()).unwrap_or(' ');
-                if matches!(marker, 'A' | 'B' | 'C' | 'D') {
+                if matches!(marker, 'A'..='D') {
                     let y = self.cursor_position().1;
                     let absolute = self.scrolled_lines + y as u64;
                     let oldest = self

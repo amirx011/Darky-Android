@@ -267,6 +267,51 @@ struct Tab {
     zmodem_tail: Vec<u8>,
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct NoopEventLoopProxy;
+
+#[cfg(test)]
+impl winit::event_loop::EventLoopProxyProvider for NoopEventLoopProxy {
+    fn wake_up(&self) {}
+}
+
+#[cfg(test)]
+fn test_event_proxy() -> EventLoopProxy {
+    EventLoopProxy::new(Arc::new(NoopEventLoopProxy))
+}
+
+#[cfg(test)]
+pub(crate) fn test_tab(id: usize, group: usize) -> Tab {
+    Tab {
+        id,
+        group,
+        terminal: Terminal::new(40, 10, 100),
+        pty: None,
+        exited: false,
+        title: format!("tab-{id}"),
+        cwd: "/tmp".to_string(),
+        selection: None,
+        pty_size: (40, 10, 0, 0),
+        pending_resize: None,
+        profile_name: String::new(),
+        bell_mode: BellMode::default(),
+        monitor_activity: false,
+        monitor_silence_secs: None,
+        monitor_finish: false,
+        last_output_at: Instant::now(),
+        silence_notified: false,
+        has_unread_activity: false,
+        has_bell_badge: false,
+        read_only: false,
+        custom_title: None,
+        tab_color: None,
+        flow_paused: false,
+        seen_shell_marks: 0,
+        zmodem_tail: Vec::new(),
+    }
+}
+
 
 
 
@@ -632,18 +677,8 @@ impl App {
         let system_light = appearance::detect_system_light();
         let appearance = appearance::SystemAppearance::start(Duration::from_millis(1500));
         let lang = detect_lang();
-        let now = Instant::now();
-        let config_stamp = config_stamp();
-
-        let save_dirty = false;
-
         let keybar = load_keybar_layout();
         let window_icon_sources = icons::WindowIconSources::load();
-        let ui = UiState {
-            window_icons: window_icon_sources.availability(),
-            ..Default::default()
-        };
-
         let mut logos = Vec::new();
         if let Some(img) = logo_image(
             icons::LOGO_SMALL_ID,
@@ -655,11 +690,50 @@ impl App {
             resolve_theme(&presets, &config.theme, &config.mode, system_light)
                 .map(|theme| (theme_rgb(&theme.foreground), theme_rgb(&theme.background)));
         let (icon_fg, icon_bg) = window_icon_palette.unwrap_or(([230, 230, 230], [13, 14, 18]));
-        let window_icon_generation = 1;
-        logos.extend(window_icon_sources.images(icon_fg, icon_bg, window_icon_generation));
+        logos.extend(window_icon_sources.images(icon_fg, icon_bg, 1));
+        let profiles = load_profiles();
         #[cfg(target_os = "android")]
         crate::android::set_event_proxy(proxy.clone());
+        Self::assemble(
+            proxy,
+            presets,
+            config,
+            system_light,
+            appearance,
+            lang,
+            keybar,
+            window_icon_sources,
+            window_icon_palette,
+            logos,
+            profiles,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        proxy: EventLoopProxy,
+        presets: PresetFile,
+        config: Config,
+        system_light: Option<bool>,
+        appearance: appearance::SystemAppearance,
+        lang: Lang,
+        keybar: KeybarLayout,
+        window_icon_sources: icons::WindowIconSources,
+        window_icon_palette: Option<([u8; 3], [u8; 3])>,
+        logos: Vec<Image>,
+        profiles: Vec<Profile>,
+    ) -> Self {
+        let now = Instant::now();
+        let config_stamp = config_stamp();
+        let save_dirty = false;
+        let ui = UiState {
+            window_icons: window_icon_sources.availability(),
+            ..Default::default()
+        };
+        #[cfg(not(test))]
+        let clipboard = Clipboard::new().ok();
+        #[cfg(test)]
+        let clipboard = None;
         Self {
             proxy,
             presets,
@@ -685,8 +759,8 @@ impl App {
             logos,
             window_icon_sources,
             window_icon_palette,
-            window_icon_generation,
-            clipboard: Clipboard::new().ok(),
+            window_icon_generation: 1,
+            clipboard,
             virtual_primary: String::new(),
             cut_buffers: std::array::from_fn(|_| String::new()),
             mime_clipboard: BTreeMap::new(),
@@ -761,7 +835,7 @@ impl App {
             background: None,
             background_path: String::new(),
             background_generation: 0,
-            profiles: load_profiles(),
+            profiles,
             broadcast: BroadcastMode::Off,
             zoomed_groups: HashSet::new(),
             selection_block: false,
@@ -783,6 +857,28 @@ impl App {
             zmodem_pick: None,
             last_pointer_icon: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        let presets = presets();
+        let config = Config::defaults(&presets);
+        let window_icon_palette =
+            resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .map(|theme| (theme_rgb(&theme.foreground), theme_rgb(&theme.background)));
+        Self::assemble(
+            test_event_proxy(),
+            presets,
+            config,
+            Some(false),
+            appearance::SystemAppearance::inert(),
+            Lang::En,
+            KeybarLayout::default_layout(),
+            icons::WindowIconSources::default(),
+            window_icon_palette,
+            Vec::new(),
+            Vec::new(),
+        )
     }
 
 

@@ -120,7 +120,9 @@ pub(crate) fn titlebar_logo_rect(
     scale: f32,
     rtl: bool,
 ) -> Rect {
-    let logo_sz = (title_h - 6.0 * scale).clamp(22.0 * scale, 30.0 * scale);
+    let min_logo = (22.0 * scale).max(0.0);
+    let max_logo = (30.0 * scale).max(min_logo);
+    let logo_sz = (title_h - 6.0 * scale).clamp(min_logo, max_logo);
     let x = content_x
         + if rtl {
             content_w - margin - logo_sz
@@ -499,7 +501,7 @@ pub enum HitAction {
     MobileKey(MobileKey),
     BroadcastToggle,
     ZoomToggle,
-    FlowResume,
+    FlowResume(usize),
     #[allow(dead_code)]
     PaletteCommand(String),
     HintPick(usize),
@@ -632,6 +634,9 @@ pub struct UiState {
     pub keybar_rect: Option<Rect>,
     /// Whether the Android soft keyboard is currently requested.
     pub mobile_keyboard: bool,
+    /// Short grace window after an explicit keyboard request, so asynchronous
+    /// IME state reports do not immediately flip `mobile_keyboard` back.
+    pub ime_request_grace_until: Option<std::time::Instant>,
     /// Whether the current surface actually supports transparency.
     pub transparent: bool,
     /// Short-lived status message: `(text, is_error)`.

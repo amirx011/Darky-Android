@@ -168,7 +168,11 @@ impl<'a> FrameBuilder<'a> {
         let (theme_sel_bg, theme_sel_fg) = selection_colors(self.theme);
         let sel_bg = term.selection_bg.unwrap_or(theme_sel_bg);
         let sel_fg = term.selection_fg.unwrap_or(theme_sel_fg);
-        let font_generation = self.renderer.shaping_font_generation();
+        let font_generation = self
+            .renderer
+            .as_deref_mut()
+            .map(|renderer| renderer.shaping_font_generation())
+            .unwrap_or(0);
         let base_style_generation = terminal_base_style_generation(
             term,
             sel,
@@ -911,8 +915,9 @@ impl<'a> FrameBuilder<'a> {
         if !focused {
             return;
         }
-        // IME preedit sits on top of the cursor cell until committed.
-        if !self.ui.preedit.is_empty() {
+        // IME preedit sits on top of the cursor cell until committed, unless
+        // an active text overlay owns the composition.
+        if !self.ui.preedit.is_empty() && !self.has_text_input_overlay() {
             let cx = ox + term_cursor.0 as f32 * cell_w;
             let cy = oy + term_cursor.1 as f32 * cell_h;
             let w = preedit_cols as f32 * cell_w;

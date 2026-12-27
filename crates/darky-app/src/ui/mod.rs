@@ -36,7 +36,7 @@ pub(crate) use overlays::*;
 pub(crate) use terminal_view::*;
 
 pub struct FrameBuilder<'a> {
-    pub renderer: &'a mut Renderer,
+    pub renderer: Option<&'a mut Renderer>,
     pub scene: &'a mut Scene,
     pub measure: &'a mut MeasureCache,
     pub layout: Layout,
@@ -79,6 +79,82 @@ impl<'a> FrameBuilder<'a> {
         blink_on: bool,
         overlays: FrameOverlays<'a>,
     ) -> Self {
+        Self::from_parts(
+            Some(renderer),
+            scene,
+            measure,
+            layout,
+            lang,
+            config,
+            presets,
+            theme,
+            ui,
+            keybar,
+            tabs,
+            active,
+            panes,
+            blink_on,
+            overlays,
+        )
+    }
+
+    /// Test-only constructor that avoids creating a GPU `Renderer`; text
+    /// measurement falls back to a deterministic approximate advance width.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_headless(
+        scene: &'a mut Scene,
+        measure: &'a mut MeasureCache,
+        layout: Layout,
+        lang: Lang,
+        config: &'a Config,
+        presets: &'a PresetFile,
+        theme: &'a ThemeDef,
+        ui: &'a mut UiState,
+        keybar: &'a crate::KeybarLayout,
+        tabs: &'a [TabInfo<'a>],
+        active: usize,
+        panes: &'a [PaneView<'a>],
+        blink_on: bool,
+        overlays: FrameOverlays<'a>,
+    ) -> Self {
+        Self::from_parts(
+            None,
+            scene,
+            measure,
+            layout,
+            lang,
+            config,
+            presets,
+            theme,
+            ui,
+            keybar,
+            tabs,
+            active,
+            panes,
+            blink_on,
+            overlays,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        renderer: Option<&'a mut Renderer>,
+        scene: &'a mut Scene,
+        measure: &'a mut MeasureCache,
+        layout: Layout,
+        lang: Lang,
+        config: &'a Config,
+        presets: &'a PresetFile,
+        theme: &'a ThemeDef,
+        ui: &'a mut UiState,
+        keybar: &'a crate::KeybarLayout,
+        tabs: &'a [TabInfo<'a>],
+        active: usize,
+        panes: &'a [PaneView<'a>],
+        blink_on: bool,
+        overlays: FrameOverlays<'a>,
+    ) -> Self {
         let colors = Colors::new(theme);
         Self {
             renderer,
@@ -104,6 +180,29 @@ impl<'a> FrameBuilder<'a> {
         }
     }
 
+    fn with_overlay_layer(&mut self, f: impl FnOnce(&mut Self)) {
+        let prev = self.overlay_layer;
+        self.overlay_layer = true;
+        f(self);
+        self.overlay_layer = prev;
+    }
+
+    pub(crate) fn has_text_input_overlay(&self) -> bool {
+        self.overlays.search.is_some()
+            || self.overlays.palette.is_some()
+            || self.overlays.list.is_some()
+    }
+
+    pub(crate) fn modal_safe_rect(&self) -> Rect {
+        let insets = self.layout.insets;
+        Rect {
+            x: insets.left,
+            y: insets.top,
+            w: (self.layout.width - insets.left - insets.right).max(1.0),
+            h: (self.layout.height - insets.top - insets.bottom).max(1.0),
+        }
+    }
+
     fn s(&self) -> f32 {
         self.layout.scale
     }
@@ -113,7 +212,11 @@ impl<'a> FrameBuilder<'a> {
     }
 
     fn measure_w(&mut self, text: &str, family: FontFamily, size: f32) -> f32 {
-        self.measure.width(self.renderer, text, family, size)
+        if let Some(renderer) = self.renderer.as_deref_mut() {
+            self.measure.width(renderer, text, family, size)
+        } else {
+            text.chars().count() as f32 * size * 0.6
+        }
     }
 
     fn elide(&mut self, text: &str, family: FontFamily, size: f32, max_w: f32) -> String {
@@ -275,6 +378,40 @@ impl<'a> FrameBuilder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn text_spans(
+        &mut self,
+        x: f32,
+        y: f32,
+        font_size: f32,
+        family: FontFamily,
+        spans: Vec<TextSpan>,
+        clip: Option<(f32, f32, f32, f32)>,
+    ) {
+        if spans.is_empty() || spans.iter().all(|span| span.text.is_empty()) {
+            return;
+        }
+        let line_height = font_size * 1.35;
+        let item = TextItem {
+            x,
+            y,
+            font_size,
+            line_height,
+            family,
+            spans,
+            width: None,
+            clip,
+            shape_tag: None,
+        };
+        if self.overlay_layer {
+            self.scene.overlay_text(item);
+        } else if self.ui_layer {
+            self.scene.ui_text(item);
+        } else {
+            self.scene.text(item);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn text_aligned(
         &mut self,
         rect: Rect,
@@ -373,41 +510,35 @@ impl<'a> FrameBuilder<'a> {
             self.draw_search_bar();
         }
         if self.overlays.palette.is_some() {
-            self.draw_palette();
+            self.with_overlay_layer(|fb| fb.draw_palette());
         }
         if self.overlays.list.is_some() {
-            self.draw_list_overlay();
+            self.with_overlay_layer(|fb| fb.draw_list_overlay());
         }
         if self.ui.tab_list_open {
-            self.overlay_layer = true;
-            self.draw_tab_list_overlay();
-            self.overlay_layer = false;
+            self.with_overlay_layer(|fb| fb.draw_tab_list_overlay());
         }
         if self.overlays.paste_confirm {
-            self.draw_paste_modal();
+            self.with_overlay_layer(|fb| fb.draw_paste_modal());
         }
         if self.overlays.clipboard_read_confirm {
-            self.draw_clipboard_read_modal();
+            self.with_overlay_layer(|fb| fb.draw_clipboard_read_modal());
         }
         if let Some(confirm) = self.overlays.zmodem_confirm {
-            self.draw_zmodem_confirm_modal(confirm);
+            self.with_overlay_layer(|fb| fb.draw_zmodem_confirm_modal(confirm));
         }
         if self.ui.android_help {
-            self.overlay_layer = true;
-            self.draw_android_help_modal(full);
-            self.overlay_layer = false;
+            self.with_overlay_layer(|fb| fb.draw_android_help_modal(full));
         }
         #[cfg(target_os = "android")]
         {
             let setup = crate::android::guest_setup_view();
             if setup.active || setup.error.is_some() {
-                self.overlay_layer = true;
-                self.draw_guest_setup_modal(full, setup);
-                self.overlay_layer = false;
+                self.with_overlay_layer(|fb| fb.draw_guest_setup_modal(full, setup));
             }
         }
-        self.draw_tooltip();
-        self.draw_toast();
+        self.with_overlay_layer(|fb| fb.draw_tooltip());
+        self.with_overlay_layer(|fb| fb.draw_toast());
         self.ui_layer = false;
         self.ui.hits = std::mem::take(&mut self.new_hits);
     }
@@ -487,6 +618,58 @@ where
     let mut out = String::with_capacity(prefix.len() + '…'.len_utf8());
     out.push_str(prefix);
     out.push('…');
+    out
+}
+
+/// Return `(ellipsis, start_byte)` for the longest suffix of `text` that fits
+/// within `max_width`, prefixed by an ellipsis when truncated. Trimming only
+/// happens on grapheme cluster boundaries so UTF-8 and shaping stay intact.
+pub(crate) fn input_tail_start<F>(text: &str, max_width: f32, mut measure: F) -> (bool, usize)
+where
+    F: FnMut(&str) -> f32,
+{
+    if max_width <= 0.0 {
+        return (false, text.len());
+    }
+    if measure(text) <= max_width {
+        return (false, 0);
+    }
+    let boundaries: Vec<usize> = text
+        .grapheme_indices(true)
+        .map(|(index, _)| index)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let clusters = boundaries.len() - 1;
+    let mut lo = 0usize;
+    let mut hi = clusters;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let start = boundaries[clusters - mid];
+        let mut candidate = String::with_capacity(text.len() - start + '…'.len_utf8());
+        candidate.push('…');
+        candidate.push_str(&text[start..]);
+        if measure(&candidate) <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    (true, boundaries[clusters - lo])
+}
+
+/// Fit the tail of an input string into `max_width`, prefixing `…` when it
+/// has to be trimmed. Keeps typed characters visible near the caret.
+pub(crate) fn fit_input_tail<F>(text: &str, max_width: f32, mut measure: F) -> String
+where
+    F: FnMut(&str) -> f32,
+{
+    let (ellipsis, start) = input_tail_start(text, max_width, |candidate| measure(candidate));
+    let tail = &text[start..];
+    let mut out = String::with_capacity(tail.len() + 3);
+    if ellipsis {
+        out.push('…');
+    }
+    out.push_str(tail);
     out
 }
 
@@ -917,4 +1100,342 @@ mod tests {
         );
     }
 
+
+    fn headless_layout(width: f32, height: f32) -> Layout {
+        let topbar_h = 74.0;
+        Layout {
+            scale: 1.0,
+            width,
+            height,
+            insets: Insets::default(),
+            topbar_h,
+            titlebar_h: 34.0,
+            toolbar_h: 40.0,
+            settings_overlay: false,
+            panel: None,
+            term: Rect::new(0.0, topbar_h, width, (height - topbar_h).max(1.0)),
+            font_px: 14.0,
+            pad: 8.0,
+            cell_w: 8.0,
+            cell_h: 16.0,
+            rtl: false,
+            corner_radius: 0.0,
+            bg_alpha: 1.0,
+            mobile: false,
+            keybar: Rect::new(0.0, height, width, 0.0),
+        }
+    }
+
+    fn empty_overlays<'a>() -> FrameOverlays<'a> {
+        FrameOverlays {
+            search: None,
+            palette: None,
+            paste_confirm: false,
+            clipboard_read_confirm: false,
+            zmodem_confirm: None,
+            search_matches: &[],
+            search_current: None,
+            split_handles: &[],
+            selection: None,
+            selection_extras: &[],
+            hints: None,
+            list: None,
+            broadcast: false,
+            zoomed: false,
+        }
+    }
+
+    fn scene_text(items: &[TextItem], needle: &str) -> bool {
+        items.iter().any(|item| {
+            let joined: String = item.spans.iter().map(|span| span.text.as_str()).collect();
+            joined.contains(needle)
+        })
+    }
+
+    #[test]
+    fn overlay_modals_toast_and_palette_render_in_overlay_layer() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme = darky_render::theme::resolve_theme(
+            &presets,
+            &config.theme,
+            &config.mode,
+            Some(false),
+        )
+        .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+        let mut layout = headless_layout(900.0, 700.0);
+        layout.panel = Some(Rect::new(580.0, 74.0, 320.0, 626.0));
+        layout.settings_overlay = false;
+        let mut ui = UiState {
+            settings_open: true,
+            toast: Some(("toast-visible-unique".to_string(), false)),
+            ..Default::default()
+        };
+        let mut overlays = empty_overlays();
+        overlays.palette = Some(PaletteOverlay {
+            query: "palette-query-unique".to_string(),
+            items: vec!["palette-item".to_string()],
+            selected: 0,
+            rename: false,
+        });
+        overlays.paste_confirm = true;
+        let tabs = [TabInfo {
+            title: "tab",
+            cwd: "/tmp",
+            tab_color: None,
+            read_only: false,
+            has_bell_badge: false,
+            has_unread_activity: false,
+            silence_alert: false,
+        }];
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        let builder = FrameBuilder::new_headless(
+            &mut scene,
+            &mut measure,
+            layout,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &keybar,
+            &tabs,
+            0,
+            &[],
+            false,
+            overlays,
+        );
+        builder.build();
+
+        let paste_title = messages(Lang::En).paste_title;
+        assert!(scene_text(
+            &scene.overlay_texts,
+            "toast-visible-unique"
+        ));
+        assert!(scene_text(
+            &scene.overlay_texts,
+            "palette-query-unique"
+        ));
+        assert!(scene_text(&scene.overlay_texts, paste_title));
+        assert!(!scene_text(&scene.ui_texts, "toast-visible-unique"));
+        assert!(!scene_text(&scene.ui_texts, "palette-query-unique"));
+        assert!(!scene_text(&scene.ui_texts, paste_title));
+        // The confirm modal's full-screen dim backdrop must be in the overlay
+        // quad buffer, never in the base UI quad buffer.
+        let is_backdrop = |quad: &Quad| {
+            (quad.w - 900.0).abs() < 0.01
+                && (quad.h - 700.0).abs() < 0.01
+                && (quad.color[3] - 0.45).abs() < 0.01
+        };
+        assert!(scene.overlays.iter().any(is_backdrop));
+        assert!(!scene.ui_quads.iter().any(is_backdrop));
+    }
+
+    #[test]
+    fn ime_preedit_routes_to_search_overlay_not_terminal() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme = darky_render::theme::resolve_theme(
+            &presets,
+            &config.theme,
+            &config.mode,
+            Some(false),
+        )
+        .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+        let layout = headless_layout(400.0, 500.0);
+        let term = Terminal::new(20, 5, 10);
+        let pane_rect = layout.term;
+        let panes = [PaneView {
+            tab_id: 1,
+            term: &term,
+            rect: pane_rect,
+            selection: None,
+            focused: true,
+            broadcast: false,
+            flow_paused: false,
+        }];
+        let mut ui = UiState {
+            preedit: "تست".to_string(),
+            ..Default::default()
+        };
+        let mut overlays = empty_overlays();
+        overlays.search = Some(SearchOverlay {
+            query: "abc".to_string(),
+            case_sensitive: false,
+            regex: false,
+            whole_word: false,
+            count: 1,
+            current: 0,
+        });
+        let tabs = [TabInfo {
+            title: "tab",
+            cwd: "/tmp",
+            tab_color: None,
+            read_only: false,
+            has_bell_badge: false,
+            has_unread_activity: false,
+            silence_alert: false,
+        }];
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        let builder = FrameBuilder::new_headless(
+            &mut scene,
+            &mut measure,
+            layout,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &keybar,
+            &tabs,
+            1,
+            &panes,
+            false,
+            overlays,
+        );
+        assert!(builder.has_text_input_overlay());
+        builder.build();
+
+        assert!(scene_text(&scene.ui_texts, "تست"));
+        assert!(scene_text(&scene.ui_texts, "abc"));
+        assert!(!scene_text(&scene.texts, "تست"));
+    }
+
+    #[test]
+    fn confirm_modal_respects_safe_area_insets() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme = darky_render::theme::resolve_theme(
+            &presets,
+            &config.theme,
+            &config.mode,
+            Some(false),
+        )
+        .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+        let mut layout = headless_layout(400.0, 800.0);
+        layout.insets.bottom = 400.0;
+        let mut ui = UiState::default();
+        let mut overlays = empty_overlays();
+        overlays.paste_confirm = true;
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        let mut builder = FrameBuilder::new_headless(
+            &mut scene,
+            &mut measure,
+            layout,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &keybar,
+            &[],
+            0,
+            &[],
+            false,
+            overlays,
+        );
+        let safe = builder.modal_safe_rect();
+        assert!(safe.y + safe.h <= 400.0 + 0.001);
+        builder.draw_paste_modal();
+        for action in [HitAction::PasteConfirm, HitAction::PasteCancel] {
+            let hit = builder
+                .new_hits
+                .iter()
+                .find(|hit| std::mem::discriminant(&hit.action) == std::mem::discriminant(&action))
+                .expect("modal button hit");
+            assert!(
+                hit.rect.y + hit.rect.h <= 400.0,
+                "modal button must stay above the keyboard inset"
+            );
+        }
+        // Backdrop still covers the full physical screen.
+        assert!(builder
+            .scene
+            .quads
+            .iter()
+            .any(|quad| (quad.w - 400.0).abs() < 0.01 && (quad.h - 800.0).abs() < 0.01));
+    }
+
+    #[test]
+    fn selection_toolbar_clears_selection_handle_hit_area_below_selection() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme = darky_render::theme::resolve_theme(
+            &presets,
+            &config.theme,
+            &config.mode,
+            Some(false),
+        )
+        .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+        let mut layout = headless_layout(400.0, 800.0);
+        layout.mobile = true;
+        layout.keybar = Rect::new(0.0, 720.0, 400.0, 80.0);
+        let mut ui = UiState {
+            grid: Some(GridGeom {
+                origin_x: 8.0,
+                origin_y: 82.0,
+                cell_w: 8.0,
+                cell_h: 16.0,
+                cols: 40,
+                rows: 30,
+                clip: Rect::new(0.0, 74.0, 400.0, 600.0),
+            }),
+            ..Default::default()
+        };
+        let overlays = empty_overlays();
+        let selection = SelectionOverlay {
+            selection: Selection {
+                anchor: (0, 0),
+                head: (0, 0),
+                mode: SelectionMode::Linear,
+            },
+            start_visible: true,
+            end_visible: true,
+        };
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        let mut builder = FrameBuilder::new_headless(
+            &mut scene,
+            &mut measure,
+            layout,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &keybar,
+            &[],
+            0,
+            &[],
+            false,
+            overlays,
+        );
+        builder.ui_layer = true;
+        builder.draw_selection_overlay(selection);
+        let handle_bottom = builder
+            .new_hits
+            .iter()
+            .filter(|hit| matches!(hit.action, HitAction::SelectionHandle(_)))
+            .map(|hit| hit.rect.y + hit.rect.h)
+            .fold(f32::MIN, f32::max);
+        assert!(handle_bottom.is_finite());
+        let toolbar = builder
+            .new_hits
+            .iter()
+            .find(|hit| matches!(hit.action, HitAction::CopySelection))
+            .expect("selection toolbar button");
+        assert!(
+            toolbar.rect.y > handle_bottom,
+            "toolbar y {} must clear handle hit bottom {}",
+            toolbar.rect.y,
+            handle_bottom
+        );
+    }
 }

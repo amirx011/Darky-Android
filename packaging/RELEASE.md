@@ -33,6 +33,21 @@ CI and store-policy details.
    rejected on tag builds; manual release notes state when APKs are
    debug-signed.
 
+### Versioning and release gates
+
+- Releases start at `1.0.0` and advance as `1.0.1`, `1.0.2`, … through
+  `1.0.20`, then `1.1` (with a fresh patch sequence for later minors).
+- `android-release.yml` runs the reusable `verify.yml` gate first
+  (`cargo test --workspace --locked`, `cargo clippy --workspace --all-targets
+  --locked -- -D warnings`, security audit, C/Java/Python/shell tests, Android
+  cross-checks and the emulator E2E). `build` depends on `verify`, and
+  `publish` depends on `build`, so a failing test or audit always blocks
+  publication.
+- Pushes to `main` and pull requests run `ci.yml`, which invokes the same
+  `verify.yml` gate; keep `main` green before creating a release tag.
+- A tag must exactly equal `v<VERSION>`, and the publish job refuses to
+  overwrite an existing GitHub Release.
+
 The build already enforces 16 KB `PT_LOAD` alignment on every native library
 and stores native libraries plus guest archives uncompressed. Local builds can
 use `scripts/build-android-release.sh --allow-debug-sign` for testing, but

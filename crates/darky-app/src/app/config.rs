@@ -151,7 +151,10 @@ impl App {
 
     pub(crate) fn clipboard_fetch(&mut self) -> Option<String> {
         if self.clipboard.is_none() {
-            self.clipboard = Clipboard::new().ok();
+            #[cfg(not(test))]
+            {
+                self.clipboard = Clipboard::new().ok();
+            }
         }
         self.clipboard.as_mut().and_then(|cb| cb.get_text().ok())
     }

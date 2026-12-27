@@ -217,7 +217,7 @@ def build_guest_script(
     native_dir: str,
     guest_argv: Sequence[str],
     cwd: str = "/root",
-    version: str = "0.5.0",
+    version: str = "1.0.0",
 ) -> str:
     """Build the shell script that runs a command inside the proot guest.
 
@@ -380,7 +380,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
         if not version:
-            version = "0.5.0"
+            version = "1.0.0"
 
         adb_path = find_adb(args.adb)
         adb = Adb(adb_path, args.serial)
@@ -607,7 +607,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout=20,
         )
         expect_ok(["darky", "share", "/tmp/ci-test.txt"])
-        result = guest(["darky", "share", "/tmp/ci-share-escape"])
+        result = guest(["darky", "share", "/tmp/ci-share-escape"], check=False)
         if result.returncode == 0:
             raise E2eError("darky share accepted a symlink escaping into shared_prefs")
         if "outside shared storage" not in result.stderr:

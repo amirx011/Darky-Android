@@ -428,14 +428,32 @@ impl<'a> FrameBuilder<'a> {
             let pill_y = tool_y + (tool_h - pill_h) * 0.5;
             let pill_font = 10.5 * s;
             let pill_gap = 6.0 * s;
+            let min_tabs_w = 72.0 * s;
             for (label, rgb, action) in pills {
-                let tw = self.measure_w(&label, FontFamily::Ui, pill_font);
-                let pw = tw + 16.0 * s;
-                let px = if rtl {
-                    tabs_right - pw
+                let total_w = (tabs_right - tabs_left).max(0.0);
+                let usable = (total_w - min_tabs_w - pill_gap).max(0.0);
+                if usable < 20.0 * s {
+                    break;
+                }
+                let natural_tw = self.measure_w(&label, FontFamily::Ui, pill_font);
+                let natural_pw = natural_tw + 16.0 * s;
+                let pw = natural_pw.min(usable);
+                let shown = if natural_pw > pw {
+                    self.elide(
+                        &label,
+                        FontFamily::Ui,
+                        pill_font,
+                        (pw - 16.0 * s).max(1.0),
+                    )
                 } else {
-                    tabs_left
+                    label.clone()
                 };
+                let px = if rtl {
+                    (tabs_right - pw).max(tabs_left)
+                } else {
+                    tabs_left.min((tabs_right - pw).max(tabs_left))
+                };
+                let pill_clip = (tabs_left, pill_y, tabs_right.max(tabs_left), pill_y + pill_h);
                 self.bordered(
                     px,
                     pill_y,
@@ -452,15 +470,15 @@ impl<'a> FrameBuilder<'a> {
                     pill_font,
                     col(rgb, 1.0),
                     FontFamily::Ui,
-                    &label,
+                    &shown,
                     true,
-                    Some((px, pill_y, px + pw, pill_y + pill_h)),
+                    Some(pill_clip),
                 );
                 self.register(Rect::new(px, pill_y, pw, pill_h), action, None);
                 if rtl {
-                    tabs_right -= pw + pill_gap;
+                    tabs_right = (tabs_right - pw - pill_gap).max(tabs_left + min_tabs_w);
                 } else {
-                    tabs_left += pw + pill_gap;
+                    tabs_left = (tabs_left + pw + pill_gap).min((tabs_right - min_tabs_w).max(tabs_left));
                 }
             }
         }
@@ -1369,6 +1387,13 @@ impl<'a> FrameBuilder<'a> {
                     MobileKey::Shift => self.ui.mobile_shift,
                     MobileKey::Super => self.ui.mobile_super,
                     MobileKey::Keyboard => self.ui.mobile_keyboard,
+                    MobileKey::Zoom => self.overlays.zoomed,
+                    MobileKey::Broadcast => self.overlays.broadcast,
+                    MobileKey::ReadOnly => self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.read_only),
+                    MobileKey::Hints => self.overlays.hints.is_some(),
                     _ => false,
                 };
                 let sticky = match spec.key {
@@ -1512,7 +1537,7 @@ impl<'a> FrameBuilder<'a> {
                 );
                 self.register(
                     Rect::new(bx, by, bar_w, bar_h),
-                    HitAction::FlowResume,
+                    HitAction::FlowResume(pane.tab_id),
                     None,
                 );
             }

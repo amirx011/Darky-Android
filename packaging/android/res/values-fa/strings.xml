@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">دارکی</string>
+    <string name="widget_open">باز کردن ترمینال</string>
+    <string name="dialog_ok">تأیید</string>
+    <string name="importing_file">در حال وارد کردن فایل…</string>
+    <string name="share">اشتراک‌گذاری</string>
+</resources>

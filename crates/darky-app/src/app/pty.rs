@@ -244,6 +244,7 @@ impl App {
                             tab_id,
                             kind: ClipboardReadKind::Osc52 { targets },
                         });
+                        self.set_soft_keyboard(false);
                         self.request_redraw();
                     }
                     _ => {}
@@ -304,6 +305,7 @@ impl App {
                                 tab_id,
                                 kind: ClipboardReadKind::Mime { mime, id },
                             });
+                            self.set_soft_keyboard(false);
                             self.request_redraw();
                         }
                         _ => {}
@@ -710,6 +712,7 @@ impl App {
                                 host_dir: Some(host_dir),
                                 guest_cwd: guest_cwd.map(str::to_string),
                             });
+                            self.set_soft_keyboard(false);
                             self.request_redraw();
                             return prefix;
                         }
@@ -729,6 +732,7 @@ impl App {
                                 host_dir: None,
                                 guest_cwd: None,
                             });
+                            self.set_soft_keyboard(false);
                             self.request_redraw();
                             return prefix;
                         }

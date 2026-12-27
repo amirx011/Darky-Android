@@ -1,6 +1,50 @@
 use crate::*;
 
+/// Result of the final step when Android's Back button is not dismissed by
+/// an open overlay.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserBackStep {
+    CloseKeyboard,
+    ClearSelection,
+    Exit,
+}
+
+/// Back dismisses one layer at a time: the soft keyboard first, then any
+/// text selection, and only then leaves the task.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn browser_back_step(mobile_keyboard: bool, has_selection: bool) -> BrowserBackStep {
+    if mobile_keyboard {
+        BrowserBackStep::CloseKeyboard
+    } else if has_selection {
+        BrowserBackStep::ClearSelection
+    } else {
+        BrowserBackStep::Exit
+    }
+}
+
 impl App {
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn browser_back_final_step(&mut self) {
+        let has_selection = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.selection.is_some());
+        match browser_back_step(self.ui.mobile_keyboard, has_selection) {
+            BrowserBackStep::CloseKeyboard => self.set_soft_keyboard(false),
+            BrowserBackStep::ClearSelection => {
+                self.clear_active_selection();
+                self.request_redraw();
+            }
+            BrowserBackStep::Exit => {
+                self.flush_save();
+                self.save_session();
+                #[cfg(target_os = "android")]
+                crate::android::move_task_to_back();
+            }
+        }
+    }
+
     pub(crate) fn set_soft_keyboard(&mut self, show: bool) {
         #[cfg(target_os = "android")]
         {
@@ -13,11 +57,11 @@ impl App {
                 "soft keyboard show={show} document={:?}",
                 crate::android::content_rect()
             );
-            self.ui.mobile_keyboard = show;
-            self.request_redraw();
         }
-        #[cfg(not(target_os = "android"))]
-        let _ = show;
+        self.ui.mobile_keyboard = show;
+        self.ui.ime_request_grace_until =
+            Some(Instant::now() + Duration::from_millis(350));
+        self.request_redraw();
     }
 
     pub(crate) fn mobile_key_mods(&self) -> u8 {
@@ -82,9 +126,41 @@ impl App {
         }
     }
 
+    /// Pinch zoom is only allowed on the terminal viewport itself; touches
+    /// that begin on the keybar, settings, dropdown or an overlay must remain
+    /// ordinary multi-touch controls.
+    fn touch_allows_pinch(&self, touch: &TouchGesture) -> bool {
+        !touch.keybar
+            && !touch.panel
+            && !touch.dropdown
+            && !self.ui.settings_open
+            && !self.ui.tab_list_open
+            && !self.palette_open
+            && self.list_mode.is_none()
+            && self.pending_paste.is_none()
+            && self.pending_clipboard_read.is_none()
+            && self.pending_zmodem.is_none()
+    }
+
+    fn pinch_second_finger_in_terminal(&self) -> bool {
+        self.touches
+            .iter()
+            .skip(1)
+            .all(|contact| self.pointer_in_terminal(contact.start.0, contact.start.1))
+    }
+
     /// Update two-finger pinch zoom from the first two active contacts.
     fn update_pinch(&mut self) {
         if self.touches.len() < 2 {
+            self.pinch = None;
+            return;
+        }
+        let allowed = self
+            .touch
+            .as_ref()
+            .is_some_and(|touch| self.touch_allows_pinch(touch))
+            && self.pinch_second_finger_in_terminal();
+        if !allowed {
             self.pinch = None;
             return;
         }
@@ -120,7 +196,7 @@ impl App {
         }
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn clear_active_selection(&mut self) -> bool {
         let had = self
             .tabs
@@ -684,9 +760,10 @@ impl App {
             | MobileKey::F10
             | MobileKey::F11
             | MobileKey::F12 => {
-                let (code, text) = mobile_key_event(key).expect("named mobile key");
-                let _ = event_loop;
-                self.emit_mobile_key(code, text);
+                if let Some((code, text)) = mobile_key_event(key) {
+                    let _ = event_loop;
+                    self.emit_mobile_key(code, text);
+                }
             }
         }
     }
@@ -930,15 +1007,8 @@ impl App {
                 self.request_redraw();
             } else if self.ui.settings_open {
                 self.close_settings();
-            } else if self.ui.mobile_keyboard {
-                self.clear_active_selection();
-                self.set_soft_keyboard(false);
-            } else if self.clear_active_selection() {
-                self.request_redraw();
             } else {
-                self.flush_save();
-                self.save_session();
-                crate::android::move_task_to_back();
+                self.browser_back_final_step();
             }
             return;
         }
@@ -1098,6 +1168,72 @@ impl App {
         self.request_redraw();
     }
 
+    fn append_overlay_text(&mut self, text: &str) {
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if filtered.is_empty() {
+            return;
+        }
+        if self.search_open {
+            self.search_query.push_str(&filtered);
+            self.recompute_search();
+        } else if self.palette_open {
+            self.palette_query.push_str(&filtered);
+            self.palette_selected = 0;
+            if !self.palette_rename {
+                self.refresh_palette();
+            }
+        } else if self.list_mode.is_some() {
+            self.list_query.push_str(&filtered);
+            self.list_selected = 0;
+            self.refresh_list_entries();
+        } else {
+            return;
+        }
+        self.request_redraw();
+    }
+
+    /// Handle a single-letter Ctrl/Alt keybar combo committed through the
+    /// IME while a text overlay is open. Returns true when consumed.
+    fn overlay_ime_shortcut(&mut self, text: &str) -> bool {
+        let mods = self.mobile_key_mods();
+        let ctrl = (mods & KITTY_MOD_CTRL) != 0;
+        let alt = (mods & KITTY_MOD_ALT) != 0;
+        if !(ctrl || alt) {
+            return false;
+        }
+        let mut chars = text.chars();
+        let Some(letter) = chars.next().filter(|c| c.is_ascii_alphabetic()) else {
+            return false;
+        };
+        if chars.next().is_some() {
+            return false;
+        }
+        let letter = letter.to_ascii_lowercase();
+        if ctrl && letter == 'v' {
+            if let Some(clip) = self.clipboard_fetch() {
+                self.append_overlay_text(&clip);
+            }
+        } else if ctrl && letter == 'u' && self.list_mode.is_some() {
+            self.list_query.clear();
+            self.list_selected = 0;
+            self.refresh_list_entries();
+            self.request_redraw();
+        } else if self.search_open && ctrl && letter == 'f' {
+            self.search_case = !self.search_case;
+            self.recompute_search();
+            self.request_redraw();
+        } else if self.search_open && alt && letter == 'r' {
+            self.search_regex = !self.search_regex;
+            self.recompute_search();
+            self.request_redraw();
+        } else if self.search_open && alt && letter == 'w' {
+            self.search_whole_word = !self.search_whole_word;
+            self.recompute_search();
+            self.request_redraw();
+        }
+        true
+    }
+
     pub(crate) fn handle_ime_commit(&mut self, text: &str) {
         self.ui.preedit.clear();
         #[cfg(target_os = "android")]
@@ -1131,34 +1267,24 @@ impl App {
             return;
         }
         if self.list_mode.is_some() {
-            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-            if !filtered.is_empty() {
-                self.list_query.push_str(&filtered);
-                self.list_selected = 0;
-                self.refresh_list_entries();
-                self.request_redraw();
+            if !self.overlay_ime_shortcut(text) {
+                self.append_overlay_text(text);
             }
+            self.clear_mobile_key_mods();
             return;
         }
         if self.palette_open {
-            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-            if !filtered.is_empty() {
-                self.palette_query.push_str(&filtered);
-                self.palette_selected = 0;
-                if !self.palette_rename {
-                    self.refresh_palette();
-                }
-                self.request_redraw();
+            if !self.overlay_ime_shortcut(text) {
+                self.append_overlay_text(text);
             }
+            self.clear_mobile_key_mods();
             return;
         }
         if self.search_open {
-            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-            if !filtered.is_empty() {
-                self.search_query.push_str(&filtered);
-                self.recompute_search();
-                self.request_redraw();
+            if !self.overlay_ime_shortcut(text) {
+                self.append_overlay_text(text);
             }
+            self.clear_mobile_key_mods();
             return;
         }
         if text.is_empty() {
@@ -1775,12 +1901,21 @@ impl App {
                     .as_ref()
                     .is_some_and(|touch| touch.finger != finger_id)
                 {
+                    let pinch_ok = self
+                        .touch
+                        .as_ref()
+                        .is_some_and(|touch| self.touch_allows_pinch(touch))
+                        && self.pointer_in_terminal(x, y);
                     self.touch_contact_press(finger_id, x, y);
                     if let Some(touch) = self.touch.as_mut() {
                         touch.moved = true;
                     }
                     self.keybar_repeat = None;
-                    self.update_pinch();
+                    if pinch_ok {
+                        self.update_pinch();
+                    } else {
+                        self.pinch = None;
+                    }
                     self.request_redraw();
                     return true;
                 }
@@ -2334,7 +2469,16 @@ impl App {
     pub(crate) fn handle_touch_moved(&mut self, finger_id: FingerId, x: f32, y: f32) {
         self.touch_contact_move(finger_id, x, y);
         if self.touches.len() >= 2 {
-            self.update_pinch();
+            let pinch_ok = self
+                .touch
+                .as_ref()
+                .is_some_and(|touch| self.touch_allows_pinch(touch))
+                && self.pinch_second_finger_in_terminal();
+            if pinch_ok {
+                self.update_pinch();
+            } else {
+                self.pinch = None;
+            }
             self.request_redraw();
             return;
         }
@@ -2790,5 +2934,131 @@ impl App {
                 self.request_redraw();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keybar_touch(finger: FingerId) -> TouchGesture {
+        TouchGesture {
+            finger,
+            start: (80.0, 700.0),
+            last: (80.0, 700.0),
+            started: Instant::now(),
+            moved: false,
+            long_press: false,
+            mode: TouchMode::Tap,
+            cell: None,
+            anchor: None,
+            initial_selection: None,
+            mouse_passthrough: false,
+            mouse_sent: false,
+            panel: false,
+            dropdown: false,
+            keybar: true,
+            keybar_swiped: false,
+            scroll_accum: 0.0,
+        }
+    }
+
+    #[test]
+    fn keybar_multi_touch_pinch_is_ignored_and_font_size_stays() {
+        let mut app = App::new_for_test();
+        let initial_font = app.config.font_size;
+        let primary = FingerId::from_raw(1);
+        let second = FingerId::from_raw(2);
+
+        app.touch = Some(keybar_touch(primary));
+        app.touch_contact_press(primary, 80.0, 700.0);
+        // Second finger touchdown while the primary gesture is on the keybar.
+        app.touch_contact_press(second, 220.0, 560.0);
+
+        assert!(
+            !app.touch_allows_pinch(app.touch.as_ref().expect("primary touch")),
+            "keybar gestures must not start pinch zoom"
+        );
+        app.update_pinch();
+        assert!(app.pinch.is_none());
+        assert_eq!(app.config.font_size, initial_font);
+
+        // Even moving both fingers apart must not change the font size.
+        app.handle_touch_moved(second, 380.0, 420.0);
+        assert!(app.pinch.is_none());
+        assert_eq!(app.config.font_size, initial_font);
+    }
+
+    #[test]
+    fn ime_grace_window_ignores_stale_not_visible_report() {
+        let mut app = App::new_for_test();
+        app.set_soft_keyboard(true);
+        assert!(app.ui.mobile_keyboard);
+        let deadline = app
+            .ui
+            .ime_request_grace_until
+            .expect("set_soft_keyboard must arm grace window");
+
+        app.apply_reported_keyboard_visibility(
+            false,
+            deadline
+                .checked_sub(Duration::from_millis(100))
+                .expect("grace deadline is in the future"),
+        );
+        assert!(
+            app.ui.mobile_keyboard,
+            "stale IME hidden report inside grace window must be ignored"
+        );
+
+        app.apply_reported_keyboard_visibility(false, deadline + Duration::from_millis(1));
+        assert!(
+            !app.ui.mobile_keyboard,
+            "IME hidden report after grace window must update state"
+        );
+    }
+
+    #[test]
+    fn overlay_ctrl_v_clears_modifier_and_does_not_insert_v() {
+        let mut app = App::new_for_test();
+        app.ui.mobile_ctrl = true;
+        app.search_open = true;
+        app.search_query.clear();
+        assert_eq!(app.mobile_key_mods() & KITTY_MOD_CTRL, KITTY_MOD_CTRL);
+
+        app.handle_ime_commit("v");
+
+        assert!(!app.ui.mobile_ctrl, "Ctrl must be consumed by the paste shortcut");
+        assert_eq!(app.mobile_key_mods(), 0);
+        assert!(
+            app.search_query.is_empty(),
+            "Ctrl+V must not append a literal 'v' to the search query"
+        );
+    }
+
+    #[test]
+    fn browser_back_dismisses_keyboard_before_selection() {
+        let mut app = App::new_for_test();
+        let mut tab = crate::test_tab(1, 1);
+        tab.selection = Some(Selection {
+            anchor: (0, 0),
+            head: (0, 2),
+            mode: SelectionMode::Linear,
+        });
+        app.tabs.push(tab);
+        app.active = 0;
+        app.ui.mobile_keyboard = true;
+
+        app.browser_back_final_step();
+        assert!(!app.ui.mobile_keyboard, "first Back closes the keyboard");
+        assert!(
+            app.tabs[0].selection.is_some(),
+            "first Back must keep the active selection"
+        );
+
+        app.browser_back_final_step();
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "second Back clears the active selection"
+        );
     }
 }

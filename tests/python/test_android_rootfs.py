@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import sys
 import types
 import unittest
 from unittest import mock
@@ -26,6 +27,7 @@ def load_rootfs_module() -> types.ModuleType:
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load {SCRIPT}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
