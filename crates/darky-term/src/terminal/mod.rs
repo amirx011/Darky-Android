@@ -1768,6 +1768,13 @@ impl Terminal {
                     self.graphics
                         .placements
                         .retain(|p| p.alt_screen || p.abs_row < self.scrolled_lines);
+                    // The visible grid is erased: drop prompt/command marks
+                    // pinned to those rows so the gutter and prompt-jump
+                    // targets do not outlive the text they described. Marks
+                    // in scrollback stay valid.
+                    self.prompt_markers.retain(|&m| m < self.scrolled_lines);
+                    self.shell_marks
+                        .retain(|mark| mark.abs_row < self.scrolled_lines);
                 }
             }
             3 => {

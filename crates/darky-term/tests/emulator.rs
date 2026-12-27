@@ -908,6 +908,38 @@ fn shell_integration_marks_track_prompt_command_and_output() {
 }
 
 #[test]
+fn erase_display_drops_visible_prompt_marks_but_keeps_scrollback() {
+    let mut t = Terminal::new(20, 3, 10);
+    t.feed(b"\x1b]133;A\x07$ a\r\n\x1b]133;B\x07a\r\n\x1b]133;C\x07o\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+    let scrolled = t.scrolled_lines;
+    let scrollback_marks = t
+        .shell_marks()
+        .iter()
+        .filter(|mark| mark.abs_row < scrolled)
+        .count();
+    assert!(scrollback_marks >= 1);
+    assert!(t.shell_marks().iter().any(|mark| mark.abs_row >= scrolled));
+    assert!(t.prompt_markers.iter().any(|&row| row >= scrolled));
+
+    t.feed(b"\x1b[2J");
+
+    assert!(t.shell_marks().iter().all(|mark| mark.abs_row < scrolled));
+    assert_eq!(t.shell_marks().len(), scrollback_marks);
+    assert!(t.prompt_markers.iter().all(|&row| row < scrolled));
+}
+
+#[test]
+fn erase_display_in_alt_screen_keeps_main_screen_prompt_marks() {
+    let mut t = Terminal::new(20, 3, 10);
+    t.feed(b"\x1b]133;A\x07$ ");
+    let marks_before = t.shell_marks().len();
+    assert_eq!(marks_before, 1);
+    t.feed(b"\x1b[?1049h\x1b[2J");
+    assert_eq!(t.shell_marks().len(), marks_before);
+    assert_eq!(t.prompt_markers, vec![0]);
+}
+
+#[test]
 fn shell_integration_keeps_nonzero_exit_code() {
     let mut t = Terminal::new(20, 4, 10);
     t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;127\x07");
