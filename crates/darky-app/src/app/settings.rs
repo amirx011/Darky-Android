@@ -710,6 +710,7 @@ impl App {
             }
             HitAction::SelectionHandle(_) => {}
             HitAction::SelectionBlockToggle => self.toggle_block_selection(),
+            HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
             HitAction::BroadcastToggle => {
                 self.broadcast = BroadcastMode::Off;
                 self.save_session();

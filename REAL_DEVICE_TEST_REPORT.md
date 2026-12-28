@@ -131,4 +131,15 @@
 | EXIT-02 — Exit from notification while app backgrounded | PASS | Launched app (`PID 2511`), pressed HOME, expanded notification shade, tapped `Exit`: PID gone, service/task/active notification gone, launcher focused. Repeated after relaunch (`PID 4588`) with same result. |
 | EXIT-03 — Close last tab exits whole app | PASS | Launched app at terminal prompt, tapped tab close `×` on the only `root` tab: PID gone, task/services removed, active notification gone, launcher resumed. (With `closeOnExit` off, typing `exit` in the shell only marks the tab `[process exited (0)]` and leaves the tab open, as designed.) |
 
-Device state after tests: Darky not running, no session notification; launcher foreground. Rebuilt APK remains `packaging/out/darky-android-1.0.0-arm64-v8a.apk`.
+### Follow-up: Keybar Restored with Swipe Paging (2026-12-28)
+
+The earlier keybar removal was reverted per user request; all session lifecycle fixes above remain intact. Rebuilt and reinstalled `packaging/out/darky-android-1.0.0-arm64-v8a.apk` on `RF8YA05Q1YY` (Android 17/API 37).
+
+| Check | Result | Evidence / Notes |
+|---|---|---|
+| KEYBAR-02 — bottom keybar restored with default two-row layout | PASS | Launch shows the two default rows above the IME: `Esc`/`Ctrl`/`Alt`/`Shift`/`Tab`/arrows/`Kbd` and `Home`/`End`/`PgUp`/`PgDn`/`Del`/`Copy`/`Paste`/`...` (`/tmp/opencode/keybar-default.png`). |
+| KEYBAR-03 — no page-number switcher (`1/2`) | PASS | Default single-page bar and custom two-page bar both render keys across the full bar width with no `1/2` dial/button. |
+| KEYBAR-04 — two-page config switches by horizontal swipe | PASS | Wrote `extra-keys=[['ESC','CTRL']]` + `extra-keys-2=[['F1','F2']]` to `/data/user/0/dev.darky.darky/files/config/darky/keybar.properties`, ran `darky reload-settings`: page 1 shows `Esc`/`Ctrl` (`/tmp/opencode/keybar-page1.png`); swipe left on the bar switches to `F1`/`F2` (`/tmp/opencode/keybar-page2.png`); swipe right switches back. Removed the file and reloaded: default two-row keybar restored (`/tmp/opencode/keybar-restored.png`). |
+| EXIT-04 — closing the last tab still exits the app | PASS | Tapped the `×` on the only `root` tab in the rebuilt APK: `pidof dev.darky.darky` became empty and Darky's task/services were removed. |
+
+Device state after tests: Darky not running, no session notification; custom keybar config removed. Rebuilt APK remains `packaging/out/darky-android-1.0.0-arm64-v8a.apk`.

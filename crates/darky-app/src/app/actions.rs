@@ -889,6 +889,7 @@ mod tests {
             corner_radius: 0.0,
             bg_alpha: 1.0,
             mobile: false,
+            keybar: Rect::new(0.0, 320.0, 160.0, 0.0),
         };
         app.resize_panes(
             &[(app.tabs[0].id, Rect::new(0.0, 0.0, 160.0, 280.0))],

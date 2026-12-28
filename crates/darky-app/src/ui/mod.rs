@@ -45,6 +45,7 @@ pub struct FrameBuilder<'a> {
     pub presets: &'a PresetFile,
     pub theme: &'a ThemeDef,
     pub ui: &'a mut UiState,
+    pub keybar: &'a crate::KeybarLayout,
     pub tabs: &'a [TabInfo<'a>],
     pub active: usize,
     pub panes: &'a [PaneView<'a>],
@@ -71,6 +72,7 @@ impl<'a> FrameBuilder<'a> {
         presets: &'a PresetFile,
         theme: &'a ThemeDef,
         ui: &'a mut UiState,
+        keybar: &'a crate::KeybarLayout,
         tabs: &'a [TabInfo<'a>],
         active: usize,
         panes: &'a [PaneView<'a>],
@@ -87,6 +89,7 @@ impl<'a> FrameBuilder<'a> {
             presets,
             theme,
             ui,
+            keybar,
             tabs,
             active,
             panes,
@@ -108,6 +111,7 @@ impl<'a> FrameBuilder<'a> {
         presets: &'a PresetFile,
         theme: &'a ThemeDef,
         ui: &'a mut UiState,
+        keybar: &'a crate::KeybarLayout,
         tabs: &'a [TabInfo<'a>],
         active: usize,
         panes: &'a [PaneView<'a>],
@@ -115,8 +119,8 @@ impl<'a> FrameBuilder<'a> {
         overlays: FrameOverlays<'a>,
     ) -> Self {
         Self::from_parts(
-            None, scene, measure, layout, lang, config, presets, theme, ui, tabs, active, panes,
-            blink_on, overlays,
+            None, scene, measure, layout, lang, config, presets, theme, ui, keybar, tabs, active,
+            panes, blink_on, overlays,
         )
     }
 
@@ -131,6 +135,7 @@ impl<'a> FrameBuilder<'a> {
         presets: &'a PresetFile,
         theme: &'a ThemeDef,
         ui: &'a mut UiState,
+        keybar: &'a crate::KeybarLayout,
         tabs: &'a [TabInfo<'a>],
         active: usize,
         panes: &'a [PaneView<'a>],
@@ -148,6 +153,7 @@ impl<'a> FrameBuilder<'a> {
             presets,
             theme,
             ui,
+            keybar,
             tabs,
             active,
             panes,
@@ -431,6 +437,11 @@ impl<'a> FrameBuilder<'a> {
         self.ui.term_rect = None;
         self.ui.tooltip_rect = None;
         self.ui.grid = None;
+        self.ui.keybar_rect = if self.layout.mobile && self.layout.keybar.h > 0.0 {
+            Some(self.layout.keybar)
+        } else {
+            None
+        };
 
         self.ui_layer = false;
         if self.layout.mobile {
@@ -464,6 +475,9 @@ impl<'a> FrameBuilder<'a> {
         self.ui_layer = true;
         self.draw_split_handles();
         self.draw_pane_chromes();
+        if self.layout.mobile {
+            self.draw_keybar();
+        }
         if let Some(selection) = self.overlays.selection {
             self.draw_selection_overlay(selection);
         }
@@ -1054,6 +1068,7 @@ mod tests {
             corner_radius: 0.0,
             bg_alpha: 1.0,
             mobile: false,
+            keybar: Rect::new(0.0, height, width, 0.0),
         }
     }
 
@@ -1090,6 +1105,7 @@ mod tests {
         let theme =
             darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
                 .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
         let mut term = Terminal::new(40, 5, 10);
         term.feed(b"UNIQUE_OVERLAY_SENTINEL");
         let tabs = [TabInfo {
@@ -1130,6 +1146,7 @@ mod tests {
             &presets,
             theme,
             &mut ui,
+            &keybar,
             &tabs,
             0,
             &panes,
@@ -1167,6 +1184,7 @@ mod tests {
             &presets,
             theme,
             &mut ui,
+            &keybar,
             &tabs,
             0,
             &panes,
@@ -1184,6 +1202,7 @@ mod tests {
         let theme =
             darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
                 .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
         let mut layout = headless_layout(900.0, 700.0);
         layout.panel = Some(Rect::new(580.0, 74.0, 320.0, 626.0));
         layout.settings_overlay = false;
@@ -1220,6 +1239,7 @@ mod tests {
             &presets,
             theme,
             &mut ui,
+            &keybar,
             &tabs,
             0,
             &[],
@@ -1253,6 +1273,7 @@ mod tests {
         let theme =
             darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
                 .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
         let layout = headless_layout(400.0, 500.0);
         let term = Terminal::new(20, 5, 10);
         let pane_rect = layout.term;
@@ -1298,6 +1319,7 @@ mod tests {
             &presets,
             theme,
             &mut ui,
+            &keybar,
             &tabs,
             1,
             &panes,
@@ -1319,6 +1341,7 @@ mod tests {
         let theme =
             darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
                 .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
         let mut layout = headless_layout(400.0, 800.0);
         layout.insets.bottom = 400.0;
         let mut ui = UiState::default();
@@ -1335,6 +1358,7 @@ mod tests {
             &presets,
             theme,
             &mut ui,
+            &keybar,
             &[],
             0,
             &[],
@@ -1370,8 +1394,10 @@ mod tests {
         let theme =
             darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
                 .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
         let mut layout = headless_layout(400.0, 800.0);
         layout.mobile = true;
+        layout.keybar = Rect::new(0.0, 720.0, 400.0, 80.0);
         let mut ui = UiState {
             grid: Some(GridGeom {
                 origin_x: 8.0,
@@ -1405,6 +1431,7 @@ mod tests {
             &presets,
             theme,
             &mut ui,
+            &keybar,
             &[],
             0,
             &[],

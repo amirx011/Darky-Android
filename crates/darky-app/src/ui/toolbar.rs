@@ -898,7 +898,11 @@ impl<'a> FrameBuilder<'a> {
         let s = self.s();
         let rtl = self.layout.rtl;
         let align = if rtl { Align::End } else { Align::Start };
-        let backdrop_h = (self.layout.height - self.layout.insets.bottom).max(0.0);
+        let backdrop_h = if self.layout.mobile && self.layout.keybar.h > 0.0 {
+            self.layout.keybar.y.max(0.0)
+        } else {
+            self.layout.height
+        };
         let area = Rect::new(0.0, 0.0, self.layout.width, backdrop_h);
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.38]);
         self.register(area, HitAction::TabListDismiss, None);
@@ -1246,6 +1250,183 @@ impl<'a> FrameBuilder<'a> {
             false,
             Some(clip.tuple()),
         );
+    }
+
+    /// Android bottom accessory bar: configurable rows of keys, sticky
+    /// modifiers, clipboard and horizontal scrolling for wide rows.
+    pub(crate) fn draw_keybar(&mut self) {
+        let s = self.s();
+        let bar = self.layout.keybar;
+        if bar.h <= 0.0 {
+            return;
+        }
+        let c = self.colors;
+        let tool_bg = if c.light {
+            mix_rgb(c.bg, [255, 255, 255], 0.35)
+        } else {
+            mix_rgb(c.bg, [255, 255, 255], 0.06)
+        };
+        self.quad(bar.x, bar.y, bar.w, bar.h, col(tool_bg, 1.0));
+        self.quad(bar.x, bar.y, bar.w, 1.0 * s, c.control_border);
+
+        let msg = self.msg();
+        let page = self.keybar.page_index(self.ui.mobile_keybar_page) as u8;
+        self.ui.mobile_keybar_page = page;
+        let rows: Vec<Vec<MobileKey>> = self.keybar.rows_for_page(page).to_vec();
+        if rows.is_empty() {
+            return;
+        }
+        let margin = 5.0 * s;
+        let gap = 3.0 * s;
+        let row_h = 34.0 * s;
+        let row_gap = 3.0 * s;
+        let rows_h = rows.len() as f32 * row_h + rows.len().saturating_sub(1) as f32 * row_gap;
+        let top = bar.y + ((bar.h - rows_h) * 0.5).max(0.0);
+        let font = 11.0 * s;
+        let avail_x = bar.x + margin;
+        let avail_w = (bar.w - margin * 2.0).max(1.0);
+
+        struct RowSpec {
+            key: MobileKey,
+            label: String,
+            family: FontFamily,
+            width: f32,
+        }
+        let mut specs: Vec<Vec<RowSpec>> = Vec::with_capacity(rows.len());
+        let mut max_scroll = 0.0_f32;
+        for row in &rows {
+            let mut out = Vec::with_capacity(row.len());
+            let mut content = gap * row.len().saturating_sub(1) as f32;
+            for &key in row {
+                let label = match key {
+                    MobileKey::Copy => msg.copy_action.to_string(),
+                    MobileKey::Paste => msg.paste_action.to_string(),
+                    MobileKey::Hints => msg.key_hints.to_string(),
+                    MobileKey::Zoom => msg.key_zoom.to_string(),
+                    MobileKey::Broadcast => msg.key_broadcast.to_string(),
+                    MobileKey::ReadOnly => msg.key_read_only.to_string(),
+                    _ => crate::mobile_key_label(key),
+                };
+                let family = match key {
+                    MobileKey::Left
+                    | MobileKey::Up
+                    | MobileKey::Down
+                    | MobileKey::Right
+                    | MobileKey::Pipe
+                    | MobileKey::Slash
+                    | MobileKey::Tilde
+                    | MobileKey::Minus
+                    | MobileKey::Backslash
+                    | MobileKey::BraceOpen
+                    | MobileKey::BraceClose
+                    | MobileKey::Colon
+                    | MobileKey::Char(_) => FontFamily::Mono,
+                    _ => FontFamily::Ui,
+                };
+                let natural =
+                    (self.measure_w(&label, family, font) + 14.0 * s).clamp(30.0 * s, 112.0 * s);
+                content += natural;
+                out.push(RowSpec {
+                    key,
+                    label,
+                    family,
+                    width: natural,
+                });
+            }
+            let overflow = (content - avail_w).max(0.0);
+            max_scroll = max_scroll.max(overflow);
+            if overflow <= 0.0 && !out.is_empty() {
+                let extra = (avail_w - content) / out.len() as f32;
+                for spec in &mut out {
+                    spec.width += extra;
+                }
+            }
+            specs.push(out);
+        }
+        self.ui.keybar_max_scroll = max_scroll;
+        self.ui.keybar_scroll = self.ui.keybar_scroll.clamp(0.0, max_scroll);
+        if max_scroll <= 0.0 {
+            self.ui.keybar_scroll = 0.0;
+        }
+        let scroll = self.ui.keybar_scroll;
+
+        for (row_index, row) in specs.into_iter().enumerate() {
+            let row_y = top + row_index as f32 * (row_h + row_gap);
+            let clip = Rect::new(avail_x, row_y, avail_w, row_h);
+            let mut x = avail_x - scroll;
+            for spec in row {
+                let rect = Rect::new(x, row_y, spec.width, row_h);
+                x += spec.width + gap;
+                if rect.right() <= clip.x || rect.x >= clip.right() {
+                    continue;
+                }
+                let active = match spec.key {
+                    MobileKey::Ctrl => self.ui.mobile_ctrl,
+                    MobileKey::Alt => self.ui.mobile_alt,
+                    MobileKey::Shift => self.ui.mobile_shift,
+                    MobileKey::Super => self.ui.mobile_super,
+                    MobileKey::Keyboard => self.ui.mobile_keyboard,
+                    MobileKey::Zoom => self.overlays.zoomed,
+                    MobileKey::Broadcast => self.overlays.broadcast,
+                    MobileKey::ReadOnly => {
+                        self.tabs.get(self.active).is_some_and(|tab| tab.read_only)
+                    }
+                    MobileKey::Hints => self.overlays.hints.is_some(),
+                    _ => false,
+                };
+                let sticky = match spec.key {
+                    MobileKey::Ctrl => self.ui.mobile_ctrl_sticky,
+                    MobileKey::Alt => self.ui.mobile_alt_sticky,
+                    MobileKey::Shift => self.ui.mobile_shift_sticky,
+                    _ => false,
+                };
+                let hovered = self
+                    .ui
+                    .hover
+                    .is_some_and(|(hx, hy)| rect.contains(hx, hy) && clip.contains(hx, hy));
+                let fill = if active {
+                    self.colors.accent_bg
+                } else if hovered {
+                    self.colors.control_bg_hover
+                } else {
+                    self.colors.control_bg
+                };
+                self.rounded(rect.x, rect.y, rect.w, rect.h, 7.0 * s, fill);
+                if sticky {
+                    self.quad(
+                        rect.x + 4.0 * s,
+                        rect.bottom() - 3.0 * s,
+                        rect.w - 8.0 * s,
+                        1.5 * s,
+                        col(c.accent, 1.0),
+                    );
+                }
+                let text_color = if active {
+                    col(c.accent, 1.0)
+                } else {
+                    col(c.fg, 0.92)
+                };
+                let max_text_w = (rect.w - 4.0 * s).max(1.0);
+                let mut label_font = font;
+                let mut tw = self.measure_w(&spec.label, spec.family, label_font);
+                while tw > max_text_w && label_font > 7.0 * s {
+                    label_font = (label_font - 0.5 * s).max(7.0 * s);
+                    tw = self.measure_w(&spec.label, spec.family, label_font);
+                }
+                let line_h = label_font * 1.35;
+                self.text(
+                    rect.x + (rect.w - tw) * 0.5,
+                    rect.y + (rect.h - line_h) * 0.5,
+                    label_font,
+                    text_color,
+                    spec.family,
+                    &spec.label,
+                    active,
+                    Some(clip.tuple()),
+                );
+                self.register(rect, HitAction::MobileKey(spec.key), Some(clip));
+            }
+        }
     }
 
     pub(crate) fn draw_pane_chromes(&mut self) {

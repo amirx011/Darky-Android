@@ -74,7 +74,10 @@ Guest `darky <cmd>` calls Android; each has a `darky-<cmd>` symlink
 - **Drag:** vertical scroll, horizontal select; **pinch:** zoom 10–22 px.
 - **Volume Down/Up:** Ctrl/Alt; **Back:** dismiss overlay/search/settings →
   selection → keyboard, else background.
-- The terminal uses the system soft keyboard; there is no on-screen extra key bar.
+- The bottom keybar ships with two default rows (Esc/Ctrl/Alt/Shift/Tab/arrows/
+  Kbd and Home/End/PgUp/PgDn/Del/Copy/Paste/More); `keybar.properties`
+  (`extra-keys`, Termux-style, 1–4 rows/page, plus optional `extra-keys-2`,
+  `extra-keys-3`, … pages switched by horizontal swipe) customizes keys.
 
 ### Settings
 - **Appearance:** Light/Dark/System; six color families (12 palettes); reset.

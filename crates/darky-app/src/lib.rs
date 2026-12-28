@@ -23,6 +23,7 @@ mod app {
     pub(crate) mod helpers;
     mod input;
     pub(crate) mod input_mapping;
+    pub(crate) mod keybar;
     pub(crate) mod layout;
     mod overlays;
     mod pty;
@@ -40,6 +41,7 @@ mod app {
 pub(crate) use app::export::*;
 pub(crate) use app::helpers::*;
 pub(crate) use app::input_mapping::*;
+pub(crate) use app::keybar::*;
 pub(crate) use app::layout::*;
 pub(crate) use app::search::*;
 pub(crate) use app::selection::*;
@@ -101,9 +103,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
     compute_layout, FrameBuilder, FrameOverlays, GridGeom, HintBadge, HintsOverlay, HitAction,
-    HitBox, Insets, Layout, ListOverlay, ListOverlayItem, MeasureCache, PaletteOverlay, PaneView,
-    Rect, SearchMatch, SearchOverlay, SelectionHandle, SelectionOverlay, SliderKind, SplitHandleUi,
-    UiState, ZmodemConfirmOverlay,
+    HitBox, Insets, Layout, ListOverlay, ListOverlayItem, MeasureCache, MobileKey, PaletteOverlay,
+    PaneView, Rect, SearchMatch, SearchOverlay, SelectionHandle, SelectionOverlay, SliderKind,
+    SplitHandleUi, UiState, ZmodemConfirmOverlay,
 };
 use winit::application::ApplicationHandler;
 #[cfg(not(target_os = "android"))]
@@ -444,6 +446,10 @@ struct App {
     touches: Vec<TouchContact>,
     /// Active two-finger pinch-to-zoom state.
     pinch: Option<PinchState>,
+    /// Editable mobile keybar layout loaded from keybar.properties.
+    keybar: KeybarLayout,
+    /// Hold-to-repeat key and the instant its next repeat fires.
+    keybar_repeat: Option<(MobileKey, Instant)>,
     background: Option<BackgroundImage>,
     /// Last `backgroundImage` path we attempted to load (empty means none),
     /// so `apply_config` does not re-read the PNG on every slider tick.
@@ -468,6 +474,7 @@ struct App {
     last_ctrl_tap: Option<Instant>,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     last_alt_tap: Option<Instant>,
+    last_shift_tap: Option<Instant>,
     /// Active ZModem relay, if any.
     zmodem: Option<zmodem::ZmodemBridge>,
     /// A ZModem transfer waiting for explicit user confirmation.
@@ -528,6 +535,10 @@ struct TouchGesture {
     panel: bool,
     /// Drag started inside an open dropdown menu, so it scrolls the menu rows.
     dropdown: bool,
+    /// Touch started inside the mobile keybar.
+    keybar: bool,
+    /// A horizontal keybar swipe already changed the page.
+    keybar_swiped: bool,
     /// Fractional pixels accumulated while drag-scrolling an overlay.
     scroll_accum: f32,
 }
@@ -636,6 +647,7 @@ impl App {
         let system_light = appearance::detect_system_light();
         let appearance = appearance::SystemAppearance::start(Duration::from_millis(1500));
         let lang = detect_lang();
+        let keybar = load_keybar_layout();
         let window_icon_sources = icons::WindowIconSources::load();
         let mut logos = Vec::new();
         if let Some(img) = logo_image(
@@ -659,6 +671,7 @@ impl App {
             system_light,
             appearance,
             lang,
+            keybar,
             window_icon_sources,
             window_icon_palette,
             logos,
@@ -674,6 +687,7 @@ impl App {
         system_light: Option<bool>,
         appearance: appearance::SystemAppearance,
         lang: Lang,
+        keybar: KeybarLayout,
         window_icon_sources: icons::WindowIconSources,
         window_icon_palette: Option<([u8; 3], [u8; 3])>,
         logos: Vec<Image>,
@@ -786,6 +800,8 @@ impl App {
             touch: None,
             touches: Vec::new(),
             pinch: None,
+            keybar,
+            keybar_repeat: None,
             background: None,
             background_path: String::new(),
             background_generation: 0,
@@ -805,6 +821,7 @@ impl App {
             list_entries: Vec::new(),
             last_ctrl_tap: None,
             last_alt_tap: None,
+            last_shift_tap: None,
             zmodem: None,
             pending_zmodem: None,
             zmodem_pick: None,
@@ -825,6 +842,7 @@ impl App {
             Some(false),
             appearance::SystemAppearance::inert(),
             Lang::En,
+            KeybarLayout::default_layout(),
             icons::WindowIconSources::default(),
             window_icon_palette,
             Vec::new(),
@@ -2766,7 +2784,12 @@ mod tests {
     }
 
     #[test]
-    fn mobile_key_bytes_encode_special_keys_and_kitty_release_events() {
+    fn keybar_swipes_between_three_pages_and_emits_key_release() {
+        assert_eq!(keybar_swipe_page(0, 1, 3), 1);
+        assert_eq!(keybar_swipe_page(2, 1, 3), 0);
+        assert_eq!(keybar_swipe_page(0, -1, 3), 2);
+        assert_eq!(keybar_swipe_page(1, -1, 3), 0);
+
         let plain = Terminal::new(20, 2, 10);
         let press = encode_mobile_key_bytes(&plain, KITTY_KEY_ESCAPE, Some("\x1b".into()), 0);
         assert_eq!(press, b"\x1b");

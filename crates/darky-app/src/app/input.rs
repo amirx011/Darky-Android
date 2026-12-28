@@ -71,6 +71,12 @@ impl App {
         if self.ui.mobile_alt {
             mods |= KITTY_MOD_ALT;
         }
+        if self.ui.mobile_shift {
+            mods |= KITTY_MOD_SHIFT;
+        }
+        if self.ui.mobile_super {
+            mods |= KITTY_MOD_SUPER;
+        }
         mods
     }
 
@@ -87,6 +93,7 @@ impl App {
         }
         self.touches.clear();
         self.pinch = None;
+        self.keybar_repeat = None;
         self.ui.hover = None;
     }
 
@@ -118,10 +125,11 @@ impl App {
     }
 
     /// Pinch zoom is only allowed on the terminal viewport itself; touches
-    /// that begin on settings, dropdown or an overlay must remain ordinary
-    /// multi-touch controls.
+    /// that begin on the keybar, settings, dropdown or an overlay must remain
+    /// ordinary multi-touch controls.
     fn touch_allows_pinch(&self, touch: &TouchGesture) -> bool {
-        !touch.panel
+        !touch.keybar
+            && !touch.panel
             && !touch.dropdown
             && !self.ui.settings_open
             && !self.ui.tab_list_open
@@ -207,6 +215,62 @@ impl App {
         if !self.ui.mobile_alt_sticky {
             self.ui.mobile_alt = false;
         }
+        if !self.ui.mobile_shift_sticky {
+            self.ui.mobile_shift = false;
+        }
+        self.ui.mobile_super = false;
+    }
+
+    /// Emit a repeatable keybar key without clearing non-sticky modifiers so a
+    /// held arrow keeps honouring a latched Ctrl/Alt/Shift.
+    pub(crate) fn repeat_mobile_key(&mut self, key: MobileKey) {
+        let (code, text) = match mobile_key_event(key) {
+            Some(event) => event,
+            None => return,
+        };
+        let mods = self.mobile_key_mods();
+        if self.handle_overlay_ime_key(code, mods) {
+            self.ui.preedit.clear();
+            return;
+        }
+        let bytes = {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            encode_mobile_key_bytes(&tab.terminal, code, text, mods)
+        };
+        if !bytes.is_empty() {
+            self.last_input = Instant::now();
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.selection = None;
+            }
+            self.send_active(&bytes);
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn emit_mobile_key(&mut self, code: u32, text: Option<String>) {
+        let mods = self.mobile_key_mods();
+        if self.handle_overlay_ime_key(code, mods) {
+            self.ui.preedit.clear();
+            self.clear_mobile_key_mods();
+            return;
+        }
+        let bytes = {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            encode_mobile_key_bytes(&tab.terminal, code, text, mods)
+        };
+        self.clear_mobile_key_mods();
+        if !bytes.is_empty() {
+            self.last_input = Instant::now();
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.selection = None;
+            }
+            self.send_active(&bytes);
+        }
+        self.request_redraw();
     }
 
     #[cfg(target_os = "android")]
@@ -236,10 +300,9 @@ impl App {
         self.submit_terminal_input(&bytes);
     }
 
-    /// Route IME special keys (Backspace, Enter, Escape, arrows) to whichever
+    /// Route IME / keybar special keys (Backspace, Enter, Escape, arrows) to whichever
     /// modal/overlay is currently open so soft-keyboard edits never leak into
     /// the background shell.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn handle_overlay_ime_key(&mut self, code: u32, mods: u8) -> bool {
         #[cfg(target_os = "android")]
         if crate::android::guest_setup_modal_active() {
@@ -550,7 +613,6 @@ impl App {
         self.emit_ime_key(KITTY_KEY_ENTER, Some("\r".to_string()), 0);
     }
 
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn toggle_mobile_modifier(&mut self, ctrl: bool, now: Instant) {
         let double_tap = Duration::from_millis(400);
         if ctrl {
@@ -589,6 +651,119 @@ impl App {
             self.last_alt_tap = self.ui.mobile_alt.then_some(now);
         }
         self.request_redraw();
+    }
+
+    pub(crate) fn toggle_mobile_shift(&mut self, now: Instant) {
+        let double_tap = Duration::from_millis(400);
+        if self.ui.mobile_shift_sticky {
+            self.ui.mobile_shift_sticky = false;
+            self.ui.mobile_shift = false;
+            self.last_shift_tap = None;
+        } else if self.ui.mobile_shift
+            && self
+                .last_shift_tap
+                .is_some_and(|at| now.saturating_duration_since(at) < double_tap)
+        {
+            self.ui.mobile_shift_sticky = true;
+            self.ui.mobile_shift = true;
+            self.last_shift_tap = None;
+        } else {
+            self.ui.mobile_shift = !self.ui.mobile_shift;
+            self.ui.mobile_shift_sticky = false;
+            self.last_shift_tap = self.ui.mobile_shift.then_some(now);
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn handle_mobile_key(&mut self, key: MobileKey, event_loop: &dyn ActiveEventLoop) {
+        match key {
+            MobileKey::Ctrl => self.toggle_mobile_modifier(true, Instant::now()),
+            MobileKey::Alt => self.toggle_mobile_modifier(false, Instant::now()),
+            MobileKey::Shift => self.toggle_mobile_shift(Instant::now()),
+            MobileKey::Super => {
+                self.ui.mobile_super = !self.ui.mobile_super;
+                self.request_redraw();
+            }
+            MobileKey::Copy => {
+                self.clear_mobile_key_mods();
+                self.copy_selection();
+            }
+            MobileKey::Paste => {
+                self.clear_mobile_key_mods();
+                self.paste_into_terminal();
+            }
+            MobileKey::Keyboard => {
+                self.clear_mobile_key_mods();
+                let show = !self.ui.mobile_keyboard;
+                self.set_soft_keyboard(show);
+            }
+            MobileKey::Pipe => self.emit_mobile_key('|' as u32, Some("|".to_string())),
+            MobileKey::Slash => self.emit_mobile_key('/' as u32, Some("/".to_string())),
+            MobileKey::Tilde => self.emit_mobile_key('~' as u32, Some("~".to_string())),
+            MobileKey::Minus => self.emit_mobile_key('-' as u32, Some("-".to_string())),
+            MobileKey::Backslash => self.emit_mobile_key('\\' as u32, Some("\\".to_string())),
+            MobileKey::BraceOpen => self.emit_mobile_key('{' as u32, Some("{".to_string())),
+            MobileKey::BraceClose => self.emit_mobile_key('}' as u32, Some("}".to_string())),
+            MobileKey::Colon => self.emit_mobile_key(':' as u32, Some(":".to_string())),
+            MobileKey::Char(ch) => self.emit_mobile_key(ch as u32, Some(ch.to_string())),
+            MobileKey::More => {
+                self.clear_mobile_key_mods();
+                if self.palette_open {
+                    self.close_palette();
+                } else {
+                    self.open_palette();
+                }
+            }
+            MobileKey::Hints => {
+                self.clear_mobile_key_mods();
+                self.open_hints();
+            }
+            MobileKey::Zoom => {
+                self.clear_mobile_key_mods();
+                self.toggle_pane_zoom();
+            }
+            MobileKey::Broadcast => {
+                self.clear_mobile_key_mods();
+                self.broadcast = match self.broadcast {
+                    BroadcastMode::Off => BroadcastMode::AllTabs,
+                    _ => BroadcastMode::Off,
+                };
+                self.request_redraw();
+            }
+            MobileKey::ReadOnly => {
+                self.clear_mobile_key_mods();
+                self.toggle_read_only();
+            }
+            MobileKey::Esc
+            | MobileKey::Tab
+            | MobileKey::Left
+            | MobileKey::Up
+            | MobileKey::Down
+            | MobileKey::Right
+            | MobileKey::Home
+            | MobileKey::End
+            | MobileKey::PgUp
+            | MobileKey::PgDn
+            | MobileKey::Delete
+            | MobileKey::Insert
+            | MobileKey::F1
+            | MobileKey::F2
+            | MobileKey::F3
+            | MobileKey::F4
+            | MobileKey::F5
+            | MobileKey::F6
+            | MobileKey::F7
+            | MobileKey::F8
+            | MobileKey::F9
+            | MobileKey::F10
+            | MobileKey::F11
+            | MobileKey::F12 => {
+                if let Some((code, text)) = mobile_key_event(key) {
+                    let _ = event_loop;
+                    self.emit_mobile_key(code, text);
+                }
+            }
+        }
     }
 
     fn combined_hardware_mods(&self) -> ModifiersState {
@@ -962,6 +1137,12 @@ impl App {
         if self.ui.mobile_alt {
             effective_mods |= ModifiersState::ALT;
         }
+        if self.ui.mobile_shift {
+            effective_mods |= ModifiersState::SHIFT;
+        }
+        if self.ui.mobile_super {
+            effective_mods |= ModifiersState::META;
+        }
         let input = build_key_input(&event, effective_mods, kitty_active);
         let bytes = {
             let Some(tab) = self.tabs.get(self.active) else {
@@ -1018,8 +1199,8 @@ impl App {
         self.request_redraw();
     }
 
-    /// Handle a single-letter Ctrl/Alt combo committed through the IME
-    /// while a text overlay is open. Returns true when consumed.
+    /// Handle a single-letter Ctrl/Alt keybar combo committed through the
+    /// IME while a text overlay is open. Returns true when consumed.
     fn overlay_ime_shortcut(&mut self, text: &str) -> bool {
         let mods = self.mobile_key_mods();
         let ctrl = (mods & KITTY_MOD_CTRL) != 0;
@@ -1122,8 +1303,8 @@ impl App {
         }
         // Soft keyboards usually deliver characters as key events, but some
         // (gesture typing, clipboard suggestions) send an IME commit instead.
-        // Honor mobile Ctrl/Alt latches and preserve sticky modifiers via
-        // `clear_mobile_key_mods`.
+        // Honor all mobile keybar latches (Ctrl/Alt/Shift/Super) and preserve
+        // sticky modifiers via `clear_mobile_key_mods`.
         let mobile_mods = self.mobile_key_mods();
         if mobile_mods != 0 {
             let mut kitty_mods = mobile_mods;
@@ -1390,6 +1571,9 @@ impl App {
                             HitAction::PaletteItem(_) | HitAction::PaletteClose => {
                                 self.handle_hit(hit, x, y, event_loop);
                             }
+                            HitAction::MobileKey(key) => {
+                                self.handle_mobile_key(key, event_loop);
+                            }
                             HitAction::Noop =>
                             {
                                 #[cfg(target_os = "android")]
@@ -1416,6 +1600,9 @@ impl App {
                                 self.handle_hit(hit, x, y, event_loop);
                             }
                             HitAction::Noop => {}
+                            HitAction::MobileKey(key) => {
+                                self.handle_mobile_key(key, event_loop);
+                            }
                             _ => {
                                 self.ui.tab_list_open = false;
                                 self.request_redraw();
@@ -1434,7 +1621,8 @@ impl App {
                             | HitAction::HintOpen(_)
                             | HitAction::HintCopy(_)
                             | HitAction::HintPaste(_)
-                            | HitAction::HintClose => {
+                            | HitAction::HintClose
+                            | HitAction::MobileKey(_) => {
                                 self.handle_hit(hit, x, y, event_loop);
                             }
                             HitAction::Noop => {}
@@ -1457,6 +1645,9 @@ impl App {
                                 if !self.ui.mobile_keyboard {
                                     self.set_soft_keyboard(true);
                                 }
+                            }
+                            HitAction::MobileKey(key) => {
+                                self.handle_mobile_key(key, event_loop);
                             }
                             _ => self.close_list(),
                         }
@@ -1722,6 +1913,7 @@ impl App {
                     if let Some(touch) = self.touch.as_mut() {
                         touch.moved = true;
                     }
+                    self.keybar_repeat = None;
                     if pinch_ok {
                         self.update_pinch();
                     } else {
@@ -1772,6 +1964,8 @@ impl App {
                             mouse_sent: false,
                             panel: true,
                             dropdown: true,
+                            keybar: false,
+                            keybar_swiped: false,
                             scroll_accum: 0.0,
                         });
                         return true;
@@ -1797,6 +1991,37 @@ impl App {
                             mouse_sent: false,
                             panel: true,
                             dropdown: false,
+                            keybar: false,
+                            keybar_swiped: false,
+                            scroll_accum: 0.0,
+                        });
+                        return true;
+                    }
+                }
+                if self.ui.keybar_rect.is_some_and(|rect| rect.contains(x, y)) {
+                    let keybar_hit = self
+                        .ui
+                        .hit_at(x, y)
+                        .is_some_and(|hit| matches!(hit.action, HitAction::MobileKey(_)));
+                    if keybar_hit || self.ui.hit_at(x, y).is_none() {
+                        self.touch_contact_press(finger_id, x, y);
+                        self.touch = Some(TouchGesture {
+                            finger: finger_id,
+                            start: (x, y),
+                            last: (x, y),
+                            started: Instant::now(),
+                            moved: false,
+                            long_press: false,
+                            mode: TouchMode::Tap,
+                            cell: None,
+                            anchor: None,
+                            initial_selection: None,
+                            mouse_passthrough: false,
+                            mouse_sent: false,
+                            panel: false,
+                            dropdown: false,
+                            keybar: true,
+                            keybar_swiped: false,
                             scroll_accum: 0.0,
                         });
                         return true;
@@ -1819,6 +2044,8 @@ impl App {
                         mouse_sent: false,
                         panel: true,
                         dropdown: false,
+                        keybar: false,
+                        keybar_swiped: false,
                         scroll_accum: 0.0,
                     });
                     return true;
@@ -1867,6 +2094,8 @@ impl App {
                     mouse_sent: false,
                     panel: false,
                     dropdown: false,
+                    keybar: false,
+                    keybar_swiped: false,
                     scroll_accum: 0.0,
                 });
                 true
@@ -1886,6 +2115,7 @@ impl App {
                     self.request_redraw();
                     return true;
                 }
+                self.keybar_repeat = None;
                 let Some(touch) = self.touch.take() else {
                     return false;
                 };
@@ -1894,6 +2124,17 @@ impl App {
                     return false;
                 }
                 let now = Instant::now();
+                if touch.keybar {
+                    if !touch.moved && !touch.long_press {
+                        if let Some(hit) = self.ui.hit_at(touch.start.0, touch.start.1).cloned() {
+                            if let HitAction::MobileKey(key) = hit.action {
+                                self.handle_mobile_key(key, event_loop);
+                            }
+                        }
+                    }
+                    self.request_redraw();
+                    return true;
+                }
                 if touch.panel {
                     if !touch.moved {
                         if self.overlay_touch_active() {
@@ -2021,7 +2262,8 @@ impl App {
                     | HitAction::TabListDismiss
                     | HitAction::TabListToggle
                     | HitAction::TabListScrollUp
-                    | HitAction::TabListScrollDown => {
+                    | HitAction::TabListScrollDown
+                    | HitAction::MobileKey(_) => {
                         self.handle_hit(hit, x, y, event_loop);
                     }
                     HitAction::Noop => {}
@@ -2050,6 +2292,7 @@ impl App {
                             self.set_soft_keyboard(true);
                         }
                     }
+                    HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
                     _ => self.close_list(),
                 },
                 None => self.close_list(),
@@ -2069,6 +2312,7 @@ impl App {
                             self.set_soft_keyboard(true);
                         }
                     }
+                    HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
                     _ => self.close_palette(),
                 },
                 None => self.close_palette(),
@@ -2110,10 +2354,58 @@ impl App {
     /// Turn a stationary press on the terminal into word selection. Runs from
     /// `about_to_wait` once the finger has been held for `TOUCH_LONG_PRESS`.
     pub(crate) fn trigger_touch_long_press(&mut self) {
+        if self
+            .touch
+            .as_ref()
+            .is_some_and(|touch| touch.keybar && !touch.moved && !touch.long_press)
+        {
+            let Some((sx, sy)) = self.touch.as_ref().map(|touch| touch.start) else {
+                return;
+            };
+            let Some(hit) = self.ui.hit_at(sx, sy).cloned() else {
+                return;
+            };
+            if let HitAction::MobileKey(key) = hit.action {
+                if keybar_key_repeats(key) {
+                    // Held cursor/editing keys begin repeating immediately
+                    // after the long-press threshold; release stops the timer.
+                    self.repeat_mobile_key(key);
+                    self.keybar_repeat = Some((key, Instant::now() + KEYBAR_REPEAT_INTERVAL));
+                    if let Some(touch) = self.touch.as_mut() {
+                        touch.long_press = true;
+                    }
+                    self.request_redraw();
+                    return;
+                }
+                match key {
+                    MobileKey::Ctrl => {
+                        self.ui.mobile_ctrl = true;
+                        self.ui.mobile_ctrl_sticky = true;
+                        self.last_ctrl_tap = None;
+                    }
+                    MobileKey::Alt => {
+                        self.ui.mobile_alt = true;
+                        self.ui.mobile_alt_sticky = true;
+                        self.last_alt_tap = None;
+                    }
+                    MobileKey::Shift => {
+                        self.ui.mobile_shift = true;
+                        self.ui.mobile_shift_sticky = true;
+                        self.last_shift_tap = None;
+                    }
+                    _ => return,
+                }
+                if let Some(touch) = self.touch.as_mut() {
+                    touch.long_press = true;
+                }
+                self.request_redraw();
+            }
+            return;
+        }
         let Some((row, col)) = self
             .touch
             .as_ref()
-            .filter(|touch| !touch.panel && !touch.moved && !touch.long_press)
+            .filter(|touch| !touch.panel && !touch.keybar && !touch.moved && !touch.long_press)
             .and_then(|touch| touch.cell)
         else {
             return;
@@ -2166,6 +2458,53 @@ impl App {
         }
         let dx = x - touch.start.0;
         let dy = y - touch.start.1;
+        if touch.keybar {
+            if !touch.moved {
+                if dx.abs() < slop && dy.abs() < slop {
+                    self.touch = Some(touch);
+                    return;
+                }
+                touch.moved = true;
+            }
+            let delta_x = x - touch.last.0;
+            touch.last = (x, y);
+            let pages = self.keybar.page_count();
+            if pages > 1 {
+                // Swipe left/right to move to the next/previous page; no
+                // numbered page toggle is drawn on the bar.
+                if !touch.keybar_swiped {
+                    let threshold = slop * 2.0;
+                    let delta = if dx <= -threshold {
+                        1
+                    } else if dx >= threshold {
+                        -1
+                    } else {
+                        0
+                    };
+                    if delta != 0 {
+                        self.ui.mobile_keybar_page =
+                            keybar_swipe_page(self.ui.mobile_keybar_page, delta, pages);
+                        self.ui.keybar_scroll = 0.0;
+                        touch.keybar_swiped = true;
+                        self.touch = Some(touch);
+                        self.request_redraw();
+                        return;
+                    }
+                }
+                self.touch = Some(touch);
+                return;
+            }
+            if self.ui.keybar_max_scroll > 0.0 {
+                // Single page with wide configured rows: drag scrolls the row.
+                let next = (self.ui.keybar_scroll - delta_x).clamp(0.0, self.ui.keybar_max_scroll);
+                if (next - self.ui.keybar_scroll).abs() > 0.01 {
+                    self.ui.keybar_scroll = next;
+                    self.request_redraw();
+                }
+            }
+            self.touch = Some(touch);
+            return;
+        }
         if !touch.moved {
             if dx.abs() < slop && dy.abs() < slop {
                 self.touch = Some(touch);
@@ -2564,6 +2903,54 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keybar_touch(finger: FingerId) -> TouchGesture {
+        TouchGesture {
+            finger,
+            start: (80.0, 700.0),
+            last: (80.0, 700.0),
+            started: Instant::now(),
+            moved: false,
+            long_press: false,
+            mode: TouchMode::Tap,
+            cell: None,
+            anchor: None,
+            initial_selection: None,
+            mouse_passthrough: false,
+            mouse_sent: false,
+            panel: false,
+            dropdown: false,
+            keybar: true,
+            keybar_swiped: false,
+            scroll_accum: 0.0,
+        }
+    }
+
+    #[test]
+    fn keybar_multi_touch_pinch_is_ignored_and_font_size_stays() {
+        let mut app = App::new_for_test();
+        let initial_font = app.config.font_size;
+        let primary = FingerId::from_raw(1);
+        let second = FingerId::from_raw(2);
+
+        app.touch = Some(keybar_touch(primary));
+        app.touch_contact_press(primary, 80.0, 700.0);
+        // Second finger touchdown while the primary gesture is on the keybar.
+        app.touch_contact_press(second, 220.0, 560.0);
+
+        assert!(
+            !app.touch_allows_pinch(app.touch.as_ref().expect("primary touch")),
+            "keybar gestures must not start pinch zoom"
+        );
+        app.update_pinch();
+        assert!(app.pinch.is_none());
+        assert_eq!(app.config.font_size, initial_font);
+
+        // Even moving both fingers apart must not change the font size.
+        app.handle_touch_moved(second, 380.0, 420.0);
+        assert!(app.pinch.is_none());
+        assert_eq!(app.config.font_size, initial_font);
+    }
 
     #[test]
     fn ime_grace_window_ignores_stale_not_visible_report() {

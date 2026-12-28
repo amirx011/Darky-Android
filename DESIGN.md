@@ -96,7 +96,7 @@ across backgrounding so tabs and shells survive relaunch.
 ## System bars, IME, touch and selection
 
 The surface is full-screen and the background fills all of it; the toolbar,
-terminal and settings card are laid out inside `ui::Insets`
+terminal, settings card and bottom keybar are laid out inside `ui::Insets`
 derived from `content_rect()`/`content_insets()` each frame, covering display
 cutouts, status/navigation bars and the soft keyboard. The Activity installs a
 tiny focusable `DarkyImeView` (`onCheckIsTextEditor` true) with a
@@ -119,9 +119,18 @@ system Back can hide the keyboard without delivering a key event.
 The desktop title bar and window controls are hidden. The top toolbar keeps
 tab chips, new tab, search, command palette and settings; when tabs do not fit
 at the 56dp floor they collapse behind a `⋯` button that opens a scrollable
-tab list instead of clipping them. Android has no on-screen extra key bar;
-text entry uses the system soft keyboard. Volume Down toggles Ctrl and Volume
-Up toggles Alt for the next key or IME commit. Touch gestures distinguish tap
+tab list instead of clipping them. The bottom keybar is loaded from
+`keybar.properties` (`extra-keys` syntax similar to `termux.properties`, or
+`DARKY_KEYBAR_CONFIG`) and supports 1–4 rows per page, custom `Char` keys,
+whitespace tokens and mapping of named keys. Wide rows scroll horizontally;
+when multiple pages are configured (`extra-keys-2`, `extra-keys-3`, …), a
+horizontal swipe on the bar changes pages instead of drawing a numbered page
+switch. Without a config it has one page: `Esc`, `Ctrl`, `Alt`, `Shift`,
+`Tab`, arrows, `Kbd`, and a second row with `Home`, `End`, `PgUp`, `PgDn`,
+`Del`, localized `Copy`/`Paste` and `More` (palette). `Ctrl`/`Alt`/`Shift`
+latch for the next key or IME commit. Repeatable keys (arrows, Home/End,
+PgUp/PgDn, Del) auto-repeat every 65 ms while held. On Android, Volume Down
+toggles Ctrl and Volume Up toggles Alt. Touch gestures distinguish tap
 (open keyboard / clear selection), vertical drag (scrollback or settings
 panel), horizontal drag (selection), two-finger pinch (live font-size zoom in
 the 10–22 range), long press (word selection), double tap (word) and triple
