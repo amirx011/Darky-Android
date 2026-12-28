@@ -99,21 +99,18 @@ Host `darky` binary (not guest helper): `darky ssh` / `darky sftp`
 
 - **Trust model:** `proot` is a compatibility layer, not a security sandbox;
   guest code shares the Android app UID. Treat guest scripts/packages with the
-  same trust level as Darky itself. See
-  [`docs/security/threat-model.md`](docs/security/threat-model.md) for assets,
-  adversaries, trust boundaries, and explicit non-guarantees.
+  same trust level as Darky itself.
 - **Data and privacy:** no telemetry/analytics/crash reporting or background
   network calls; `allowBackup="false"` plus `backup_rules.xml` /
   `data_extraction_rules.xml` exclude every backup and device-to-device
   domain; cleartext traffic disabled; `shared_prefs` and guest files are not
   exposed to other apps except through system-gated SAF/URI grants.
   Notification contents are marked private with a redacted lock-screen public
-  version; clipboard cache is cleared on pause/stop; see
-  [`docs/security/privacy.md`](docs/security/privacy.md).
+  version; clipboard cache is cleared on pause/stop.
 - **Permissions:** `MANAGE_EXTERNAL_STORAGE`/legacy storage support the
   optional `/sdcard` guest mount; notifications, foreground service, wake
-  lock, vibration, boot notification, and network permissions are explained
-  in the privacy document.
+  lock, vibration, boot notification, and network permissions support the
+  terminal and guest runtime.
 - **Terminal hardening:** OSC 52 writes opt-in, reads Off/Ask/On and honored by
   the guest helper; unsafe paste confirms; ZModem confirms transfers with
   `rz -R` restricted mode; Kitty/Sixel/URI size caps; strict URL allowlists.
@@ -129,8 +126,7 @@ Host `darky` binary (not guest helper): `darky ssh` / `darky sftp`
   running first.
 - **Guest updates:** Debian APT sources use HTTPS; the rootfs is refreshed per
   release, scanned with Trivy for HIGH/CRITICAL CVEs, and published with
-  CycloneDX SBOMs (see
-  [`docs/security/rootfs-cve-process.md`](docs/security/rootfs-cve-process.md)).
+  CycloneDX SBOMs.
 - **Updates and verification:** download only from GitHub Releases; verify
   `SHA256SUMS`, the signing certificate fingerprint in release notes, and
   `gh attestation verify`. Never install a debug-signed APK as a stable
@@ -138,11 +134,7 @@ Host `darky` binary (not guest helper): `darky ssh` / `darky sftp`
   [`packaging/RELEASE.md`](packaging/RELEASE.md) (key backup/rotation,
   incident response, Play App Signing notes).
 - **Reporting:** report vulnerabilities privately via GitHub Security
-  Advisories (`SECURITY.md`); see also
-  [`docs/security/unsafe-audit.md`](docs/security/unsafe-audit.md),
-  [`docs/security/supply-chain.md`](docs/security/supply-chain.md), and the
-  MASTG assessment summary in
-  [`docs/security/mastg-assessment.md`](docs/security/mastg-assessment.md).
+  Advisories (`SECURITY.md`).
 
 ## Build from Source
 ```bash

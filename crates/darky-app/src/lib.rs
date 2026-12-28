@@ -1,7 +1,7 @@
 //! Darky — native GPU terminal app (winit + wgpu + darky-term).
 
 // The desktop/host build has no unsafe blocks. Android-only JNI/libc glue is
-// audited separately in docs/security/unsafe-audit.md.
+// audited separately during security review.
 #![cfg_attr(not(target_os = "android"), forbid(unsafe_code))]
 
 #[cfg(target_os = "android")]

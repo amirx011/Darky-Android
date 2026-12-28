@@ -32,7 +32,7 @@ class VendorPatchTests(unittest.TestCase):
         )
         patch_notes = (ROOT / "vendor/glyphon/PATCH.md").read_text(encoding="utf-8")
         self.assertIn("@invariant", patch_notes)
-        self.assertIn("docs/security/unsafe-audit.md", patch_notes)
+        self.assertIn("audited during security review", patch_notes)
 
     def test_dependabot_covers_rust_actions_and_python(self) -> None:
         dependabot = (ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")

@@ -1,8 +1,7 @@
 # MASTG attacker test fixture
 
 `attacker/` contains the source of the tiny debug-signed `dev.darky.attacker`
-APK used for the dynamic checks recorded in
-[`docs/security/mastg-assessment.md`](../../docs/security/mastg-assessment.md).
+APK used for internal dynamic MASTG-style checks.
 
 It is **not** part of the Darky build or release pipeline and must never be
 signed with the release key or shipped. It is kept here so the checks can be

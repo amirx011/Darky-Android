@@ -16,8 +16,7 @@ in `vendor/glyphon/src/shader.wgsl`).
 
 - The patch touches only `src/shader.wgsl`; the two existing `unsafe` blocks
   in the vendored crate (`Viewport::update` and `TextRenderer::prepare`) are
-  unchanged upstream code and are audited in
-  [`docs/security/unsafe-audit.md`](../../docs/security/unsafe-audit.md).
+  unchanged upstream code and are audited during security review.
 - Removing `@invariant` affects only shader optimization/consistency hints;
   it does not change vertex layout, buffer sizes, or memory safety.
 - `cargo deny check` and the workspace tests build against this path; the

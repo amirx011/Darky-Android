@@ -51,11 +51,10 @@ gh attestation verify darky-android-<version>-arm64-v8a.apk \
   --repo amirx011/Darky-Android
 ```
 
-The guest rootfs SBOM/CVE report and rust SBOM are attached to the release;
-see [`docs/security/rootfs-cve-process.md`](../docs/security/rootfs-cve-process.md)
-for triage and the refresh process, and
-[`docs/security/supply-chain.md`](../docs/security/supply-chain.md) for
-Dependabot/Actions/dependency policy.
+The guest rootfs SBOM/CVE report and Rust SBOM are attached to the release.
+Triage HIGH/CRITICAL findings, refresh the rootfs, bump `VERSION`, and publish
+a new release with updated reports. Dependabot covers Cargo, GitHub Actions,
+and pip; Actions remain pinned to full commit SHAs.
 
 ## Signing key custody, backup, rotation, and incident response
 
@@ -114,10 +113,9 @@ Dependabot/Actions/dependency policy.
   fresh keys. Because Actions are SHA-pinned and permissions are least
   privilege, prefer fixing the workflow and rotating secrets over force-pushing
   history.
-- **Guest rootfs CVE:** follow
-  [`docs/security/rootfs-cve-process.md`](../docs/security/rootfs-cve-process.md):
-  refresh the rootfs, bump `VERSION`, rebuild, and publish a new release with
-  updated SBOM/CVE report; publish an advisory when users need to update.
+- **Guest rootfs CVE:** refresh the rootfs, bump `VERSION`, rebuild, and
+  publish a new release with an updated SBOM/CVE report; publish an advisory
+  when users need to update.
 - **Release removal/advisory:** if a release must be withdrawn, delete or
   mark the GitHub release as pre-release/draft, keep the tag history, open a
   GitHub Security Advisory (private if not yet fixed, public once fixed), and
