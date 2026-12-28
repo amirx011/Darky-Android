@@ -169,7 +169,12 @@ jobs:
           "$bt/zipalign" -c -P 16 -v 4 "$apk" >/dev/null
           "$bt/apksigner" verify --verbose "$apk"
           certs="$("$bt/apksigner" verify --print-certs "$apk")"
-          fingerprint="$(printf '%s\n' "$certs" | awk -F': ' '/certificate SHA-256 digest:/ {print $2; exit}' | tr -d '[:space:]')"
+          # apksigner output differs across build-tools versions:
+          # "Signer #1 certificate SHA-256 digest: ..." (<=36) versus
+          # "V3.0 Signer: certificate SHA-256 digest: ..." (37+).
+          fingerprint="$(printf '%s\n' "$certs" |
+            sed -nE 's/.*certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F]{64}).*/\1/p' |
+            head -n1 | tr '[:upper:]' '[:lower:]')"
           case "$fingerprint" in
             [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*)
               if [ "${#fingerprint}" -ne 64 ]; then
