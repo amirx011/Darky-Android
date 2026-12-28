@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/amirx011/Darky-Android/releases/latest"><img src="https://img.shields.io/github/v/release/amirx011/Darky-Android?label=download"></a>
+  <a href="https://amirx011.github.io/Root-Store/#apps"><img src="https://img.shields.io/badge/Root%20Store-download%20apps-c8f24e?style=flat&amp;labelColor=0b0d0c" alt="Root Store: download apps"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-3ddc84.svg">
   <img src="https://img.shields.io/badge/ABIs-arm64--v8a%20%7C%20x86__64-555.svg">
