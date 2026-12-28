@@ -1,10 +1,14 @@
 [package]
 name = "darky"
-version = "1.0.0"
+version = "1.0.1"
 rust-version = "1.90"
 edition = "2021"
 description = "Darky — a native GPU-accelerated terminal emulator"
 license = "GPL-3.0-or-later"
+
+[features]
+# Read-only entry points used by the cargo-fuzz targets under `fuzz/`.
+fuzzing = []
 
 [lib]
 name = "darky_app"
@@ -16,9 +20,9 @@ name = "darky"
 path = "src/main.rs"
 
 [dependencies]
-darky-core = { path = "../darky-core", version = "1.0.0" }
-darky-term = { path = "../darky-term", version = "1.0.0" }
-darky-render = { path = "../darky-render", version = "1.0.0" }
+darky-core = { path = "../darky-core", version = "1.0.1" }
+darky-term = { path = "../darky-term", version = "1.0.1" }
+darky-render = { path = "../darky-render", version = "1.0.1" }
 base64 = "0.22"
 winit = { version = "=0.31.0-beta.5", features = ["android-native-activity"] }
 wgpu = "30"

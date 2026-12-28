@@ -21,15 +21,16 @@ use darky_term::{
     Placement, ShellMark, Terminal,
 };
 use std::collections::HashMap;
-use unicode_bidi::{BidiClass, BidiInfo};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod bidi;
 mod layout;
 mod overlays;
 mod settings;
 mod terminal_view;
 mod toolbar;
 
+pub(crate) use bidi::*;
 pub(crate) use layout::*;
 pub(crate) use overlays::*;
 #[cfg(test)]
@@ -655,68 +656,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    fn cell_line(text: &str, cols: usize) -> Vec<Option<char>> {
-        text.chars()
-            .map(Some)
-            .chain(std::iter::repeat_n(
-                Some(' '),
-                cols.saturating_sub(text.chars().count()),
-            ))
-            .take(cols)
-            .collect()
-    }
-
-    #[test]
-    fn bidi_mask_groups_rtl_words_spaces_and_punctuation() {
-        let line = cell_line("سلام دنیا!", 20);
-        let mask = rtl_run_mask(&line);
-        // The whole phrase including the internal space and trailing `!`
-        // shapes as one RTL run.
-        assert!(mask[..10].iter().all(|in_run| *in_run));
-        // Trailing blank grid cells stay out of the run.
-        assert!(mask[10..].iter().all(|in_run| !*in_run));
-    }
-
-    #[test]
-    fn bidi_mask_keeps_ltr_prefix_separate_and_includes_neutral_wrapping() {
-        let line = cell_line("user سلام!", 16);
-        let mask = rtl_run_mask(&line);
-        assert!(mask[..5].iter().all(|in_run| !*in_run));
-        assert!(mask[5..10].iter().all(|in_run| *in_run));
-        assert!(mask[10..].iter().all(|in_run| !*in_run));
-
-        let wrapped = cell_line("(سلام)", 8);
-        let mask = rtl_run_mask(&wrapped);
-        assert!(mask[..6].iter().all(|in_run| *in_run));
-        assert!(mask[6..].iter().all(|in_run| !*in_run));
-
-        let ascii = cell_line("plain text", 12);
-        assert!(rtl_run_mask(&ascii).iter().all(|in_run| !*in_run));
-    }
-
-    #[test]
-    fn bidi_mask_handles_mixed_digits_and_hidden_spacers() {
-        let line = vec![
-            Some('س'),
-            Some('ا'),
-            Some('ل'),
-            Some(' '),
-            Some('1'),
-            Some('4'),
-            Some('0'),
-            Some('4'),
-            Some('!'),
-            Some(' '),
-            Some(' '),
-            None,
-        ];
-        let mask = rtl_run_mask(&line);
-        assert!(mask[..9].iter().all(|in_run| *in_run));
-        assert!(!mask[9]);
-        assert!(!mask[10]);
-        assert!(!mask[11]);
     }
 
     #[test]

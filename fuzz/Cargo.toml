@@ -1,0 +1,52 @@
+[package]
+name = "darky-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+darky = { path = "../crates/darky-app", features = ["fuzzing"] }
+darky-core = { path = "../crates/darky-core" }
+darky-term = { path = "../crates/darky-term" }
+
+[[bin]]
+name = "term_parser"
+path = "fuzz_targets/term_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "helper_proto"
+path = "fuzz_targets/helper_proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_parsers"
+path = "fuzz_targets/config_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "archive_paths"
+path = "fuzz_targets/archive_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kitty_zmodem"
+path = "fuzz_targets/kitty_zmodem.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

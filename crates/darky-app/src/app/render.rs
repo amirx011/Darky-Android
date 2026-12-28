@@ -186,8 +186,14 @@ impl App {
             self.last_rows = rows;
             if let Some(tab) = self.tabs.get(self.active) {
                 let (cx, cy) = tab.terminal.cursor_position();
+                let cursor_visual = self
+                    .ui
+                    .row_maps
+                    .get(cy)
+                    .map(|map| map.logical_to_visual(cx))
+                    .unwrap_or(cx);
                 let pad = layout.pad;
-                let x = rect.x + pad + cx as f32 * layout.cell_w;
+                let x = rect.x + pad + cursor_visual as f32 * layout.cell_w;
                 let y = rect.y + pad + cy as f32 * layout.cell_h;
                 #[allow(deprecated)]
                 window.set_ime_cursor_area(

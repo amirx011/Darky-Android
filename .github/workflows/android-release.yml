@@ -25,39 +25,52 @@ concurrency:
 
 jobs:
   verify:
-    uses: ./.github/workflows/ci.yml
+    # GitHub requires the ./.github path form for local reusable workflows;
+    # zizmor's $/ suggestion is not accepted by actionlint/GitHub here.
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
 
   build:
     name: Build Android APK (${{ matrix.abi }})
     needs: [verify]
     runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - abi: arm64-v8a
+            guest_abi: aarch64
             rust_target: aarch64-linux-android
           - abi: x86_64
+            guest_abi: x86_64
             rust_target: x86_64-linux-android
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.rust_target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: android-${{ matrix.rust_target }}
+          # Release builds only restore caches; PR/main jobs populate them.
+          lookup-only: true
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
         with:
           packages: 'platforms;android-36 build-tools;36.0.0 ndk;28.2.13676358'
 
@@ -67,10 +80,12 @@ jobs:
           sudo apt-get install -y build-essential proot make curl file patch podman
 
       - name: Cache Debian guest assets and upstream sources
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/darky/android
-          key: darky-android-${{ runner.os }}-${{ hashFiles('scripts/android-rootfs.py', 'scripts/build-android-runtime.sh', 'scripts/build-android-helper.sh', 'packaging/android-runtime/**', 'packaging/android-helper/**', '.github/workflows/android-release.yml') }}
+          key: darky-android-${{ runner.os }}-v${{ hashFiles('VERSION', 'scripts/android-rootfs.py', 'scripts/build-android-runtime.sh', 'scripts/build-android-helper.sh', 'packaging/android-runtime/**', 'packaging/android-helper/**', '.github/workflows/android-release.yml') }}
+          # Never write release caches from a tag/dispatch run; only restore.
+          lookup-only: true
 
       - name: Install pinned QEMU for arm64 guest staging
         if: matrix.rust_target == 'aarch64-linux-android'
@@ -80,7 +95,7 @@ jobs:
           if [ ! -x "$qemu" ]; then
             tmp="$(mktemp -d)"
             trap 'rm -rf "$tmp"' EXIT
-            url="http://deb.debian.org/debian/pool/main/q/qemu/qemu-user_10.0.13%2bds-0%2bdeb13u1_amd64.deb"
+            url="https://deb.debian.org/debian/pool/main/q/qemu/qemu-user_10.0.13%2bds-0%2bdeb13u1_amd64.deb"
             curl -fsSL "$url" -o "$tmp/qemu-user.deb"
             echo "ca6ede739327a20ae5a3498230c8a3a9a072c586e131bc6bcc1201eb1725e336  $tmp/qemu-user.deb" | sha256sum -c -
             mkdir -p "$(dirname "$qemu")"
@@ -111,6 +126,12 @@ jobs:
             exit 1
           }
 
+      - name: Reject debug-signed published releases
+        if: github.event.inputs.allow_debug_sign == 'true' && (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true')
+        run: |
+          echo "allow_debug_sign cannot be combined with a tag build or publish_release=true" >&2
+          exit 1
+
       - name: Build signed Android APK
         env:
           DARKY_ANDROID_KEY_ALIAS: ${{ secrets.DARKY_ANDROID_KEY_ALIAS }}
@@ -137,6 +158,8 @@ jobs:
           test -s "$out"
 
       - name: Verify APK alignment, signature and ABI
+        env:
+          PUBLISH_RELEASE: ${{ github.event.inputs.publish_release }}
         run: |
           set -euo pipefail
           sdk="${ANDROID_HOME:-$HOME/Android/Sdk}"
@@ -145,6 +168,34 @@ jobs:
           apk="packaging/out/android-${{ matrix.abi }}/darky-android-${version}-${{ matrix.abi }}.apk"
           "$bt/zipalign" -c -P 16 -v 4 "$apk" >/dev/null
           "$bt/apksigner" verify --verbose "$apk"
+          certs="$("$bt/apksigner" verify --print-certs "$apk")"
+          fingerprint="$(printf '%s\n' "$certs" | awk -F': ' '/certificate SHA-256 digest:/ {print $2; exit}' | tr -d '[:space:]')"
+          case "$fingerprint" in
+            [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*)
+              if [ "${#fingerprint}" -ne 64 ]; then
+                echo "Unexpected SHA-256 fingerprint length: ${#fingerprint}" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Could not read APK signing certificate SHA-256" >&2
+              exit 1
+              ;;
+          esac
+          if printf '%s\n' "$certs" | grep -q 'certificate DN:.*CN=Android Debug'; then
+            if [ "${GITHUB_REF_TYPE:-}" = "tag" ] || [ "${PUBLISH_RELEASE:-false}" = "true" ]; then
+              echo "Refusing to publish an APK signed with the debug keystore" >&2
+              exit 1
+            fi
+          fi
+          printf '%s\n' "$fingerprint" > "$(dirname "$apk")/cert-sha256.txt"
+          {
+            echo "### APK signing certificate SHA-256 (${{ matrix.abi }})"
+            echo
+            echo '```'
+            echo "$fingerprint"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           "$bt/aapt2" dump badging "$apk" | grep -qF "native-code: '${{ matrix.abi }}'"
           "$bt/aapt2" dump badging "$apk" | grep -qF "targetSdkVersion:'36'"
           python3 - "$apk" <<'PY'
@@ -226,11 +277,94 @@ jobs:
           )
           PY
 
-      - name: Upload Android APK
-        uses: actions/upload-artifact@v4
+      - name: Generate Rust and guest rootfs SBOMs
+        run: |
+          set -euo pipefail
+          out_dir="packaging/out/android-${{ matrix.abi }}"
+          python3 scripts/generate-sbom.py cargo \
+            --project-root . \
+            --out "$out_dir/sbom-rust.cdx.json"
+          python3 scripts/generate-sbom.py rootfs \
+            --rootfs-zip "target/android/stage/android-assets/${{ matrix.guest_abi }}/rootfs.zip" \
+            --out "$out_dir/sbom-rootfs.cdx.json"
+          test -s "$out_dir/sbom-rust.cdx.json"
+          test -s "$out_dir/sbom-rootfs.cdx.json"
+
+      - name: Install Trivy
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: trivy
+
+      - name: Scan guest rootfs packages for CVEs
+        run: |
+          set -euo pipefail
+          out_dir="packaging/out/android-${{ matrix.abi }}"
+          scan_dir="$(mktemp -d)"
+          trap 'rm -rf "$scan_dir"' EXIT
+          python3 - "$scan_dir" "target/android/stage/android-assets/${{ matrix.guest_abi }}/rootfs.zip" <<'PY'
+          import pathlib
+          import sys
+          import zipfile
+
+          target = pathlib.Path(sys.argv[1])
+          archive_path = pathlib.Path(sys.argv[2])
+          with zipfile.ZipFile(archive_path) as archive:
+              for member in archive.infolist():
+                  name = member.filename.lstrip("./")
+                  if not name:
+                      continue
+                  dest = (target / name).resolve()
+                  if target.resolve() not in dest.parents and dest != target.resolve():
+                      raise SystemExit(f"unsafe rootfs zip entry: {member.filename}")
+                  if name.endswith("/"):
+                      dest.mkdir(parents=True, exist_ok=True)
+                      continue
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  with archive.open(member) as src, dest.open("wb") as dst:
+                      dst.write(src.read())
+          PY
+          trivy rootfs --quiet --scanners vuln --severity HIGH,CRITICAL \
+            --format json --output "$out_dir/trivy-rootfs.json" "$scan_dir"
+          python3 - "$out_dir/trivy-rootfs.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              report = json.load(handle)
+          counts = {}
+          for result in report.get("Results", []):
+              for vuln in result.get("Vulnerabilities", []) or []:
+                  severity = vuln.get("Severity", "UNKNOWN")
+                  counts[severity] = counts.get(severity, 0) + 1
+          print("rootfs CVE scan:", counts or "no HIGH/CRITICAL findings")
+          PY
+
+      - name: Attest APK build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: packaging/out/android-${{ matrix.abi }}/darky-android-*.apk
+
+      - name: Attest Rust SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: packaging/out/android-${{ matrix.abi }}/darky-android-*.apk
+          sbom-path: packaging/out/android-${{ matrix.abi }}/sbom-rust.cdx.json
+
+      - name: Attest guest rootfs SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: packaging/out/android-${{ matrix.abi }}/darky-android-*.apk
+          sbom-path: packaging/out/android-${{ matrix.abi }}/sbom-rootfs.cdx.json
+
+      - name: Upload Android APK and supply-chain artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: android-${{ matrix.abi }}
-          path: packaging/out/android-${{ matrix.abi }}/darky-android-*.apk
+          path: |
+            packaging/out/android-${{ matrix.abi }}/darky-android-*.apk
+            packaging/out/android-${{ matrix.abi }}/cert-sha256.txt
+            packaging/out/android-${{ matrix.abi }}/sbom-*.cdx.json
+            packaging/out/android-${{ matrix.abi }}/trivy-rootfs.json
           if-no-files-found: error
 
   publish:
@@ -238,13 +372,16 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
     needs: [build]
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Download Android artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: android-*
           path: dist
@@ -273,6 +410,19 @@ jobs:
               exit 1
             fi
             cp "${files[0]}" "release/$base"
+            for extra in \
+              "cert-sha256.txt:cert-sha256-${abi}.txt" \
+              "sbom-rust.cdx.json:sbom-rust-${abi}.cdx.json" \
+              "sbom-rootfs.cdx.json:sbom-rootfs-${abi}.cdx.json" \
+              "trivy-rootfs.json:cve-report-${abi}.json"; do
+              src="${extra%%:*}"
+              dst="${extra##*:}"
+              if [ ! -s "$dir/$src" ]; then
+                echo "Missing release metadata file: $dir/$src" >&2
+                exit 1
+              fi
+              cp "$dir/$src" "release/$dst"
+            done
           done
           mapfile -t names < <(LC_ALL=C ls release)
           (cd release && sha256sum "${names[@]}" > SHA256SUMS)
@@ -285,20 +435,41 @@ jobs:
           ALLOW_DEBUG_SIGN: ${{ github.event.inputs.allow_debug_sign }}
         run: |
           set -euo pipefail
+          if [ "${ALLOW_DEBUG_SIGN:-false}" = "true" ]; then
+            echo "Refusing to publish a debug-signed release" >&2
+            exit 1
+          fi
           version="$(tr -d '[:space:]' < VERSION)"
           tag="v${version}"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag already exists; bump VERSION instead of overwriting it" >&2
             exit 1
           fi
-          args=(--title "Darky Android ${version}" --target "${GITHUB_SHA}")
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
-            args+=(--generate-notes)
+            gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="$tag" \
+              -f target_commitish="${GITHUB_SHA}" \
+              --jq .body > release-notes.md
           else
-            notes="Manual release from \`${GITHUB_SHA:0:7}\`."
-            if [ "${ALLOW_DEBUG_SIGN:-false}" = "true" ]; then
-              notes+=" APKs are debug-signed because no release keystore secret was available for this run."
-            fi
-            args+=(--notes "$notes")
+            printf "Manual release from \`%s\`.\n" "${GITHUB_SHA:0:7}" > release-notes.md
           fi
-          gh release create "$tag" release/* "${args[@]}"
+          {
+            printf '\n## Verification\n\n'
+            printf '### APK signing certificate SHA-256\n\n'
+            for abi in arm64-v8a x86_64; do
+              fp="$(tr -d '[:space:]' < "release/cert-sha256-${abi}.txt")"
+              printf -- "- \`%s\`: \`%s\`\n" "$abi" "$fp"
+            done
+            printf '\n### Verify a download\n\n```sh\n'
+            printf 'sha256sum -c SHA256SUMS\n'
+            printf 'apksigner verify --print-certs darky-android-%s-arm64-v8a.apk\n' "$version"
+            printf 'gh attestation verify darky-android-%s-arm64-v8a.apk --repo %s\n' \
+              "$version" "$GITHUB_REPOSITORY"
+            printf '```\n\n'
+            printf "The release assets also include CycloneDX SBOMs (\`sbom-*.cdx.json\`) "
+            printf "and the guest rootfs CVE scan (\`cve-report-*.json\`).\n"
+          } >> release-notes.md
+          gh release create "$tag" release/* \
+            --title "Darky Android ${version}" \
+            --target "${GITHUB_SHA}" \
+            --notes-file release-notes.md

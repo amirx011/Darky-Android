@@ -17,6 +17,9 @@ docs/qa/
 crates/*/target/
 core/target/
 target/
+fuzz/target/
+fuzz/artifacts/
+fuzz/coverage/
 
 # ── Packaging artifacts ────────────────────────
 packaging/out/

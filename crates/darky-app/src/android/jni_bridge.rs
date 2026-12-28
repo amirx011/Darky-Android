@@ -22,15 +22,40 @@ pub(crate) fn with_activity_ref_checked<R>(
     app: &AndroidApp,
     f: impl FnOnce(&mut jni::Env<'_>, &JObject<'_>) -> jni::errors::Result<R>,
 ) -> Option<jni::errors::Result<R>> {
-    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let vm_ptr = app.vm_as_ptr();
+    if vm_ptr.is_null() {
+        return None;
+    }
     let activity_ptr = app.activity_as_ptr() as jni::sys::jobject;
+    if activity_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `app` is owned by the Android event loop and its `JavaVM` pointer
+    // is non-null and valid for the lifetime of `AndroidApp`; `from_raw` does
+    // not take ownership of the VM and only wraps the pointer for attaching
+    // the current thread.
+    let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) };
     let result = vm.attach_current_thread(|env| -> jni::errors::Result<R> {
-        // SAFETY: android-activity guarantees the Activity reference is valid
-        // for the lifetime of the AndroidApp and until MainEvent::Destroy.
+        // SAFETY: android-activity guarantees the non-null Activity reference
+        // is valid for the lifetime of the AndroidApp and until
+        // MainEvent::Destroy; the local reference is not deleted while the
+        // `Cast` is alive (it is scoped to this closure).
         let activity = unsafe { env.as_cast_raw::<JObject>(&activity_ptr)? };
         f(env, activity.as_ref())
     });
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jni_entry_points_fail_closed_without_a_registered_activity() {
+        // Null/missing Activity handles must never reach JNI raw-pointer casts.
+        assert!(with_activity(|_, _| Ok(())).is_none());
+        assert!(with_activity_checked(|_, _| Ok(())).is_none());
+    }
 }
 
 pub(crate) fn java_string(
@@ -38,6 +63,13 @@ pub(crate) fn java_string(
     object: &JObject<'_>,
 ) -> jni::errors::Result<String> {
     let raw = object.as_raw();
+    if raw.is_null() {
+        return Err(jni::errors::Error::NullPtr("JString raw handle"));
+    }
+    // SAFETY: `object` is a live reference supplied by the caller and its raw
+    // handle was checked for null; the returned `JString` borrows the local
+    // reference only for this call. `as_cast_raw` also runtime-checks that the
+    // object is a java.lang.String.
     let jstr = unsafe { env.as_cast_raw::<JString>(&raw)? };
     jstr.try_to_string(env)
 }

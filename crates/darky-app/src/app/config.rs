@@ -195,6 +195,8 @@ impl App {
     }
 
     pub(crate) fn apply_config(&mut self) {
+        #[cfg(target_os = "android")]
+        crate::android::set_helper_clipboard_policy(&self.config.osc52_read_policy);
         let mono = effective_mono(&self.config);
         if let Some(renderer) = &mut self.renderer {
             renderer.mono_family = mono;

@@ -1306,6 +1306,22 @@ impl App {
         // Honor all mobile keybar latches (Ctrl/Alt/Shift/Super) and preserve
         // sticky modifiers via `clear_mobile_key_mods`.
         let mobile_mods = self.mobile_key_mods();
+        let provisional = mobile_mods == 0
+            && self.ui.grid.is_some()
+            && !text.chars().any(char::is_control);
+        let mut pending = None;
+        if provisional {
+            if let Some(tab) = self.tabs.get(self.active) {
+                let (cursor_col, cursor_row) = tab.terminal.cursor_position();
+                if tab.terminal.scroll_offset == 0 {
+                    if let Some((line_generation, _)) =
+                        tab.terminal.view_line_with_generation(cursor_row, 0)
+                    {
+                        pending = Some((cursor_col, cursor_row, line_generation));
+                    }
+                }
+            }
+        }
         if mobile_mods != 0 {
             let mut kitty_mods = mobile_mods;
             if self.modifiers.shift_key() {
@@ -1329,6 +1345,35 @@ impl App {
             self.send_active(&bytes);
         } else {
             self.send_active(text.as_bytes());
+            if let Some((col, row, line_generation)) = pending {
+                let now = Instant::now();
+                let (text, col, row, line_generation) =
+                    if let Some(previous) = self.ui.pending_commit.as_ref() {
+                        if previous.expires > now
+                            && previous.row == row
+                            && previous.col == col
+                            && previous.line_generation == line_generation
+                        {
+                            (
+                                format!("{}{}", previous.text, text),
+                                previous.col,
+                                previous.row,
+                                previous.line_generation,
+                            )
+                        } else {
+                            (text.to_string(), col, row, line_generation)
+                        }
+                    } else {
+                        (text.to_string(), col, row, line_generation)
+                    };
+                self.ui.pending_commit = Some(crate::ui::PendingCommit {
+                    text,
+                    row,
+                    col,
+                    line_generation,
+                    expires: now + crate::ui::PENDING_COMMIT_TIMEOUT,
+                });
+            }
         }
         self.request_redraw();
     }
@@ -1338,13 +1383,22 @@ impl App {
         if !grid.clip.contains(x, y) {
             return None;
         }
-        let col = ((x - grid.origin_x) / grid.cell_w)
+        let visual_col = ((x - grid.origin_x) / grid.cell_w)
             .floor()
             .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
         let row = ((y - grid.origin_y) / grid.cell_h)
             .floor()
             .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
+        let col = self.visual_to_logical_col(row, visual_col);
         Some((row, col))
+    }
+
+    pub(crate) fn visual_to_logical_col(&self, row: usize, visual_col: usize) -> usize {
+        self.ui
+            .row_maps
+            .get(row)
+            .map(|map| map.visual_to_logical(visual_col))
+            .unwrap_or(visual_col)
     }
 
     /// Like `grid_cell`, but clamps to the nearest visible cell when the
@@ -1354,12 +1408,13 @@ impl App {
         if grid.cols == 0 || grid.rows == 0 {
             return None;
         }
-        let col = ((x - grid.origin_x) / grid.cell_w)
+        let visual_col = ((x - grid.origin_x) / grid.cell_w)
             .floor()
             .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
         let row = ((y - grid.origin_y) / grid.cell_h)
             .floor()
             .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
+        let col = self.visual_to_logical_col(row, visual_col);
         Some((row, col))
     }
 
@@ -1433,12 +1488,13 @@ impl App {
             let py = ((y - grid.origin_y).max(0.0).floor() as usize).min(max_y);
             Some((px, py))
         } else {
-            let col = ((x - grid.origin_x) / grid.cell_w)
+            let visual_col = ((x - grid.origin_x) / grid.cell_w)
                 .floor()
                 .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
             let row = ((y - grid.origin_y) / grid.cell_h)
                 .floor()
                 .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
+            let col = self.visual_to_logical_col(row, visual_col);
             Some((col, row))
         }
     }

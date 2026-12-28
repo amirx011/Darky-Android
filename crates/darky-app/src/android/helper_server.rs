@@ -6,6 +6,31 @@ static HELPER_THREADS: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new(
 static HELPER_SERVER_THREAD: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static HELPER_SOCKET_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PACK_INSTALL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_TOAST_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_NOTIFICATION_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_VIBRATE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+const TOAST_MIN_INTERVAL_MS: u64 = 500;
+const NOTIFICATION_MIN_INTERVAL_MS: u64 = 500;
+const VIBRATE_MIN_INTERVAL_MS: u64 = 250;
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+fn rate_limit_allows(slot: &AtomicU64, min_interval_ms: u64) -> bool {
+    let now = monotonic_ms();
+    let previous = slot.load(Ordering::Acquire);
+    let last = (previous != u64::MAX).then_some(previous);
+    let Some(next) = helper_proto::rate_limit_next(last, now, min_interval_ms) else {
+        return false;
+    };
+    slot.compare_exchange(previous, next, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
 
 fn canonical_allowed_share_path(path: &Path) -> Option<PathBuf> {
     crate::rootfs_util::canonical_allowed_share_path(path)
@@ -22,6 +47,13 @@ pub(crate) fn dispatch_android_helper(
     let Some(command) = args.first().map(String::as_str) else {
         return (0, String::new(), String::new());
     };
+    if helper_proto::helper_requires_foreground(command) && !helper_foreground() {
+        return (
+            1,
+            String::new(),
+            format!("Darky helper: {command} requires Darky to be in the foreground\n"),
+        );
+    }
     match command {
         "open-url" => {
             let url = args[1..].join(" ");
@@ -42,10 +74,23 @@ pub(crate) fn dispatch_android_helper(
             open_url(&url);
             (0, String::new(), String::new())
         }
-        "clipboard-get" => match clipboard_load() {
-            Some(text) => (0, text, String::new()),
-            None => (0, String::new(), String::new()),
-        },
+        "clipboard-get" => {
+            if !helper_proto::helper_clipboard_read_allowed(
+                helper_clipboard_policy(),
+                helper_foreground(),
+            ) {
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: clipboard-get requires osc52ReadPolicy=on and Darky in the foreground\n"
+                        .to_string(),
+                );
+            }
+            match clipboard_load() {
+                Some(text) => (0, text, String::new()),
+                None => (0, String::new(), String::new()),
+            }
+        }
         "clipboard-set" => {
             let text = args[1..].join(" ");
             if clipboard_store(&text) {
@@ -163,6 +208,13 @@ pub(crate) fn dispatch_android_helper(
                     "Darky helper: toast needs a message\n".to_string(),
                 );
             }
+            if !rate_limit_allows(&LAST_TOAST_MS, TOAST_MIN_INTERVAL_MS) {
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: toast rate limited\n".to_string(),
+                );
+            }
             if show_toast_message(&text) {
                 (0, String::new(), String::new())
             } else {
@@ -175,6 +227,13 @@ pub(crate) fn dispatch_android_helper(
         }
         "notification" => match parse_notification_args(&args[1..]) {
             Ok(parsed) => {
+                if !rate_limit_allows(&LAST_NOTIFICATION_MS, NOTIFICATION_MIN_INTERVAL_MS) {
+                    return (
+                        1,
+                        String::new(),
+                        "Darky helper: notification rate limited\n".to_string(),
+                    );
+                }
                 if post_notification_rich(
                     &parsed.title,
                     &parsed.body,
@@ -287,6 +346,13 @@ pub(crate) fn dispatch_android_helper(
                 },
                 None => 200,
             };
+            if !rate_limit_allows(&LAST_VIBRATE_MS, VIBRATE_MIN_INTERVAL_MS) {
+                return (
+                    1,
+                    String::new(),
+                    "Darky helper: vibrate rate limited\n".to_string(),
+                );
+            }
             if vibrate(ms) {
                 (0, String::new(), String::new())
             } else {

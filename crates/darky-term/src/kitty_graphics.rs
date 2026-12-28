@@ -2082,6 +2082,7 @@ mod tests {
         STANDARD.encode(path.to_string_lossy().as_bytes())
     }
 
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn kitty_temp_payload_requires_marker_in_last_component_and_temp_root() {
         let dir = unique_temp_entry("tty-graphics-protocol-dir");
@@ -2121,6 +2122,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn kitty_temp_payload_rejects_symlink_without_deleting_target() {
         let target = unique_temp_entry("symlink-target");
@@ -2137,6 +2139,7 @@ mod tests {
         let _ = fs::remove_file(&link);
     }
 
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn kitty_regular_payload_rejects_hidden_paths_before_existence_check() {
         let hidden_missing = std::env::temp_dir().join(".darky-kitty-hidden-missing");

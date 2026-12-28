@@ -828,6 +828,10 @@ impl PtyManager {
         // or emoji input through the IME).
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(fd) = pair.master.as_raw_fd() {
+            // SAFETY: `fd` is borrowed from the live `PtyPair` master for this
+            // block. `termios` is zero-initialized (valid for libc::termios),
+            // `tcgetattr` either fills it or fails (checked before mutation),
+            // and `tcsetattr` reads the initialized struct with a valid fd.
             unsafe {
                 let mut termios: libc::termios = std::mem::zeroed();
                 if libc::tcgetattr(fd, &mut termios) == 0 {
@@ -1052,6 +1056,9 @@ impl PtyManager {
         let Some(fd) = session.master.as_raw_fd() else {
             return false;
         };
+        // SAFETY: `fd` is a live fd borrowed from `session.master` under the
+        // sessions lock. Zeroed `termios` is a valid out-parameter for
+        // `tcgetattr`; it is only read if the call succeeds.
         let mut termios: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
             return false;
@@ -1076,6 +1083,9 @@ impl PtyManager {
         let Some(fd) = session.master.as_raw_fd() else {
             return false;
         };
+        // SAFETY: `fd` is a live fd borrowed from `session.master` under the
+        // sessions lock. Zeroed `termios` is a valid out-parameter for
+        // `tcgetattr`; it is only read if the call succeeds.
         let mut termios: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
             return false;
@@ -1262,7 +1272,12 @@ fn signal_pid_and_group(pid: u32, signal: i32) {
     if pid > 1 && pid <= i32::MAX as u32 {
         let pid = pid as i32;
         let own_pid = std::process::id() as i32;
+        // SAFETY: `getpgrp()` takes no pointers and always has a defined
+        // process-group result; the guards below exclude pid 1/self/own group
+        // and the pid fits in i32. `kill` is passed only validated process ids
+        // or negated process-group ids, and errors are ignored intentionally.
         let own_pgrp = unsafe { libc::getpgrp() };
+        // SAFETY: see above; no memory is accessed through these calls.
         unsafe {
             if pid != own_pid && pid != own_pgrp {
                 libc::kill(-pid, signal);
@@ -1342,6 +1357,8 @@ fn collect_close_targets(session: &PtySession) -> CloseTargets {
     let own_pgrp = {
         #[cfg(unix)]
         {
+            // SAFETY: `getpgrp()` takes no pointers and cannot violate memory
+            // safety; the returned process-group id is only compared/stored.
             unsafe { libc::getpgrp() }
         }
         #[cfg(not(unix))]
@@ -1351,6 +1368,8 @@ fn collect_close_targets(session: &PtySession) -> CloseTargets {
     };
     #[cfg(unix)]
     if let Some(fd) = session.master.as_raw_fd() {
+        // SAFETY: `fd` is borrowed from the live `session.master` for this
+        // call; `tcgetpgrp` merely queries the foreground process group.
         let foreground = unsafe { libc::tcgetpgrp(fd) };
         if foreground > 1 && foreground != own_pgrp {
             targets.add_pgid(foreground);
@@ -1410,9 +1429,13 @@ fn collect_close_targets(session: &PtySession) -> CloseTargets {
 fn send_close_signal(targets: &CloseTargets, signal: i32) {
     #[cfg(unix)]
     {
+        // SAFETY: `getpgrp()` takes no pointers and has no memory-safety
+        // preconditions; the result excludes signaling our own process group.
         let own_pgrp = unsafe { libc::getpgrp() };
         for &pgid in &targets.pgids {
             if pgid > 1 && pgid != own_pgrp {
+                // SAFETY: pgid > 1 and not our own group; `kill` reads no
+                // memory and its error result is deliberately ignored.
                 unsafe {
                     libc::kill(-pgid, signal);
                 }
@@ -1420,6 +1443,8 @@ fn send_close_signal(targets: &CloseTargets, signal: i32) {
         }
         for &pid in &targets.pids {
             if pid > 1 && pid <= i32::MAX as u32 {
+                // SAFETY: pid was range-checked to fit in i32 and excludes
+                // pid 1; `kill` reads no memory and errors are ignored.
                 unsafe {
                     libc::kill(pid as i32, signal);
                 }
@@ -1440,6 +1465,8 @@ fn close_targets_any_alive(targets: &CloseTargets, direct_pid: Option<u32>) -> b
                 continue;
             }
             if pid > 1 && pid <= i32::MAX as u32 {
+                // SAFETY: pid is range-checked to fit in i32 and excludes
+                // pid 1; signal 0 only probes liveness and reads no memory.
                 if unsafe { libc::kill(pid as i32, 0) } == 0 {
                     return true;
                 }

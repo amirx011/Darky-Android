@@ -319,6 +319,11 @@ impl TextRenderer {
         }
 
         let vertices = self.glyph_vertices.as_slice();
+        // SAFETY: `vertices` is a live shared slice of `#[repr(C)]` POD
+        // vertex data (no pointers/niches), and the raw byte view covers
+        // exactly `size_of_val(vertices)` bytes with alignment 1. The slice
+        // does not outlive `self.glyph_vertices`, and the bytes are copied
+        // into the GPU buffer or used to create a buffer before returning.
         let vertices_raw = unsafe {
             slice::from_raw_parts(
                 vertices as *const _ as *const u8,

@@ -2,8 +2,12 @@ package dev.darky.darky;
 
 import android.content.Intent;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -38,6 +42,9 @@ public final class AndroidLayerTests {
         run("DocumentsProvider symlink escape", AndroidLayerTests::testDocumentsProviderSymlinkEscape);
         run("IME UTF-16 surrogate deletion", AndroidLayerTests::testUtf16TrailingCodePoints);
         run("hardware metaState normalization", AndroidLayerTests::testHardwareMetaState);
+        run("share import size cap", AndroidLayerTests::testShareImportSizeCap);
+        run("share import free-space cap", AndroidLayerTests::testShareImportFreeSpaceCap);
+        run("share import IO errors", AndroidLayerTests::testShareImportIoError);
 
         System.out.println();
         System.out.println("Java tests: " + passed + " passed, " + failures.size() + " failed");
@@ -187,6 +194,74 @@ public final class AndroidLayerTests {
                 "non-modifier keys keep known modifier bits and drop unknown bits");
         check(normalizeHardwareMeta(29, actionDown, -1) == 0x770f3,
                 "negative/all-bits metaState is masked to known modifier aliases");
+    }
+
+    private static int copyWithLimit(
+            InputStream in,
+            java.io.OutputStream out,
+            long maxBytes,
+            java.util.function.LongSupplier usableSpace) throws Exception {
+        Method method = DarkyActivity.class.getDeclaredMethod(
+                "copyWithLimit",
+                InputStream.class,
+                java.io.OutputStream.class,
+                long.class,
+                java.util.function.LongSupplier.class);
+        method.setAccessible(true);
+        return (Integer) method.invoke(null, in, out, maxBytes, usableSpace);
+    }
+
+    private static void testShareImportSizeCap() throws Exception {
+        byte[] exact = new byte[32];
+        for (int i = 0; i < exact.length; i++) {
+            exact[i] = (byte) i;
+        }
+        ByteArrayOutputStream okOut = new ByteArrayOutputStream();
+        int ok = copyWithLimit(
+                new ByteArrayInputStream(exact), okOut, exact.length,
+                () -> Long.MAX_VALUE);
+        check(ok == 0, "exactly-at-cap import must succeed, got " + ok);
+        check(java.util.Arrays.equals(okOut.toByteArray(), exact), "data preserved");
+
+        ByteArrayOutputStream tooLargeOut = new ByteArrayOutputStream();
+        int tooLarge = copyWithLimit(
+                new ByteArrayInputStream(new byte[33]), tooLargeOut, 32L,
+                () -> Long.MAX_VALUE);
+        check(tooLarge == 1, "oversized import must be rejected, got " + tooLarge);
+        check(tooLargeOut.size() == 0, "oversized import must not write data");
+    }
+
+    private static void testShareImportFreeSpaceCap() throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int noSpace = copyWithLimit(
+                new ByteArrayInputStream(new byte[10]), out, 1024L, () -> 0L);
+        check(noSpace == 2, "full disk must be rejected, got " + noSpace);
+        check(out.size() == 0, "no-space import must not write data");
+
+        ByteArrayOutputStream okOut = new ByteArrayOutputStream();
+        int ok = copyWithLimit(
+                new ByteArrayInputStream(new byte[10]), okOut, 1024L,
+                () -> Long.MAX_VALUE);
+        check(ok == 0, "plenty of space must succeed, got " + ok);
+    }
+
+    private static void testShareImportIoError() throws Exception {
+        InputStream failing = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw new IOException("boom");
+            }
+
+            @Override
+            public int read(byte[] buffer, int offset, int length) throws IOException {
+                throw new IOException("boom");
+            }
+        };
+        int status = copyWithLimit(
+                failing, new ByteArrayOutputStream(), 1024L, () -> Long.MAX_VALUE);
+        check(status == 3, "IO failure must return IMPORT_IO_ERROR, got " + status);
+        int nullStatus = copyWithLimit(null, new ByteArrayOutputStream(), 1024L, null);
+        check(nullStatus == 3, "missing stream must fail closed");
     }
 
     private static String repeat(String value, int count) {

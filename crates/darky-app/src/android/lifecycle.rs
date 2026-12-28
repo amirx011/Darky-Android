@@ -297,6 +297,18 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnNotificationCl
         .resolve::<jni::errors::LogErrorAndDefault>();
 }
 
+/// JNI entry point called by `DarkyActivity` when resumed/focus state changes.
+/// Helper threads read this to gate foreground-only commands and clipboard
+/// reads.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnForegroundChanged<'local>(
+    _env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    foreground: jni::sys::jboolean,
+) {
+    set_helper_foreground(foreground);
+}
+
 /// JNI entry point called by `DarkyActivity.nativeOnStorageStateChanged` when
 /// the Activity resumes or a runtime permission result arrives.
 #[no_mangle]

@@ -6,6 +6,7 @@ members = [
     "crates/darky-term",
     "crates/darky-render",
 ]
+exclude = ["fuzz"]
 
 [profile.release]
 opt-level = 3

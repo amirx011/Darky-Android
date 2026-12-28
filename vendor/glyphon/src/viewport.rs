@@ -47,6 +47,11 @@ impl Viewport {
         if self.params.screen_resolution != resolution {
             self.params.screen_resolution = resolution;
 
+            // SAFETY: `Params` is a `#[repr(C)]` plain-old-data struct of
+            // `f32`/`u32` fields with no padding-sensitive or pointer fields.
+            // The byte slice borrows `self.params` for the duration of the
+            // `write_buffer` call, and its length is exactly `size_of::<Params>()`.
+            // (`wgpu` copies the bytes synchronously into the buffer.)
             queue.write_buffer(&self.params_buffer, 0, unsafe {
                 slice::from_raw_parts(
                     &self.params as *const Params as *const u8,

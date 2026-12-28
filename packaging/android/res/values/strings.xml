@@ -4,5 +4,8 @@
     <string name="widget_open">Open terminal</string>
     <string name="dialog_ok">OK</string>
     <string name="importing_file">Importing file…</string>
+    <string name="import_too_large">File is too large to import (128 MiB limit).</string>
+    <string name="import_no_space">Not enough free storage to import the file.</string>
+    <string name="import_failed">Could not import the file.</string>
     <string name="share">Share</string>
 </resources>

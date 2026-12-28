@@ -246,6 +246,44 @@ pub fn parse_shell_words(input: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+/// Whether `clipboard-get` from the guest helper may read the Android
+/// clipboard. Reads require both the explicit OSC 52 `on` policy and a
+/// foregrounded app; `off`/`ask` and background states fail closed.
+pub fn helper_clipboard_read_allowed(policy: &str, foreground: bool) -> bool {
+    foreground && policy == "on"
+}
+
+/// Sensitive helper commands that open UI, request permissions, or hand data
+/// to another app. These require Darky to be in the foreground so a
+/// background guest process cannot silently trigger user-facing actions.
+pub fn helper_requires_foreground(command: &str) -> bool {
+    matches!(
+        command,
+        "open-url"
+            | "setup-storage"
+            | "share"
+            | "pick-file"
+            | "storage-get"
+            | "dialog"
+            | "rc-intent-enable"
+            | "rc-intent-disable"
+    )
+}
+
+/// Fixed-window rate limiter used for guest-requested UI operations.
+/// Returns `Some(now)` when the operation is allowed and `None` when it is
+/// still inside the cooldown window.
+pub fn rate_limit_next(
+    last_ms: Option<u64>,
+    now_ms: u64,
+    min_interval_ms: u64,
+) -> Option<u64> {
+    match last_ms {
+        Some(last) if now_ms.saturating_sub(last) < min_interval_ms => None,
+        _ => Some(now_ms),
+    }
+}
+
 /// Return the package list for an on-demand guest pack installed with
 /// `darky install-pack <name>`. The lists live in `packaging/packs/<name>.txt`
 /// so the Android app and the Debian rootfs builder share one source of truth.

@@ -35,9 +35,9 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, TrySendError};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use winit::platform::android::activity::AndroidApp;
@@ -58,6 +58,35 @@ static IME_VISIBLE: AtomicBool = AtomicBool::new(false);
 static IME_USE_INSETS: AtomicBool = AtomicBool::new(false);
 static IME_STATE_REPORTED: AtomicBool = AtomicBool::new(false);
 static HARDWARE_META_STATE: AtomicI32 = AtomicI32::new(0);
+/// Foreground state reported by DarkyActivity (`onResume` + window focus).
+static HELPER_FOREGROUND: AtomicBool = AtomicBool::new(false);
+/// Mirror of `osc52ReadPolicy`: 0 = off, 1 = ask, 2 = on.
+static HELPER_CLIPBOARD_POLICY: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn set_helper_foreground(foreground: bool) {
+    HELPER_FOREGROUND.store(foreground, Ordering::SeqCst);
+}
+
+pub(crate) fn helper_foreground() -> bool {
+    HELPER_FOREGROUND.load(Ordering::SeqCst)
+}
+
+pub(crate) fn set_helper_clipboard_policy(policy: &str) {
+    let code = match policy {
+        "on" => 2,
+        "ask" => 1,
+        _ => 0,
+    };
+    HELPER_CLIPBOARD_POLICY.store(code, Ordering::SeqCst);
+}
+
+pub(crate) fn helper_clipboard_policy() -> &'static str {
+    match HELPER_CLIPBOARD_POLICY.load(Ordering::SeqCst) {
+        2 => "on",
+        1 => "ask",
+        _ => "off",
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ImeEvent {
@@ -189,7 +218,7 @@ pub(crate) struct AndroidGuestPaths {
     helper_socket: PathBuf,
 }
 
-const APT_SOURCES: &str = "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: http://deb.debian.org/debian-security\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n";
+const APT_SOURCES: &str = "Types: deb\nURIs: https://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: https://deb.debian.org/debian-security\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n";
 const APT_CONF: &str = "APT::Sandbox::User \"root\";\nAcquire::Retries \"3\";\nDPkg::Lock::Timeout \"60\";\nDPkg::Options { \"--force-confdef\"; \"--force-confold\"; };\nDPkg::Post-Invoke { \"/usr/local/sbin/darky-dpkg-hook\"; };\n";
 const POLICY_RC_D: &str = "#!/bin/sh\nexit 101\n";
 const DPKG_HOOK_SH: &str = include_str!("../../../../packaging/hooks/darky-dpkg-hook.sh");

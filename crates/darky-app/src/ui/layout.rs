@@ -596,6 +596,11 @@ pub struct UiState {
     pub tooltip_text: Option<(String, Rect)>,
     pub tooltip_above: bool,
     pub preedit: String,
+    /// Per-viewport-row logical/visual BiDi maps from the last focused draw.
+    pub row_maps: Vec<RowMap>,
+    /// Short-lived provisional overlay for committed IME text while waiting
+    /// for the PTY echo, so commit does not flash an empty line.
+    pub pending_commit: Option<PendingCommit>,
     /// Whether the window is currently maximized (swaps maximize for restore).
     pub maximized: bool,
     /// Bitmask of window-control glyphs loaded from the system icon theme.
@@ -639,6 +644,17 @@ pub struct UiState {
     pub transparent: bool,
     /// Short-lived status message: `(text, is_error)`.
     pub toast: Option<(String, bool)>,
+}
+
+pub(crate) const PENDING_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+
+#[derive(Clone, Debug)]
+pub struct PendingCommit {
+    pub text: String,
+    pub row: usize,
+    pub col: usize,
+    pub line_generation: u64,
+    pub expires: std::time::Instant,
 }
 
 #[derive(Default)]
