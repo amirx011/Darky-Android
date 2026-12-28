@@ -539,20 +539,56 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         log(f"darky version: {got_version}")
 
-        # 2. Clipboard round-trip through the shell chain.
-        result = expect_ok(
-            [
-                "/bin/sh",
-                "-c",
-                'darky clipboard-set "ci-ok" && darky clipboard-get',
-            ]
-        )
-        clipboard = result.stdout.rstrip("\r\n")
-        if clipboard != "ci-ok":
+        # 2. Clipboard helper: default policy denies reads; enabling the
+        # explicit OSC 52 read policy in the foreground allows the shell chain.
+        result = guest(["darky", "clipboard-get"], check=False)
+        if result.returncode == 0:
             raise E2eError(
-                f"clipboard round-trip failed: expected 'ci-ok', got {clipboard!r}"
+                "clipboard-get succeeded under the default osc52ReadPolicy=off"
             )
-        log("clipboard round-trip: ci-ok")
+        if "requires osc52ReadPolicy=on" not in result.stderr:
+            raise E2eError(
+                "clipboard-get failed for the wrong reason under default policy: "
+                f"{result.stderr!r}"
+            )
+        log("clipboard-get denied under default osc52ReadPolicy=off")
+
+        config_dir = f"{base}/config/darky"
+        config_path = f"{config_dir}/config.json"
+        app.shell(
+            f"mkdir -p {shlex.quote(config_dir)}\n"
+            f"printf '%s\\n' '{{\"osc52ReadPolicy\":\"on\"}}' > "
+            f"{shlex.quote(config_path)}\n",
+            timeout=20,
+        )
+        expect_ok(["darky", "reload-settings"])
+        clipboard_deadline = time.monotonic() + 15.0
+        while True:
+            result = guest(
+                [
+                    "/bin/sh",
+                    "-c",
+                    'darky clipboard-set "ci-ok" && darky clipboard-get',
+                ],
+                check=False,
+            )
+            clipboard = result.stdout.rstrip("\r\n")
+            if result.returncode == 0 and clipboard == "ci-ok":
+                break
+            if time.monotonic() >= clipboard_deadline:
+                raise E2eError(
+                    "clipboard round-trip failed after enabling osc52ReadPolicy=on: "
+                    f"rc={result.returncode} stdout={result.stdout!r} "
+                    f"stderr={result.stderr!r}"
+                )
+            time.sleep(0.25)
+        app.shell(
+            f"printf '%s\\n' '{{\"osc52ReadPolicy\":\"off\"}}' > "
+            f"{shlex.quote(config_path)}\n",
+            timeout=20,
+        )
+        expect_ok(["darky", "reload-settings"])
+        log("clipboard round-trip through shell chain: ci-ok")
 
         # 3. Battery status and network info JSON.
         result = expect_ok(["darky", "battery-status"])
