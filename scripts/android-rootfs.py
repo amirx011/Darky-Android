@@ -45,6 +45,14 @@ DEBIAN_RELEASE = "13"
 DEBIAN_CODENAME = "trixie"
 DEBIAN_ARCHIVE = "https://deb.debian.org/debian"
 DEBIAN_SECURITY_ARCHIVE = "https://deb.debian.org/debian-security"
+# The minimal Debian image ships without ca-certificates. Seed its OpenSSL
+# trust store from the build host just long enough to bootstrap HTTPS apt and
+# install the guest's own ca-certificates package; never fall back to HTTP.
+HOST_CA_BUNDLES = (
+    pathlib.Path("/etc/ssl/certs/ca-certificates.crt"),
+    pathlib.Path("/etc/pki/tls/certs/ca-bundle.crt"),
+    pathlib.Path("/etc/ssl/cert.pem"),
+)
 # Multi-architecture manifest list digest of docker.io/library/debian:13-slim.
 BASE_IMAGE = (
     "docker.io/library/debian@"
@@ -762,6 +770,21 @@ def prune_base_packages(
     (tree / "var/lib/apt/lists/partial").mkdir(parents=True, exist_ok=True)
 
 
+def seed_https_bootstrap_ca(tree: pathlib.Path) -> None:
+    bundle = tree / "etc/ssl/certs/ca-certificates.crt"
+    if bundle.is_file():
+        return
+    for candidate in HOST_CA_BUNDLES:
+        if candidate.is_file():
+            bundle.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(candidate, bundle)
+            os.chmod(bundle, 0o644)
+            return
+    raise SystemExit(
+        "android-rootfs: no host CA bundle found for HTTPS base package bootstrap"
+    )
+
+
 def prepare_base_packages(
     tree: pathlib.Path, debian_arch: str, cache: pathlib.Path, offline: bool
 ) -> None:
@@ -775,6 +798,7 @@ def prepare_base_packages(
         tree / "etc/resolv.conf",
         "# Written by Darky at runtime.\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n",
     )
+    seed_https_bootstrap_ca(tree)
     write_file(tree / "etc/apt/sources.list.d/debian.sources", APT_SOURCES)
     write_file(tree / "etc/apt/apt.conf.d/99-darky", APT_CONF)
     write_file(tree / "usr/sbin/policy-rc.d", POLICY_RC_D, 0o755)

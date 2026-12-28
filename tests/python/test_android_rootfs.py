@@ -135,6 +135,30 @@ class AndroidRootfsTests(unittest.TestCase):
             rootfs.APT_SOURCES,
         )
 
+    def test_bootstrap_seeds_host_ca_bundle_for_https(self) -> None:
+        rootfs = self.rootfs
+        directory = self.make_temp_dir()
+        self.addCleanup(shutil.rmtree, directory, True)
+        tree = directory / "rootfs"
+        host_bundle = directory / "host-ca.crt"
+        host_bundle.write_text("-----BEGIN CERTIFICATE-----\nhost\n", encoding="utf-8")
+        with mock.patch.object(rootfs, "HOST_CA_BUNDLES", (host_bundle,)):
+            rootfs.seed_https_bootstrap_ca(tree)
+        guest_bundle = tree / "etc/ssl/certs/ca-certificates.crt"
+        self.assertEqual(guest_bundle.read_text(encoding="utf-8"), host_bundle.read_text(encoding="utf-8"))
+        self.assertEqual(stat.S_IMODE(guest_bundle.stat().st_mode), 0o644)
+
+        # An already-installed guest trust store is left untouched.
+        guest_bundle.write_text("guest certs\n", encoding="utf-8")
+        with mock.patch.object(rootfs, "HOST_CA_BUNDLES", (host_bundle,)):
+            rootfs.seed_https_bootstrap_ca(tree)
+        self.assertEqual(guest_bundle.read_text(encoding="utf-8"), "guest certs\n")
+
+        # Missing host trust anchors fail closed rather than falling back to HTTP.
+        with mock.patch.object(rootfs, "HOST_CA_BUNDLES", (directory / "missing.crt",)):
+            with self.assertRaises(SystemExit):
+                rootfs.seed_https_bootstrap_ca(directory / "empty-rootfs")
+
     def test_helper_cache_stamp_tracks_revision_and_source_hash(self) -> None:
         rootfs = self.rootfs
         directory = self.make_temp_dir()
