@@ -6,6 +6,9 @@
 
 <p align="center">
   <a href="https://amirx011.github.io/Root-Store/#apps"><img src="https://amirx011.github.io/Root-Store/badge.svg" alt="Download on Root Store"></a>
+</p>
+
+<p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-3ddc84.svg">
   <img src="https://img.shields.io/badge/ABIs-arm64--v8a%20%7C%20x86__64-555.svg">
