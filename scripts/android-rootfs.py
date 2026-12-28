@@ -779,6 +779,18 @@ def seed_https_bootstrap_ca(tree: pathlib.Path) -> None:
             bundle.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(candidate, bundle)
             os.chmod(bundle, 0o644)
+            # Debian's libssl is compiled with OPENSSLDIR=/usr/lib/ssl, and the
+            # symlinks there are owned by the openssl package that is not part
+            # of the minimal image yet. Mirror them so SSL_CTX_set_default_
+            # verify_paths (used by apt's HTTPS transport) finds the bundle.
+            ssl_dir = tree / "usr/lib/ssl"
+            ssl_dir.mkdir(parents=True, exist_ok=True)
+            cert_pem = ssl_dir / "cert.pem"
+            if not cert_pem.exists() and not cert_pem.is_symlink():
+                os.symlink("/etc/ssl/certs/ca-certificates.crt", cert_pem)
+            certs_dir = ssl_dir / "certs"
+            if not certs_dir.exists() and not certs_dir.is_symlink():
+                os.symlink("/etc/ssl/certs", certs_dir)
             return
     raise SystemExit(
         "android-rootfs: no host CA bundle found for HTTPS base package bootstrap"

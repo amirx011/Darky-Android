@@ -147,6 +147,12 @@ class AndroidRootfsTests(unittest.TestCase):
         guest_bundle = tree / "etc/ssl/certs/ca-certificates.crt"
         self.assertEqual(guest_bundle.read_text(encoding="utf-8"), host_bundle.read_text(encoding="utf-8"))
         self.assertEqual(stat.S_IMODE(guest_bundle.stat().st_mode), 0o644)
+        cert_pem = tree / "usr/lib/ssl/cert.pem"
+        certs_dir = tree / "usr/lib/ssl/certs"
+        self.assertTrue(cert_pem.is_symlink())
+        self.assertEqual(os.readlink(cert_pem), "/etc/ssl/certs/ca-certificates.crt")
+        self.assertTrue(certs_dir.is_symlink())
+        self.assertEqual(os.readlink(certs_dir), "/etc/ssl/certs")
 
         # An already-installed guest trust store is left untouched.
         guest_bundle.write_text("guest certs\n", encoding="utf-8")
