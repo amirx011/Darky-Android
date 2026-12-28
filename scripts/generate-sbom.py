@@ -7,17 +7,20 @@ Two inventories are supported:
 * ``rootfs`` — every Debian package listed in the guest rootfs
   ``/var/lib/dpkg/status`` file, read directly from ``rootfs.zip``.
 
-The output is CycloneDX JSON 1.5 and intentionally omits timestamps/serials so
+The output is CycloneDX JSON 1.5 with a deterministic content-derived
+serialNumber (required by GitHub SBOM attestations) and no timestamps, so
 identical inputs produce byte-identical files.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pathlib
 import subprocess
 import sys
+import uuid
 import zipfile
 
 
@@ -157,10 +160,22 @@ def rootfs_components(rootfs_zip: pathlib.Path) -> list[dict]:
     return components
 
 
+def deterministic_serial_number(kind: str, components: list[dict]) -> str:
+    payload = json.dumps(
+        {"kind": kind, "components": components},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    digest = hashlib.sha256(payload).digest()
+    return f"urn:uuid:{uuid.UUID(bytes=digest[:16], version=5)}"
+
+
 def build_document(kind: str, components: list[dict]) -> dict:
     return {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
+        "serialNumber": deterministic_serial_number(kind, components),
         "version": 1,
         "metadata": {
             "tools": {
