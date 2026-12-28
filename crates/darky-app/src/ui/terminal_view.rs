@@ -1,7 +1,9 @@
 use super::*;
 use darky_render::ShapeTag;
 use std::cell::Cell;
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
+
 
 #[inline]
 fn mix_style(mut hash: u64, value: u64) -> u64 {
@@ -131,22 +133,22 @@ impl<'a> FrameBuilder<'a> {
         let sel = selection;
         let scroll = term.scroll_offset;
         let term_cursor = term.cursor_position();
-        let preedit_cols = if focused {
-            preedit_columns(&self.ui.preedit, term_cursor.0, cols)
-        } else {
-            0
-        };
-        // Keep the blinking cursor after the composing word, not on its first
-        // letter, since preedit text is drawn from `term_cursor` rightwards.
-        let cursor = if preedit_cols > 0 {
-            (
-                (term_cursor.0 + preedit_cols).min(cols.saturating_sub(1)),
-                term_cursor.1,
-            )
-        } else {
-            term_cursor
-        };
+        let cursor = term_cursor;
         let cursor_color = term.theme_cursor();
+        let preedit_active = focused
+            && scroll == 0
+            && !self.ui.preedit.is_empty()
+            && !self.has_text_input_overlay();
+        let pending = if focused && scroll == 0 {
+            self.ui.pending_commit.clone()
+        } else {
+            None
+        };
+        let mut cursor_visual: Option<(usize, usize)> = None;
+        if focused {
+            self.ui.row_maps.clear();
+            self.ui.row_maps.resize_with(rows, RowMap::default);
+        }
         let (theme_sel_bg, theme_sel_fg) = selection_colors(self.theme);
         let sel_bg = term.selection_bg.unwrap_or(theme_sel_bg);
         let sel_fg = term.selection_fg.unwrap_or(theme_sel_fg);
@@ -424,23 +426,91 @@ impl<'a> FrameBuilder<'a> {
             };
             let slot = ((tab_id as u64) << 32) | (abs_row & 0xffff_ffff);
             row_tag.set(Some((slot, line_generation)));
-            let row_rtl_mask: Vec<bool> = if line
-                .cells
-                .iter()
-                .take(cols)
-                .any(|cell| !cell.is_spacer() && is_rtl_char(cell.ch))
-            {
-                let cells: Vec<Option<char>> = (0..cols)
-                    .map(|idx| {
-                        line.cells
-                            .get(idx)
-                            .and_then(|cell| (!cell.is_spacer()).then_some(cell.ch))
-                    })
-                    .collect();
-                rtl_run_mask(&cells)
+            let base_layout = RowLayout::new(&line.cells, cols);
+            if focused && row < self.ui.row_maps.len() {
+                self.ui.row_maps[row] = RowMap::from_layout(&base_layout);
+            }
+            let valid_pending = pending.as_ref().filter(|pending| {
+                pending.row == row
+                    && pending.col == term_cursor.0
+                    && pending.line_generation == line_generation
+                    && std::time::Instant::now() < pending.expires
+            });
+            let mut overlay_key: Option<(String, bool, u64, usize)> = None;
+            if preedit_active && row == term_cursor.1 {
+                let preedit = self.ui.preedit.clone();
+                let (text, underline, start_col) = if let Some(pending) = valid_pending {
+                    (
+                        format!("{}{}", pending.text, preedit),
+                        true,
+                        pending.col,
+                    )
+                } else {
+                    (preedit, true, term_cursor.0)
+                };
+                let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                for byte in text.bytes() {
+                    hash = mix_style(hash, byte as u64 + 1);
+                }
+                overlay_key = Some((text, underline, hash, start_col));
+            } else if let Some(pending) = valid_pending {
+                let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                for byte in pending.text.bytes() {
+                    hash = mix_style(hash, byte as u64 + 1);
+                }
+                overlay_key = Some((pending.text.clone(), false, hash, pending.col));
+            }
+            let mut synthetic: Option<Vec<darky_term::Cell>> = None;
+            let mut overlay_width = 0usize;
+            let mut overlay_start_col = term_cursor.0;
+            if let Some((text, underline, _, start_col)) = &overlay_key {
+                let pen = darky_term::Pen {
+                    fg: Color::Default,
+                    bg: Color::Default,
+                    underline_color: if *underline {
+                        Color::rgb(cursor_color)
+                    } else {
+                        Color::Default
+                    },
+                    attrs: darky_term::Attrs {
+                        underline: if *underline {
+                            darky_term::UnderlineStyle::Single
+                        } else {
+                            darky_term::UnderlineStyle::None
+                        },
+                        ..Default::default()
+                    },
+                    hyperlink: None,
+                };
+                let (cells, width) = overlay_cells(
+                    &line.cells,
+                    cols,
+                    *start_col,
+                    text,
+                    &pen,
+                    *underline,
+                );
+                synthetic = Some(cells);
+                overlay_width = width;
+                overlay_start_col = *start_col;
+            }
+            let cells: &[darky_term::Cell] = synthetic.as_deref().unwrap_or(&line.cells);
+            let layout = if synthetic.is_some() {
+                RowLayout::new(cells, cols)
             } else {
-                Vec::new()
+                base_layout
             };
+            let row_cursor_col = if synthetic.is_some() {
+                overlay_start_col
+                    .saturating_add(overlay_width)
+                    .min(cols)
+            } else {
+                term_cursor.0
+            };
+            let cursor_target = layout.cursor_target_logical(row_cursor_col, cols);
+            if focused && row == term_cursor.1 {
+                cursor_visual = Some(layout.cursor_visual(row_cursor_col, cols));
+            }
             let doubled = line.size_attr != LineSize::Normal;
             let advance = if doubled { cell_w * 2.0 } else { cell_w };
             let glyph_px = if doubled { font_px * 2.0 } else { font_px };
@@ -463,7 +533,7 @@ impl<'a> FrameBuilder<'a> {
                     (row_y - cell_h, cell_h * 2.0, clip)
                 }
             };
-            row_style_generation.set(terminal_row_style_generation(
+            let mut row_generation = terminal_row_style_generation(
                 base_style_generation,
                 term,
                 row,
@@ -474,16 +544,23 @@ impl<'a> FrameBuilder<'a> {
                 focused,
                 self.blink_on,
                 scroll,
-            ));
+            );
+            if let Some((_, _, hash, _)) = &overlay_key {
+                row_generation = mix_style(row_generation, *hash);
+                row_generation = mix_style(row_generation, overlay_width as u64);
+            }
+            row_style_generation.set(row_generation);
             for col_i in 0..cols {
-                let Some(cell) = line.cells.get(col_i) else {
+                let Some(cell) = cells.get(col_i) else {
                     break;
                 };
                 if cell.is_spacer() {
                     continue;
                 }
                 let span = if cell.width >= 2 { 2 } else { 1 };
-                let x = ox + col_i as f32 * advance;
+                let phrase = layout.phrase_at(col_i);
+                let visual_col = layout.logical_to_visual(col_i);
+                let x = ox + visual_col as f32 * advance;
                 let cw = advance * span as f32;
                 if x + cw <= var_clip.x || x >= var_clip.right() {
                     flush_run(
@@ -720,18 +797,7 @@ impl<'a> FrameBuilder<'a> {
                 }
                 let ch = cell.ch;
                 let is_blank = ch == ' ' && cell.extra.is_none();
-                if is_blank {
-                    if row_rtl_mask.get(col_i).copied().unwrap_or(false) {
-                        if let Some(prev) = &mut run {
-                            if prev.kind == RunKind::Rtl {
-                                if let Some(last) = prev.spans.last_mut() {
-                                    last.text.push(' ');
-                                }
-                                prev.end = col_i + span;
-                                continue;
-                            }
-                        }
-                    }
+                if is_blank && phrase.is_none() {
                     flush_run(
                         self.scene,
                         &mut run,
@@ -754,7 +820,7 @@ impl<'a> FrameBuilder<'a> {
                     term.cursor_visible,
                     row,
                     col_i,
-                    cursor,
+                    (cursor_target, cursor.1),
                     term.cursor_shape,
                 );
                 if cursor_here && self.blink_on {
@@ -791,30 +857,34 @@ impl<'a> FrameBuilder<'a> {
                     glyph.push_str(extra);
                 }
                 // ASCII rows shape as one run (fast path). Everything else is
-                // laid out against its own cell: right-to-left scripts keep
-                // their bidi order, wide/emoji/icon glyphs cannot push their
-                // neighbours out of the grid. Cells inside a line-level RTL
-                // run (including spaces, punctuation and digits between RTL
-                // words) join that run so cosmic-text reorders the phrase.
-                let kind = if row_rtl_mask.get(col_i).copied().unwrap_or(false) {
+                // laid out against its own cell: right-to-left phrases are
+                // shaped as one logical-order run and placed at their visual
+                // span, while wide/emoji/icon glyphs stay pinned to their cell.
+                let kind = if phrase.is_some() {
                     RunKind::Rtl
                 } else if cell.extra.is_some() || !ch.is_ascii() {
-                    if is_rtl_char(ch) {
-                        RunKind::Rtl
-                    } else {
-                        RunKind::Cell
-                    }
+                    RunKind::Cell
                 } else {
                     RunKind::Ascii
+                };
+                let (run_start, run_end) = match phrase {
+                    Some(phrase) => (phrase.visual_start, phrase.visual_end),
+                    None => (visual_col, visual_col + span),
                 };
                 let same = match &run {
                     Some(prev) => {
                         kind != RunKind::Cell
                             && prev.kind == kind
-                            && (kind == RunKind::Rtl
-                                || (prev.spans[0].color == text_color
-                                    && prev.spans[0].bold == bold
-                                    && prev.spans[0].italic == italic))
+                            && match kind {
+                                RunKind::Rtl => {
+                                    prev.start == run_start && prev.end == run_end
+                                }
+                                _ => {
+                                    prev.spans[0].color == text_color
+                                        && prev.spans[0].bold == bold
+                                        && prev.spans[0].italic == italic
+                                }
+                            }
                     }
                     None => false,
                 };
@@ -832,8 +902,8 @@ impl<'a> FrameBuilder<'a> {
                         cell_h,
                     );
                     run = Some(TermRun {
-                        start: col_i,
-                        end: col_i + span,
+                        start: run_start,
+                        end: run_end,
                         kind,
                         spans: vec![TextSpan {
                             text: glyph,
@@ -843,10 +913,10 @@ impl<'a> FrameBuilder<'a> {
                         }],
                     });
                 } else if let Some(prev) = &mut run {
-                    prev.end = col_i + span;
+                    prev.end = run_end;
                     if prev.kind == RunKind::Rtl {
-                        // Keep one shaping buffer for the whole contiguous
-                        // BiDi run; style/selection changes only split spans.
+                        // Keep one shaping buffer for the whole RTL phrase;
+                        // style/selection changes only split spans.
                         if let Some(last) = prev.spans.last_mut() {
                             if last.color == text_color
                                 && last.bold == bold
@@ -884,43 +954,13 @@ impl<'a> FrameBuilder<'a> {
         if !focused {
             return;
         }
-        // IME preedit sits on top of the cursor cell until committed, unless
-        // an active text overlay owns the composition.
-        if !self.ui.preedit.is_empty() && !self.has_text_input_overlay() {
-            let cx = ox + term_cursor.0 as f32 * cell_w;
-            let cy = oy + term_cursor.1 as f32 * cell_h;
-            let w = preedit_cols as f32 * cell_w;
-            self.quad(cx, cy, w, cell_h, col(c_bg, 1.0));
-            self.quad(
-                cx,
-                cy + cell_h - 2.0 * s,
-                w,
-                2.0 * s,
-                col(cursor_color, 1.0),
-            );
-            let preedit = self.ui.preedit.clone();
-            self.text(
-                cx,
-                cy,
-                font_px,
-                col(term.theme_default_fg(), 1.0),
-                FontFamily::Mono,
-                &preedit,
-                false,
-                Some(var_clip.tuple()),
-            );
-        }
-
-        // Cursor.
+        // Cursor. IME preedit and the short-lived pending commit are folded
+        // into the row layout above, so the cursor uses the same visual map.
         if scroll == 0 && term.cursor_visible && self.blink_on {
-            let cx = ox + cursor.0 as f32 * cell_w;
+            let (cursor_col, cursor_span) = cursor_visual.unwrap_or((cursor.0, 1));
+            let cx = ox + cursor_col as f32 * cell_w;
             let cy = oy + cursor.1 as f32 * cell_h;
-            let cursor_span = term
-                .view_line(cursor.1, scroll)
-                .and_then(|line| line.cells.get(cursor.0))
-                .map(|c| if c.width >= 2 { 2.0 } else { 1.0 })
-                .unwrap_or(1.0);
-            let cursor_w = cell_w * cursor_span;
+            let cursor_w = cell_w * cursor_span as f32;
             let rect = Rect::new(cx, cy, cursor_w, cell_h);
             let visible = rect.intersects(&var_clip);
             if visible && cursor.0 < cols && cursor.1 < rows {
@@ -1042,97 +1082,13 @@ pub(crate) struct TermRun {
 
 /// Display columns reserved for the IME preedit string starting at
 /// `cursor_col`, clamped to the remaining row width.
+#[cfg(test)]
 pub(crate) fn preedit_columns(preedit: &str, cursor_col: usize, cols: usize) -> usize {
     if preedit.is_empty() {
         return 0;
     }
     let avail = cols.saturating_sub(cursor_col).max(1);
     UnicodeWidthStr::width(preedit).max(1).min(avail)
-}
-
-/// Arabic, Hebrew, Syriac, Thaana, NKo and the Arabic presentation forms.
-pub(crate) fn is_rtl_char(ch: char) -> bool {
-    matches!(ch as u32,
-        0x0590..=0x08FF
-        | 0xFB1D..=0xFDFF
-        | 0xFE70..=0xFEFF
-        | 0x10800..=0x10FFF
-        | 0x1E800..=0x1EFFF)
-}
-
-/// Compute a per-column mask for RTL paragraph runs on one terminal line.
-///
-/// Terminal cells store text in logical order. `unicode-bidi` resolves the
-/// direction of spaces and punctuation, and everything between the first and
-/// last RTL letter of a phrase is shaped as one RTL run so words, digits and
-/// spaces reorder together. Leading/trailing blank grid cells stay excluded
-/// so they cannot shift the phrase or extend the clip rectangle across the row.
-pub(crate) fn rtl_run_mask(cells: &[Option<char>]) -> Vec<bool> {
-    let mut mask = vec![false; cells.len()];
-    let mut text = String::new();
-    let mut offsets: Vec<Option<usize>> = vec![None; cells.len()];
-    for (idx, cell) in cells.iter().enumerate() {
-        if let Some(ch) = cell {
-            offsets[idx] = Some(text.len());
-            text.push(*ch);
-        }
-    }
-    let mut first = None;
-    let mut last = None;
-    for (idx, cell) in cells.iter().enumerate() {
-        if cell.is_some_and(is_rtl_char) {
-            first.get_or_insert(idx);
-            last = Some(idx);
-        }
-    }
-    let (Some(first), Some(last)) = (first, last) else {
-        return mask;
-    };
-    for slot in mask.iter_mut().take(last + 1).skip(first) {
-        *slot = true;
-    }
-    // A strong LTR letter ends the mixed phrase; digits, punctuation and
-    // non-RTL letters such as Arabic numerals stay attached to the RTL run.
-    // Whitespace is only included when it sits between two included cells.
-    let bidi = BidiInfo::new(&text, None);
-    let strong_ltr = |idx: usize| -> bool {
-        offsets[idx]
-            .and_then(|offset| bidi.original_classes.get(offset))
-            .is_some_and(|class| *class == BidiClass::L)
-    };
-    let attaches =
-        |idx: usize| -> bool { cells[idx].is_some_and(|ch| ch != ' ') && !strong_ltr(idx) };
-    let mut right = last;
-    loop {
-        let mut probe = right + 1;
-        while probe < cells.len() && cells[probe] == Some(' ') {
-            probe += 1;
-        }
-        if probe < cells.len() && attaches(probe) {
-            for slot in mask.iter_mut().take(probe + 1).skip(right + 1) {
-                *slot = true;
-            }
-            right = probe;
-        } else {
-            break;
-        }
-    }
-    let mut left = first;
-    loop {
-        let mut probe = left;
-        while probe > 0 && cells[probe - 1] == Some(' ') {
-            probe -= 1;
-        }
-        if probe > 0 && attaches(probe - 1) {
-            for slot in mask.iter_mut().take(left).skip(probe - 1) {
-                *slot = true;
-            }
-            left = probe - 1;
-        } else {
-            break;
-        }
-    }
-    mask
 }
 
 pub(crate) fn block_cursor_cell(

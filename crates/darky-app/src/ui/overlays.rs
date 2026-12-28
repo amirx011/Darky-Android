@@ -36,8 +36,17 @@ impl<'a> FrameBuilder<'a> {
         let oy = grid.origin_y;
         let cw = grid.cell_w;
         let ch = grid.cell_h;
-        let start_col = start.1.min(grid.cols.saturating_sub(1)) as f32;
-        let end_col = end.1.min(grid.cols.saturating_sub(1)) as f32;
+        let clamp_col = |row: usize, col: usize| {
+            self.ui
+                .row_maps
+                .get(row)
+                .map(|map| map.logical_to_visual(col.min(grid.cols.saturating_sub(1))))
+                .unwrap_or(col.min(grid.cols.saturating_sub(1)))
+        };
+        let start_visual = clamp_col(start.0, start.1);
+        let end_visual = clamp_col(end.0, end.1);
+        let start_col = start_visual as f32;
+        let end_col = end_visual as f32;
         let start_cell_x = ox + start_col * cw;
         let end_cell_x = ox + (end_col + 1.0) * cw;
         let start_bottom = oy + (start.0 as f32 + 1.0) * ch;
@@ -287,7 +296,13 @@ impl<'a> FrameBuilder<'a> {
             if !matches_filter {
                 continue;
             }
-            let bx = grid.origin_x + badge.col as f32 * grid.cell_w;
+            let visual_col = self
+                .ui
+                .row_maps
+                .get(badge.row)
+                .map(|map| map.logical_to_visual(badge.col))
+                .unwrap_or(badge.col);
+            let bx = grid.origin_x + visual_col as f32 * grid.cell_w;
             let by = (grid.origin_y + badge.row as f32 * grid.cell_h - badge_h * 0.35)
                 .max(clip.y + 1.0 * s);
             let bw =
@@ -415,7 +430,13 @@ impl<'a> FrameBuilder<'a> {
             let tb_h = btn_h * row_count as f32
                 + gap * row_count.saturating_sub(1) as f32
                 + 2.0 * container_pad;
-            let cx = grid.origin_x + (badge.col as f32 + 0.5) * grid.cell_w;
+            let anchor_visual = self
+                .ui
+                .row_maps
+                .get(badge.row)
+                .map(|map| map.logical_to_visual(badge.col))
+                .unwrap_or(badge.col);
+            let cx = grid.origin_x + (anchor_visual as f32 + 0.5) * grid.cell_w;
             let cy = grid.origin_y + badge.row as f32 * grid.cell_h;
             let tx = (cx - tb_w * 0.5).clamp(
                 clip.x + 6.0 * s,

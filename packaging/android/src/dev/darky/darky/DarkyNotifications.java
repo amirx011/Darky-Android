@@ -182,6 +182,7 @@ final class DarkyNotifications {
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .addAction(new Notification.Action.Builder(
                         0,
@@ -230,7 +231,20 @@ final class DarkyNotifications {
                 .setContentTitle(safeTitle)
                 .setContentText(safeBody)
                 .setStyle(new Notification.BigTextStyle().bigText(safeBody))
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setAutoCancel(true);
+        // Guest titles/bodies may contain sensitive command output. Keep the
+        // sensitive notification private and supply a redacted public version
+        // for lock screens and other untrusted displays.
+        Notification.Builder publicBuilder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(context, channel)
+                : new Notification.Builder(context);
+        publicBuilder.setSmallIcon(smallIcon(context))
+                .setContentTitle("Darky")
+                .setContentText("New terminal notification")
+                .setShowWhen(false)
+                .setContentIntent(openActivity(context, 4));
+        builder.setPublicVersion(publicBuilder.build());
         int requestCode = 3;
         int id;
         if (notificationId != null && !notificationId.isEmpty()) {

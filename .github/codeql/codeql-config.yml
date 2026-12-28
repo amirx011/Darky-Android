@@ -11,3 +11,7 @@ paths-ignore:
   - "crates/**/tests/**"
   - "**/*_test.rs"
   - "**/*_tests.rs"
+
+# Use the extended security query suite in addition to the default queries.
+queries:
+  - uses: security-extended

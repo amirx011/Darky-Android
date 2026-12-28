@@ -117,6 +117,24 @@ class AndroidRootfsTests(unittest.TestCase):
             0o700,
         )
 
+    def test_debian_sources_use_https_mirrors(self) -> None:
+        rootfs = self.rootfs
+        self.assertTrue(rootfs.DEBIAN_ARCHIVE.startswith("https://"))
+        self.assertTrue(rootfs.DEBIAN_SECURITY_ARCHIVE.startswith("https://"))
+        self.assertNotIn("http://", rootfs.APT_SOURCES)
+        self.assertIn(rootfs.DEBIAN_ARCHIVE, rootfs.APT_SOURCES)
+        self.assertIn(rootfs.DEBIAN_SECURITY_ARCHIVE, rootfs.APT_SOURCES)
+        # The build-time freshness bypass is deliberate and documented; keep
+        # the signature requirement so stale metadata is still authenticated.
+        self.assertIn(
+            "Acquire::Check-Valid-Until=false",
+            (ROOT / "scripts" / "android-rootfs.py").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp",
+            rootfs.APT_SOURCES,
+        )
+
     def test_helper_cache_stamp_tracks_revision_and_source_hash(self) -> None:
         rootfs = self.rootfs
         directory = self.make_temp_dir()

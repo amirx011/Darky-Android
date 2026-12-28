@@ -4,5 +4,8 @@
     <string name="widget_open">باز کردن ترمینال</string>
     <string name="dialog_ok">تأیید</string>
     <string name="importing_file">در حال وارد کردن فایل…</string>
+    <string name="import_too_large">فایل برای وارد کردن بسیار بزرگ است (حداکثر ۱۲۸ مگابایت).</string>
+    <string name="import_no_space">فضای ذخیره‌سازی کافی برای وارد کردن فایل وجود ندارد.</string>
+    <string name="import_failed">وارد کردن فایل ناموفق بود.</string>
     <string name="share">اشتراک‌گذاری</string>
 </resources>

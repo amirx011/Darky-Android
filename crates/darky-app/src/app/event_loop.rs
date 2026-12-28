@@ -633,6 +633,15 @@ impl ApplicationHandler for App {
             }
         }
 
+        if let Some(pending) = &self.ui.pending_commit {
+            if now >= pending.expires {
+                self.ui.pending_commit = None;
+                self.request_redraw();
+            } else {
+                wake = wake.min(pending.expires);
+            }
+        }
+
         if let Some(until) = self.toast_until {
             if now >= until {
                 self.toast_until = None;

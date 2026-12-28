@@ -6,6 +6,10 @@ edition = "2021"
 description = "Darky — a native GPU-accelerated terminal emulator"
 license = "GPL-3.0-or-later"
 
+[features]
+# Read-only entry points used by the cargo-fuzz targets under `fuzz/`.
+fuzzing = []
+
 [lib]
 name = "darky_app"
 path = "src/lib.rs"

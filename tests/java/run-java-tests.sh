@@ -43,6 +43,9 @@ public final class R {
         public static final int dialog_ok = 0x7f010003;
         public static final int importing_file = 0x7f010004;
         public static final int share = 0x7f010005;
+        public static final int import_too_large = 0x7f010006;
+        public static final int import_no_space = 0x7f010007;
+        public static final int import_failed = 0x7f010008;
     }
     public static final class style {
         public static final int DarkyDialogDark = 0x7f020001;

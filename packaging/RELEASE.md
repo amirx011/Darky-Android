@@ -22,16 +22,128 @@ CI and store-policy details.
    `allow_debug_sign` is only accepted on manual `workflow_dispatch` runs.
 3. The workflow builds each ABI with `scripts/build-android.sh --release`,
    verifies `zipalign -c -P 16 4`, `apksigner verify`, the ABI and
-   `targetSdkVersion:'36'` via `aapt2 dump badging`, then creates the GitHub
+   `targetSdkVersion:'36'` via `aapt2 dump badging`, extracts the signing
+   certificate SHA-256 fingerprint (`cert-sha256.txt`), generates Rust and
+   guest-rootfs CycloneDX SBOMs, scans the extracted rootfs with Trivy for
+   HIGH/CRITICAL CVEs, and attests the APK build provenance plus both SBOMs.
+   The publish job (protected `release` environment) then creates the GitHub
    Release with `darky-android-<version>-arm64-v8a.apk`,
-   `darky-android-<version>-x86_64.apk` and `SHA256SUMS`.
+   `darky-android-<version>-x86_64.apk`, `SHA256SUMS`,
+   `cert-sha256-<abi>.txt`, `sbom-rust-<abi>.cdx.json`,
+   `sbom-rootfs-<abi>.cdx.json`, and `cve-report-<abi>.json`.
 4. Never reuse or overwrite an existing release tag; bump `VERSION` instead.
    The tag must equal `v<VERSION>`.
 5. Manual `workflow_dispatch` runs can set `allow_debug_sign` (test builds
    without the keystore secret) and `publish_release` (create the GitHub
    Release for `v<VERSION>` from the built APKs). `allow_debug_sign` is
-   rejected on tag builds; manual release notes state when APKs are
-   debug-signed.
+   rejected on tag builds and on `publish_release=true`; the workflow also
+   checks the APK signature before publishing and refuses a debug-signed APK
+   for a tag/manual public release.
+
+### Verification
+
+Release notes include the fingerprint and these commands:
+
+```sh
+sha256sum -c SHA256SUMS
+apksigner verify --print-certs darky-android-<version>-arm64-v8a.apk
+gh attestation verify darky-android-<version>-arm64-v8a.apk \
+  --repo amirx011/Darky-Android
+```
+
+The guest rootfs SBOM/CVE report and rust SBOM are attached to the release;
+see [`docs/security/rootfs-cve-process.md`](../docs/security/rootfs-cve-process.md)
+for triage and the refresh process, and
+[`docs/security/supply-chain.md`](../docs/security/supply-chain.md) for
+Dependabot/Actions/dependency policy.
+
+## Signing key custody, backup, rotation, and incident response
+
+### Custody and backup
+
+- The release keystore (`DARKY_ANDROID_KEYSTORE` locally,
+  `DARKY_ANDROID_KEYSTORE_BASE64` in GitHub) and its alias/passwords are
+  stored only as GitHub `release` environment secrets and in an encrypted
+  offline backup/password manager controlled by the maintainer. They are
+  never committed, printed, pasted into issues/PRs, or stored in CI artifacts
+  or caches.
+- Keep at least two independent encrypted backups of the keystore file and
+  its alias/password (for example an offline encrypted volume and a password
+  manager entry), and document the key fingerprint
+  (`CN=Darky Android, OU=Release, O=Darky, L=Tehran, ST=Tehran, C=IR`).
+- Periodically verify a backup by restoring it into a throwaway environment
+  and building a test APK with `scripts/build-android-release.sh`, then
+  comparing `apksigner verify --print-certs` against the published
+  fingerprint.
+- Do not rotate the signing key casually: Android only accepts updates signed
+  by the same key. Losing the key means existing installs cannot update
+  in place and users must uninstall/reinstall (losing app data unless they
+  export a Darky backup first).
+
+### Rotation
+
+1. If the key is lost/expired or a deliberate rotation is required, generate
+   a new keystore with a strong random password, record its fingerprint, and
+   update the GitHub `release` environment secrets (and the local
+   `~/.config/darky-android-release/env.sh`, mode `0600`).
+2. Keep the old key only as long as needed to sign a bridge/final update;
+   Android does not allow changing the signing key for an update unless the
+   new key is backed by a signing lineage (API 28+) or Play App Signing key
+   rotation. Without a lineage, publish a new key-signed release and clearly
+   announce that users must export a Darky rootfs backup, uninstall the old
+   app, install the new release, and restore their backup.
+3. Run the release workflow with the new secrets, verify the published
+   fingerprints match the new certificate, and update `README.md`/release
+   notes/security advisory with the transition instructions.
+4. Old releases remain on GitHub for verification/reproducibility but must be
+   clearly marked superseded if the old key was compromised.
+
+### Incident response
+
+- **Signing key compromise:** disable the release workflow/secrets, rotate
+  the signing key as above, remove or mark affected releases as revoked (if
+  they may have been tampered with), publish a GitHub Security Advisory with
+  affected versions and verification/fingerprint details, and ask users to
+  verify `SHA256SUMS`, `apksigner verify --print-certs`, and
+  `gh attestation verify` before installing. Prefer deleting a malicious
+  asset/release over merely adding a note; preserve evidence in a private
+  advisory/incident record.
+- **Build/CI credential or workflow compromise:** rotate GitHub tokens and
+  release environment secrets, review Actions logs for unauthorized runs,
+  revoke/remove any unexpected releases or tags, and re-run the release with
+  fresh keys. Because Actions are SHA-pinned and permissions are least
+  privilege, prefer fixing the workflow and rotating secrets over force-pushing
+  history.
+- **Guest rootfs CVE:** follow
+  [`docs/security/rootfs-cve-process.md`](../docs/security/rootfs-cve-process.md):
+  refresh the rootfs, bump `VERSION`, rebuild, and publish a new release with
+  updated SBOM/CVE report; publish an advisory when users need to update.
+- **Release removal/advisory:** if a release must be withdrawn, delete or
+  mark the GitHub release as pre-release/draft, keep the tag history, open a
+  GitHub Security Advisory (private if not yet fixed, public once fixed), and
+  publish replacement artifacts with a higher `VERSION`. Never overwrite an
+  existing tag or silently replace an asset.
+- **Compromised release key material in logs/artifacts:** treat as key
+  compromise; rotate immediately and audit GitHub secret-scanning/audit logs.
+
+### Play App Signing (if Play distribution is adopted)
+
+- If Darky is later published on Google Play, enroll in **Play App Signing**.
+  Google generates and holds the app signing key; the maintainer uploads
+  releases signed with an **upload key** (a separate keystore stored in the
+  Play Console/CI secrets). The upload key can be reset/rotated through Play
+  Console without changing the app signing key, and Play provides signing
+  lineage/rotation for app signing keys.
+- Keep Play upload-key backups separate from the GitHub release key. The
+  GitHub Releases sideload APK and the Play build should be clearly identified
+  in release notes; if the same package/version is published in both channels,
+  signatures will differ and users cannot switch channels in place without
+  uninstalling/reinstalling (unless Play App Signing is configured with the
+  same signing key and lineage, which is not recommended for a self-signed
+  sideload key).
+- Play distribution still requires the storage, foreground-service, and
+  data-safety items listed in the Google Play assessment below before
+  submission.
 
 ### Versioning and release gates
 

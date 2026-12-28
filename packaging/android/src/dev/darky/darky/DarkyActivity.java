@@ -69,6 +69,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 /** Thin native-activity shell that hosts the Rust app and bridges to the service. */
 public class DarkyActivity extends NativeActivity {
@@ -93,6 +94,16 @@ public class DarkyActivity extends NativeActivity {
     static final String EXTRA_TOKEN = "dev.darky.darky.extra.TOKEN";
     private static final String POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
     private static final int MAX_FILE_NAME_BYTES = 255;
+    /** Hard cap for a single stream shared into or picked for the guest. */
+    static final long MAX_IMPORT_BYTES = 128L * 1024L * 1024L;
+    /** Cap for ACTION_SEND text shared into the guest. */
+    static final long MAX_SHARE_TEXT_BYTES = 4L * 1024L * 1024L;
+    /** Keep a reserve so the guest and app still have room after an import. */
+    static final long IMPORT_FREE_SPACE_RESERVE = 16L * 1024L * 1024L;
+    static final int IMPORT_OK = 0;
+    static final int IMPORT_TOO_LARGE = 1;
+    static final int IMPORT_NO_SPACE = 2;
+    static final int IMPORT_IO_ERROR = 3;
     private static final int REQUEST_NOTIFICATIONS = 5102;
     private static final int REQUEST_PICK_FILE = 5103;
     static final String PREFS = "darky";
@@ -112,6 +123,8 @@ public class DarkyActivity extends NativeActivity {
     private ConnectivityManager.NetworkCallback networkCallback;
     private ClipboardManager.OnPrimaryClipChangedListener clipboardListener;
     private volatile String cachedClipboardText;
+    private volatile boolean activityResumed;
+    private volatile boolean windowFocused;
     private volatile boolean systemBarsLight;
     private DarkyImeView imeView;
 
@@ -119,6 +132,7 @@ public class DarkyActivity extends NativeActivity {
     private native void nativeOnFilePicked(String name);
     private native void nativeOnRcIntent(String command);
     private native void nativeOnStorageStateChanged();
+    private native void nativeOnForegroundChanged(boolean foreground);
     private native void nativeOnNetworkChanged();
     private native void nativeOnUiModeChanged(int uiMode);
     private native void nativeOnLocaleChanged(String localeTag);
@@ -226,9 +240,24 @@ public class DarkyActivity extends NativeActivity {
         }
     }
 
+    private void reportForegroundState() {
+        boolean foreground = activityResumed && windowFocused;
+        try {
+            nativeOnForegroundChanged(foreground);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library is not loaded yet.
+        }
+    }
+
+    private void clearClipboardCache() {
+        cachedClipboardText = null;
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
+        reportForegroundState();
         View decor = imeDecorView();
         if (decor != null) {
             try {
@@ -247,12 +276,31 @@ public class DarkyActivity extends NativeActivity {
     }
 
     @Override
+    protected void onPause() {
+        activityResumed = false;
+        reportForegroundState();
+        clearClipboardCache();
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        activityResumed = false;
+        reportForegroundState();
+        clearClipboardCache();
+        super.onStop();
+    }
+
+    @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        windowFocused = hasFocus;
+        reportForegroundState();
         if (hasFocus) {
             ensureImeViewFocused();
             refreshClipboardCache();
         } else {
+            clearClipboardCache();
             notifyHardwareMods(0);
         }
     }
@@ -348,6 +396,10 @@ public class DarkyActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        activityResumed = false;
+        windowFocused = false;
+        clearClipboardCache();
+        reportForegroundState();
         try {
             // Let the Rust event loop flush state and exit before the native
             // Activity teardown waits for android_main() to return.
@@ -717,9 +769,78 @@ public class DarkyActivity extends NativeActivity {
         }
     }
 
+    /**
+     * Copy a stream with a hard byte cap and a free-space reserve check.
+     * Returns one of IMPORT_OK, IMPORT_TOO_LARGE, IMPORT_NO_SPACE or
+     * IMPORT_IO_ERROR. Kept static so host tests can exercise it directly.
+     */
+    static int copyWithLimit(
+            InputStream in,
+            java.io.OutputStream out,
+            long maxBytes,
+            LongSupplier usableSpace) {
+        if (in == null || out == null || maxBytes <= 0L) {
+            return IMPORT_IO_ERROR;
+        }
+        byte[] buffer = new byte[65536];
+        long total = 0L;
+        try {
+            while (true) {
+                int read = in.read(buffer);
+                if (read < 0) {
+                    break;
+                }
+                if (read == 0) {
+                    continue;
+                }
+                if (total > maxBytes - (long) read) {
+                    return IMPORT_TOO_LARGE;
+                }
+                if (usableSpace != null) {
+                    long available = usableSpace.getAsLong();
+                    if (available >= 0L
+                            && available < IMPORT_FREE_SPACE_RESERVE + (long) read) {
+                        return IMPORT_NO_SPACE;
+                    }
+                }
+                out.write(buffer, 0, read);
+                total += (long) read;
+            }
+            out.flush();
+            return IMPORT_OK;
+        } catch (IOException | RuntimeException err) {
+            return IMPORT_IO_ERROR;
+        }
+    }
+
+    private void showImportError(final int code) {
+        final int message;
+        if (code == IMPORT_TOO_LARGE) {
+            message = R.string.import_too_large;
+        } else if (code == IMPORT_NO_SPACE) {
+            message = R.string.import_no_space;
+        } else {
+            message = R.string.import_failed;
+        }
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Toast.makeText(
+                            getApplicationContext(),
+                            getString(message),
+                            Toast.LENGTH_LONG).show();
+                } catch (RuntimeException ignored) {
+                    // Toast can fail while the activity is finishing.
+                }
+            }
+        });
+    }
+
     private void saveSharedUri(Context context, Uri uri) {
         File dir = guestDownloadsDir(context);
         if (dir == null) {
+            showImportError(IMPORT_IO_ERROR);
             return;
         }
         Context appContext = context.getApplicationContext();
@@ -730,16 +851,23 @@ public class DarkyActivity extends NativeActivity {
             if (in == null) {
                 throw new IOException("input stream unavailable");
             }
-            byte[] buffer = new byte[65536];
-            int read;
-            while ((read = in.read(buffer)) >= 0) {
-                if (read > 0) {
-                    out.write(buffer, 0, read);
+            LongSupplier usableSpace = new LongSupplier() {
+                @Override
+                public long getAsLong() {
+                    return dir.getUsableSpace();
                 }
+            };
+            int status = copyWithLimit(in, out, MAX_IMPORT_BYTES, usableSpace);
+            if (status != IMPORT_OK) {
+                out.close();
+                temp.delete();
+                showImportError(status);
+                return;
             }
             out.getFD().sync();
         } catch (IOException | RuntimeException err) {
             temp.delete();
+            showImportError(IMPORT_IO_ERROR);
             return;
         }
         File target;
@@ -747,9 +875,11 @@ public class DarkyActivity extends NativeActivity {
             target = createUniqueFile(dir, baseName);
         } catch (IOException | RuntimeException err) {
             temp.delete();
+            showImportError(IMPORT_IO_ERROR);
             return;
         }
         if (!moveIntoPlace(temp, target)) {
+            showImportError(IMPORT_IO_ERROR);
             return;
         }
         notifySharedFile("/root/Downloads/" + target.getName());
@@ -758,14 +888,26 @@ public class DarkyActivity extends NativeActivity {
     private void saveSharedText(Context context, String text) {
         File dir = guestDownloadsDir(context);
         if (dir == null) {
+            showImportError(IMPORT_IO_ERROR);
+            return;
+        }
+        final byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX_SHARE_TEXT_BYTES) {
+            showImportError(IMPORT_TOO_LARGE);
+            return;
+        }
+        if (dir.getUsableSpace() >= 0L
+                && dir.getUsableSpace() < IMPORT_FREE_SPACE_RESERVE + bytes.length) {
+            showImportError(IMPORT_NO_SPACE);
             return;
         }
         File temp = new File(dir, ".darky-share-text-" + System.nanoTime() + ".part");
         try (FileOutputStream out = new FileOutputStream(temp)) {
-            out.write(text.getBytes(StandardCharsets.UTF_8));
+            out.write(bytes);
             out.getFD().sync();
         } catch (IOException | RuntimeException err) {
             temp.delete();
+            showImportError(IMPORT_IO_ERROR);
             return;
         }
         File target;
@@ -774,9 +916,11 @@ public class DarkyActivity extends NativeActivity {
                     dir, "shared-" + System.currentTimeMillis() + ".txt");
         } catch (IOException | RuntimeException err) {
             temp.delete();
+            showImportError(IMPORT_IO_ERROR);
             return;
         }
         if (!moveIntoPlace(temp, target)) {
+            showImportError(IMPORT_IO_ERROR);
             return;
         }
         notifySharedFile("/root/Downloads/" + target.getName());
@@ -1654,15 +1798,17 @@ public class DarkyActivity extends NativeActivity {
             }
             String text = composing;
             composing = "";
-            activity.notifyImePreedit("");
+            // Commit clears the composing state atomically on the Rust side;
+            // sending a separate empty preedit first would flash a blank frame.
             activity.notifyImeCommit(text);
         }
 
         private void commitReplacingComposing(String text) {
             composing = "";
-            activity.notifyImePreedit("");
             if (text != null && !text.isEmpty()) {
                 activity.notifyImeCommit(text);
+            } else {
+                activity.notifyImePreedit("");
             }
         }
 
@@ -2059,6 +2205,7 @@ public class DarkyActivity extends NativeActivity {
                 ? new File(destination)
                 : new File(getFilesDir(), "tmp/picked");
         if (!dir.isDirectory() && !dir.mkdirs()) {
+            showImportError(IMPORT_IO_ERROR);
             return null;
         }
         Context appContext = getApplicationContext();
@@ -2069,16 +2216,23 @@ public class DarkyActivity extends NativeActivity {
             if (in == null) {
                 throw new IOException("input stream unavailable");
             }
-            byte[] buffer = new byte[65536];
-            int read;
-            while ((read = in.read(buffer)) >= 0) {
-                if (read > 0) {
-                    out.write(buffer, 0, read);
+            LongSupplier usableSpace = new LongSupplier() {
+                @Override
+                public long getAsLong() {
+                    return dir.getUsableSpace();
                 }
+            };
+            int status = copyWithLimit(in, out, MAX_IMPORT_BYTES, usableSpace);
+            if (status != IMPORT_OK) {
+                out.close();
+                temp.delete();
+                showImportError(status);
+                return null;
             }
             out.getFD().sync();
         } catch (IOException | RuntimeException err) {
             temp.delete();
+            showImportError(IMPORT_IO_ERROR);
             return null;
         }
         File target;
@@ -2086,9 +2240,11 @@ public class DarkyActivity extends NativeActivity {
             target = createUniqueFile(dir, baseName);
         } catch (IOException | RuntimeException err) {
             temp.delete();
+            showImportError(IMPORT_IO_ERROR);
             return null;
         }
         if (!moveIntoPlace(temp, target)) {
+            showImportError(IMPORT_IO_ERROR);
             return null;
         }
         return target.getName();
@@ -2150,6 +2306,10 @@ public class DarkyActivity extends NativeActivity {
      * reads. Must be called on the main thread.
      */
     private void refreshClipboardCache() {
+        if (!activityResumed || !windowFocused) {
+            cachedClipboardText = null;
+            return;
+        }
         try {
             ClipboardManager manager = clipboardManager();
             if (manager == null) {
@@ -2193,7 +2353,9 @@ public class DarkyActivity extends NativeActivity {
         }
         // Update the cache immediately so an immediate clipboard-get from the
         // calling thread observes the pending write instead of a stale value.
-        cachedClipboardText = text;
+        // Never retain clipboard text while backgrounded or unfocused.
+        final boolean foreground = activityResumed && windowFocused;
+        cachedClipboardText = foreground ? text : null;
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
@@ -2203,7 +2365,7 @@ public class DarkyActivity extends NativeActivity {
                         return;
                     }
                     manager.setPrimaryClip(ClipData.newPlainText("Darky", text));
-                    cachedClipboardText = text;
+                    cachedClipboardText = (activityResumed && windowFocused) ? text : null;
                 } catch (RuntimeException ignored) {
                     // Clipboard service unavailable or denied.
                 }
@@ -2213,6 +2375,10 @@ public class DarkyActivity extends NativeActivity {
 
     /** Called from Rust through JNI. Returns the last UI-thread clipboard snapshot. */
     public String clipboardLoadText() {
+        if (!activityResumed || !windowFocused) {
+            cachedClipboardText = null;
+            return null;
+        }
         return cachedClipboardText;
     }
 

@@ -43,8 +43,8 @@ SUPPORTED_ABIS = ("aarch64", "x86_64")
 DEBIAN_ARCH = {"aarch64": "arm64", "x86_64": "amd64"}
 DEBIAN_RELEASE = "13"
 DEBIAN_CODENAME = "trixie"
-DEBIAN_ARCHIVE = "http://deb.debian.org/debian"
-DEBIAN_SECURITY_ARCHIVE = "http://deb.debian.org/debian-security"
+DEBIAN_ARCHIVE = "https://deb.debian.org/debian"
+DEBIAN_SECURITY_ARCHIVE = "https://deb.debian.org/debian-security"
 # Multi-architecture manifest list digest of docker.io/library/debian:13-slim.
 BASE_IMAGE = (
     "docker.io/library/debian@"

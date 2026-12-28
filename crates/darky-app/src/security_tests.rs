@@ -209,6 +209,14 @@ fn android_manifest_disables_backup_cleartext_and_service_export() {
     assert!(!app_tag.contains("android:allowBackup=\"true\""));
     assert!(app_tag.contains("android:usesCleartextTraffic=\"false\""));
     assert!(!app_tag.contains("android:usesCleartextTraffic=\"true\""));
+    assert!(
+        app_tag.contains("android:dataExtractionRules=\"@xml/data_extraction_rules\""),
+        "application must reference dataExtractionRules: {app_tag}"
+    );
+    assert!(
+        app_tag.contains("android:fullBackupContent=\"@xml/backup_rules\""),
+        "application must reference fullBackupContent backup rules: {app_tag}"
+    );
 
     let service = manifest
         .match_indices("<service")
@@ -223,6 +231,115 @@ fn android_manifest_disables_backup_cleartext_and_service_export() {
         "DarkyService must not be exported: {service}"
     );
     assert!(!service.contains("android:exported=\"true\""));
+
+    // Exported components are intentional and keep their permission/token
+    // guards documented in SECURITY.md and the threat model.
+    let provider = manifest
+        .match_indices("<provider")
+        .map(|(start, _)| {
+            let end = start + manifest[start..].find('>').expect("provider tag end");
+            &manifest[start..=end]
+        })
+        .find(|tag| tag.contains("DarkyDocumentsProvider"))
+        .expect("DarkyDocumentsProvider declared");
+    assert!(provider.contains("android:permission=\"android.permission.MANAGE_DOCUMENTS\""));
+}
+
+#[test]
+fn backup_and_data_extraction_rules_exclude_all_domains() {
+    let backup = include_str!("../../../packaging/android/res/xml/backup_rules.xml");
+    let extraction = include_str!("../../../packaging/android/res/xml/data_extraction_rules.xml");
+    let domains = [
+        "root",
+        "file",
+        "database",
+        "sharedpref",
+        "external",
+        "device_root",
+        "device_file",
+        "device_database",
+        "device_sharedpref",
+    ];
+    for domain in domains {
+        let exclude = format!("<exclude domain=\"{domain}\" path=\".\" />");
+        assert!(
+            backup.contains(&exclude),
+            "backup_rules.xml must exclude domain {domain}"
+        );
+        let extraction_excludes = extraction.matches(&exclude).count();
+        assert_eq!(
+            extraction_excludes, 2,
+            "data_extraction_rules.xml must exclude domain {domain} from both cloud-backup and device-transfer"
+        );
+    }
+    assert!(extraction.contains("<cloud-backup>"));
+    assert!(extraction.contains("<device-transfer>"));
+    assert!(!backup.contains("<include"));
+    assert!(!extraction.contains("<include"));
+}
+
+#[test]
+fn helper_policy_denies_clipboard_reads_unless_on_and_foreground() {
+    for policy in ["off", "ask", "on", "", "invalid"] {
+        for foreground in [false, true] {
+            let allowed = crate::helper_proto::helper_clipboard_read_allowed(policy, foreground);
+            assert_eq!(
+                allowed,
+                policy == "on" && foreground,
+                "policy={policy:?} foreground={foreground}"
+            );
+        }
+    }
+
+    for command in [
+        "open-url",
+        "setup-storage",
+        "share",
+        "pick-file",
+        "storage-get",
+        "dialog",
+        "rc-intent-enable",
+        "rc-intent-disable",
+    ] {
+        assert!(
+            crate::helper_proto::helper_requires_foreground(command),
+            "{command} must require foreground"
+        );
+    }
+    for command in [
+        "clipboard-get",
+        "clipboard-set",
+        "toast",
+        "notification",
+        "vibrate",
+        "version",
+        "help",
+        "battery-status",
+        "network-info",
+    ] {
+        assert!(
+            !crate::helper_proto::helper_requires_foreground(command),
+            "{command} should not require foreground"
+        );
+    }
+}
+
+#[test]
+fn helper_rate_limit_enforces_cooldown_windows() {
+    assert_eq!(crate::helper_proto::rate_limit_next(None, 100, 500), Some(100));
+    assert_eq!(
+        crate::helper_proto::rate_limit_next(Some(100), 599, 500),
+        None
+    );
+    assert_eq!(
+        crate::helper_proto::rate_limit_next(Some(100), 600, 500),
+        Some(600)
+    );
+    // A non-monotonic clock must not allow immediate replays.
+    assert_eq!(
+        crate::helper_proto::rate_limit_next(Some(1000), 500, 500),
+        None
+    );
 }
 
 #[test]
@@ -343,7 +460,7 @@ fn zmodem_failed_bridge_sends_cancel_and_suppresses_headers() {
     let sandbox = temp_dir("zmodem-cancel");
     let capture = sandbox.join("cancel.bin");
     let script = format!(
-        "printf 'DARKY_PTY_READY\\n'; stty raw -echo; dd bs=1 count={} of={} 2>/dev/null",
+        "stty raw -echo && printf 'DARKY_PTY_READY\\n' && dd bs=1 count={} of={} 2>/dev/null",
         CANCEL_SEQUENCE.len(),
         capture.display()
     );
