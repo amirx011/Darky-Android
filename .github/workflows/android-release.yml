@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   verify:
-    uses: ./.github/workflows/verify.yml
+    uses: ./.github/workflows/ci.yml
 
   build:
     name: Build Android APK (${{ matrix.abi }})
