@@ -240,8 +240,7 @@ impl App {
         match outcome {
             Ok(_) => self.apply_guest_shell_choice(&id),
             Err(err) => {
-                self.ui.shell_notice =
-                    Some((format!("{}{err}", msg.shell_install_failed), true));
+                self.ui.shell_notice = Some((format!("{}{err}", msg.shell_install_failed), true));
             }
         }
         self.request_redraw();
@@ -264,8 +263,7 @@ impl App {
                 crate::android::RootfsTaskOutcome::Backup(Ok(bytes)) => {
                     self.ui.android_backup_running = false;
                     self.ui.android_rootfs_usage = Some(bytes);
-                    self.ui.settings_notice =
-                        Some((msg.android_backup_done.to_string(), false));
+                    self.ui.settings_notice = Some((msg.android_backup_done.to_string(), false));
                     self.show_toast(msg.android_backup_done, false);
                 }
                 crate::android::RootfsTaskOutcome::Backup(Err(err)) => {
@@ -310,7 +308,13 @@ impl App {
         self.schedule_save();
     }
 
-    pub(crate) fn handle_hit(&mut self, hit: HitBox, _x: f32, _y: f32, event_loop: &dyn ActiveEventLoop) {
+    pub(crate) fn handle_hit(
+        &mut self,
+        hit: HitBox,
+        _x: f32,
+        _y: f32,
+        event_loop: &dyn ActiveEventLoop,
+    ) {
         let keep_menu = matches!(
             hit.action,
             HitAction::ThemeMenuToggle
@@ -343,7 +347,8 @@ impl App {
                 self.apply_config();
                 self.schedule_save();
             }
-            HitAction::SearchBar => {
+            HitAction::SearchBar =>
+            {
                 #[cfg(target_os = "android")]
                 if self.search_open && !self.ui.mobile_keyboard {
                     self.set_soft_keyboard(true);
@@ -595,7 +600,7 @@ impl App {
                 self.ui.dropdown_scroll = 0;
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
-                        self.ui.drag_slider = None;
+                self.ui.drag_slider = None;
                 self.request_redraw();
             }
             HitAction::WinMin => {
@@ -705,7 +710,6 @@ impl App {
             }
             HitAction::SelectionHandle(_) => {}
             HitAction::SelectionBlockToggle => self.toggle_block_selection(),
-            HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
             HitAction::BroadcastToggle => {
                 self.broadcast = BroadcastMode::Off;
                 self.save_session();
@@ -766,13 +770,7 @@ impl App {
             HitAction::TabListScrollDown => {
                 let visible = self.ui.tab_list_visible.max(1);
                 let max_scroll = self.group_count().saturating_sub(visible);
-                self.ui.tab_list_scroll =
-                    (self.ui.tab_list_scroll + visible).min(max_scroll);
-                self.request_redraw();
-            }
-            HitAction::KeybarPage(page) => {
-                self.ui.mobile_keybar_page = self.keybar.page_index(page) as u8;
-                self.ui.keybar_scroll = 0.0;
+                self.ui.tab_list_scroll = (self.ui.tab_list_scroll + visible).min(max_scroll);
                 self.request_redraw();
             }
             HitAction::SelectionOpenUrl(url) => open_terminal_url(&url),

@@ -19,7 +19,6 @@ pub(crate) use jni_bridge::*;
 pub(crate) use lifecycle::*;
 pub(crate) use storage::*;
 
-
 use crate::helper_proto::{
     self, expand_guest_path, parse_dialog_args, parse_notification_args, parse_shell_words,
     safe_share_file_name,
@@ -58,6 +57,7 @@ static IME_SCREEN_HEIGHT: AtomicI32 = AtomicI32::new(0);
 static IME_VISIBLE: AtomicBool = AtomicBool::new(false);
 static IME_USE_INSETS: AtomicBool = AtomicBool::new(false);
 static IME_STATE_REPORTED: AtomicBool = AtomicBool::new(false);
+static HARDWARE_META_STATE: AtomicI32 = AtomicI32::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ImeEvent {
@@ -130,8 +130,6 @@ pub(crate) fn guest_setup_modal_active() -> bool {
     setup.active || setup.error.is_some()
 }
 
-
-
 const SHARE_DIR_NAME: &str = "shared";
 const PICKED_DIR_NAME: &str = "picked";
 const PICK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -190,45 +188,6 @@ pub(crate) struct AndroidGuestPaths {
     version_marker: PathBuf,
     helper_socket: PathBuf,
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 const APT_SOURCES: &str = "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: http://deb.debian.org/debian-security\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n";
 const APT_CONF: &str = "APT::Sandbox::User \"root\";\nAcquire::Retries \"3\";\nDPkg::Lock::Timeout \"60\";\nDPkg::Options { \"--force-confdef\"; \"--force-confold\"; };\nDPkg::Post-Invoke { \"/usr/local/sbin/darky-dpkg-hook\"; };\n";
@@ -359,12 +318,6 @@ end
 
 const ZSH_HOOK_LOOP: &str = "for __darky_hook in /etc/zsh/zshrc.d/*.zsh(N); do\n  [ -r \"$__darky_hook\" ] && source \"$__darky_hook\"\ndone\nunset __darky_hook\n";
 
-
-
-
-
-
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GuestUpdate {
     UpToDate,
@@ -372,73 +325,13 @@ pub(crate) enum GuestUpdate {
     FreshExtract,
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn guest_updates_preserve_existing_rootfs() {
-        assert_eq!(
-            guest_update_action(true, true, true),
-            GuestUpdate::UpToDate
-        );
+        assert_eq!(guest_update_action(true, true, true), GuestUpdate::UpToDate);
         assert_eq!(
             guest_update_action(true, true, false),
             GuestUpdate::UpdateRuntime

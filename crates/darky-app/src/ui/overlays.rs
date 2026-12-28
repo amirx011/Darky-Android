@@ -117,9 +117,17 @@ impl<'a> FrameBuilder<'a> {
         };
         let mut items: Vec<(String, HitAction, bool)> = vec![
             (msg.copy_action.to_string(), HitAction::CopySelection, true),
-            (msg.paste_action.to_string(), HitAction::PasteClipboard, false),
+            (
+                msg.paste_action.to_string(),
+                HitAction::PasteClipboard,
+                false,
+            ),
             (msg.select_all.to_string(), HitAction::SelectAll, false),
-            (block_label.to_string(), HitAction::SelectionBlockToggle, block_active),
+            (
+                block_label.to_string(),
+                HitAction::SelectionBlockToggle,
+                block_active,
+            ),
         ];
         for (label, action) in self.overlays.selection_extras {
             items.push((label.clone(), action.clone(), false));
@@ -282,7 +290,8 @@ impl<'a> FrameBuilder<'a> {
             let bx = grid.origin_x + badge.col as f32 * grid.cell_w;
             let by = (grid.origin_y + badge.row as f32 * grid.cell_h - badge_h * 0.35)
                 .max(clip.y + 1.0 * s);
-            let bw = (self.measure_w(&badge.label, FontFamily::Mono, font) + 10.0 * s).max(18.0 * s);
+            let bw =
+                (self.measure_w(&badge.label, FontFamily::Mono, font) + 10.0 * s).max(18.0 * s);
             let rect = Rect::new(bx, by, bw, badge_h);
             let selected = picked == Some(index);
             let (fill, border, fg) = if selected {
@@ -295,7 +304,14 @@ impl<'a> FrameBuilder<'a> {
                 )
             };
             self.bordered(
-                rect.x, rect.y, rect.w, rect.h, 4.5 * s, fill, 1.0 * s, border,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                4.5 * s,
+                fill,
+                1.0 * s,
+                border,
             );
             let tw = self.measure_w(&badge.label, FontFamily::Mono, font);
             let line_h = font * 1.35;
@@ -322,8 +338,16 @@ impl<'a> FrameBuilder<'a> {
             let msg = self.msg();
             let mut labels: Vec<(String, HitAction, bool)> = vec![
                 (msg.hint_open.to_string(), HitAction::HintOpen(index), true),
-                (msg.copy_action.to_string(), HitAction::HintCopy(index), false),
-                (msg.paste_action.to_string(), HitAction::HintPaste(index), false),
+                (
+                    msg.copy_action.to_string(),
+                    HitAction::HintCopy(index),
+                    false,
+                ),
+                (
+                    msg.paste_action.to_string(),
+                    HitAction::HintPaste(index),
+                    false,
+                ),
                 (msg.close.to_string(), HitAction::HintClose, false),
             ];
             if self.layout.rtl {
@@ -456,7 +480,7 @@ impl<'a> FrameBuilder<'a> {
     }
 
     /// Safe area for centered overlays (palette, list): keeps clear of the
-    /// top bar, Android keybar and IME insets.
+    /// top bar and IME insets.
     pub(crate) fn overlay_area(&self) -> Rect {
         let s = self.s();
         let margin = if self.layout.mobile {
@@ -502,16 +526,7 @@ impl<'a> FrameBuilder<'a> {
                 Align::Center => rect.x + (rect.w - w) * 0.5,
                 Align::End => rect.right() - w,
             };
-            self.text(
-                x,
-                y,
-                font,
-                placeholder_color,
-                family,
-                &shown,
-                false,
-                clip,
-            );
+            self.text(x, y, font, placeholder_color, family, &shown, false, clip);
             return;
         }
         let full = format!("{query}{preedit}|");
@@ -566,11 +581,7 @@ impl<'a> FrameBuilder<'a> {
             .iter()
             .map(|item| (item.label.clone(), item.sub.clone()))
             .collect();
-        let backdrop_h = if self.layout.mobile && self.layout.keybar.h > 0.0 {
-            self.layout.keybar.y.max(0.0)
-        } else {
-            self.layout.height
-        };
+        let backdrop_h = (self.layout.height - self.layout.insets.bottom).max(0.0);
         let area = Rect::new(0.0, 0.0, self.layout.width, backdrop_h);
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.35]);
         self.register(area, HitAction::OverlayClose, None);
@@ -730,11 +741,7 @@ impl<'a> FrameBuilder<'a> {
             .min(self.layout.width - 16.0 * s)
             .max(48.0 * s);
         let x = (self.layout.width - w) * 0.5;
-        let bottom_limit = if self.layout.mobile {
-            self.layout.keybar.y
-        } else {
-            self.layout.height
-        };
+        let bottom_limit = (self.layout.height - self.layout.insets.bottom).max(0.0);
         let y = (bottom_limit - h - 14.0 * s).max(self.layout.insets.top + 8.0 * s);
         let border = if is_error {
             [0.95, 0.45, 0.45, 0.85]
@@ -830,7 +837,8 @@ impl<'a> FrameBuilder<'a> {
         let case_w = self.measure_w("Aa", FontFamily::Ui, small) + btn_pad * 2.0;
         let regex_w = self.measure_w(".*", FontFamily::Ui, small) + btn_pad * 2.0;
         let word_w = self.measure_w("W", FontFamily::Ui, small) + btn_pad * 2.0;
-        let nav_w = self.measure_w("↑", FontFamily::Ui, small)
+        let nav_w = self
+            .measure_w("↑", FontFamily::Ui, small)
             .max(self.measure_w("↓", FontFamily::Ui, small))
             + btn_pad * 2.0;
         let close_w = self.measure_w("×", FontFamily::Ui, small) + btn_pad * 2.0;
@@ -940,11 +948,7 @@ impl<'a> FrameBuilder<'a> {
         let items = palette.items.clone();
         let selected = palette.selected;
         let rename = palette.rename;
-        let backdrop_h = if self.layout.mobile && self.layout.keybar.h > 0.0 {
-            self.layout.keybar.y.max(0.0)
-        } else {
-            self.layout.height
-        };
+        let backdrop_h = (self.layout.height - self.layout.insets.bottom).max(0.0);
         let area = Rect::new(0.0, 0.0, self.layout.width, backdrop_h);
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.35]);
         let avail = self.overlay_area();
@@ -953,13 +957,13 @@ impl<'a> FrameBuilder<'a> {
         let header_h = 52.0 * s;
         let base_pad = 10.0 * s;
         let footer_extra = 20.0 * s;
-        let fit_plain = (((avail.h - header_h - base_pad) / row_h).floor() as i32)
-            .clamp(1, 8) as usize;
+        let fit_plain =
+            (((avail.h - header_h - base_pad) / row_h).floor() as i32).clamp(1, 8) as usize;
         let visible_rows = if items.len() <= fit_plain {
             items.len().clamp(1, 8)
         } else {
-            let fit_footer = (((avail.h - header_h - base_pad - footer_extra) / row_h)
-                .floor() as i32)
+            let fit_footer = (((avail.h - header_h - base_pad - footer_extra) / row_h).floor()
+                as i32)
                 .clamp(1, 8) as usize;
             items.len().min(fit_footer)
         };
@@ -997,11 +1001,7 @@ impl<'a> FrameBuilder<'a> {
         let preedit = self.ui.preedit.clone();
         let clip = Some((x + pad, y, x + w - pad, y + h));
         let palette_close = Rect::new(
-            if rtl {
-                x + pad
-            } else {
-                x + w - pad - 28.0 * s
-            },
+            if rtl { x + pad } else { x + w - pad - 28.0 * s },
             y + 8.0 * s,
             28.0 * s,
             28.0 * s,
@@ -1069,7 +1069,12 @@ impl<'a> FrameBuilder<'a> {
                 return;
             }
             self.text_aligned(
-                Rect::new(x + pad, divider_y + 10.0 * s, w - 2.0 * pad, 13.0 * s * 1.35),
+                Rect::new(
+                    x + pad,
+                    divider_y + 10.0 * s,
+                    w - 2.0 * pad,
+                    13.0 * s * 1.35,
+                ),
                 msg.palette_empty,
                 13.0 * s,
                 self.colors.muted,
@@ -1247,7 +1252,12 @@ impl<'a> FrameBuilder<'a> {
             self.colors.control_border,
         );
         let btn_y = y + h - pad - btn_h;
-        let text_clip = Some((x + pad, y + pad, x + w - pad, (btn_y - 8.0 * s).max(y + pad)));
+        let text_clip = Some((
+            x + pad,
+            y + pad,
+            x + w - pad,
+            (btn_y - 8.0 * s).max(y + pad),
+        ));
         let align = if rtl { Align::End } else { Align::Start };
         let mut ty = y + pad;
         for line in &title_lines {

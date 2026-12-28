@@ -896,7 +896,12 @@ fn shell_integration_marks_track_prompt_command_and_output() {
     t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;0\x07");
     let kinds: Vec<char> = t.shell_marks().iter().map(|m| m.kind).collect();
     assert_eq!(kinds, vec!['A', 'B', 'C', 'D']);
-    let c_line = t.shell_marks().iter().find(|m| m.kind == 'C').unwrap().abs_row;
+    let c_line = t
+        .shell_marks()
+        .iter()
+        .find(|m| m.kind == 'C')
+        .unwrap()
+        .abs_row;
     let d_mark = t.shell_marks().iter().find(|m| m.kind == 'D').unwrap();
     let d_line = d_mark.abs_row;
     assert!(d_line > c_line);
@@ -943,7 +948,12 @@ fn erase_display_in_alt_screen_keeps_main_screen_prompt_marks() {
 fn shell_integration_keeps_nonzero_exit_code() {
     let mut t = Terminal::new(20, 4, 10);
     t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;127\x07");
-    let d = t.shell_marks().iter().rev().find(|m| m.kind == 'D').unwrap();
+    let d = t
+        .shell_marks()
+        .iter()
+        .rev()
+        .find(|m| m.kind == 'D')
+        .unwrap();
     assert_eq!(d.exit_code, Some(127));
     // Legacy `D` with no parameter keeps the mark with no exit code.
     t.feed(b"\x1b]133;D\x07");
@@ -1784,11 +1794,22 @@ fn reflow_never_splits_wide_cells_and_preserves_scrollback() {
 
     t.resize(40, 4);
     let visible: String = (0..t.rows)
-        .flat_map(|r| t.lines()[r].cells.iter().filter(|c| !c.is_spacer()).map(|c| c.ch).collect::<Vec<_>>())
+        .flat_map(|r| {
+            t.lines()[r]
+                .cells
+                .iter()
+                .filter(|c| !c.is_spacer())
+                .map(|c| c.ch)
+                .collect::<Vec<_>>()
+        })
         .collect();
     let _ = visible;
     let mut all_chars = String::new();
-    for line in t.scrollback_lines_for_test().iter().chain((0..t.rows).map(|r| &t.lines()[r]).collect::<Vec<_>>()) {
+    for line in t
+        .scrollback_lines_for_test()
+        .iter()
+        .chain((0..t.rows).map(|r| &t.lines()[r]).collect::<Vec<_>>())
+    {
         for c in &line.cells {
             if !c.is_spacer() && c.ch != ' ' {
                 all_chars.push(c.ch);
@@ -1869,14 +1890,7 @@ fn modify_other_keys_xterm_modes_and_privacy() {
     assert_eq!(t.encode_key(&plain_enter), b"\r");
 
     // DECRQM answered for XTerm private modes.
-    for (mode, expected) in [
-        (45, 2),
-        (67, 2),
-        (1007, 1),
-        (1016, 2),
-        (1036, 1),
-        (1039, 1),
-    ] {
+    for (mode, expected) in [(45, 2), (67, 2), (1007, 1), (1016, 2), (1036, 1), (1039, 1)] {
         t.feed(format!("\x1b[?{mode}$p").as_bytes());
         assert_eq!(
             t.take_responses(),
@@ -2100,7 +2114,10 @@ fn unique_temp_path(tag: &str) -> std::path::PathBuf {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0),
-        std::thread::current().name().unwrap_or("t").replace("::", "-")
+        std::thread::current()
+            .name()
+            .unwrap_or("t")
+            .replace("::", "-")
     ));
     path
 }
@@ -2139,10 +2156,7 @@ fn sixel_decodes_to_placement_and_reports_xtsmgraphics() {
 
     // XTSMGRAPHICS reports color-register count and geometry.
     t.feed(b"\x1b[?1;0S\x1b[?2;0S");
-    assert_eq!(
-        t.take_responses(),
-        b"\x1b[?1;0;256S\x1b[?2;0;100;80S"
-    );
+    assert_eq!(t.take_responses(), b"\x1b[?1;0;256S\x1b[?2;0;100;80S");
 }
 
 #[test]
@@ -2206,7 +2220,10 @@ fn kitty_external_file_and_shm_transmit_with_mock_resolver() {
     let responses = String::from_utf8_lossy(&t.take_responses()).into_owned();
     assert!(responses.contains("OK"), "{responses}");
     assert_eq!(t.graphics.images.get(&11).unwrap().pixels, raw);
-    assert!(!host.exists(), "t=s shm file must be unlinked after reading");
+    assert!(
+        !host.exists(),
+        "t=s shm file must be unlinked after reading"
+    );
 
     // Traversal in an shm name is rejected before touching the resolver.
     t.feed(
@@ -2288,9 +2305,7 @@ fn kitty_animation_frames_advance_with_gap() {
     let red = [255u8, 0, 0, 255, 255, 0, 0, 255];
     let green = [0u8, 255, 0, 255, 0, 255, 0, 255];
     let mut t = Terminal::new(10, 4, 10);
-    t.feed(
-        format!("\x1b_Ga=t,f=32,s=2,v=1,i=30;{}\x1b\\", b64_std(&red)).as_bytes(),
-    );
+    t.feed(format!("\x1b_Ga=t,f=32,s=2,v=1,i=30;{}\x1b\\", b64_std(&red)).as_bytes());
     t.feed(
         format!(
             "\x1b_Ga=f,i=30,f=32,s=2,v=1,x=0,y=0,w=2,h=1,z=10;{}\x1b\\",
@@ -2323,9 +2338,7 @@ fn kitty_gapless_animation_does_not_busy_loop() {
     let red = [255u8, 0, 0, 255, 255, 0, 0, 255];
     let green = [0u8, 255, 0, 255, 0, 255, 0, 255];
     let mut t = Terminal::new(10, 4, 10);
-    t.feed(
-        format!("\x1b_Ga=t,f=32,s=2,v=1,i=31;{}\x1b\\", b64_std(&red)).as_bytes(),
-    );
+    t.feed(format!("\x1b_Ga=t,f=32,s=2,v=1,i=31;{}\x1b\\", b64_std(&red)).as_bytes());
     t.feed(
         format!(
             "\x1b_Ga=f,i=31,f=32,s=2,v=1,x=0,y=0,w=2,h=1,z=-1;{}\x1b\\",
@@ -2345,9 +2358,7 @@ fn kitty_unicode_placeholders_and_relative_placements() {
     use darky_term::decode_placeholder_cell;
     let pixels = vec![0u8; 16]; // 2x2 RGBA
     let mut t = Terminal::new(8, 4, 10);
-    t.feed(
-        format!("\x1b_Ga=t,f=32,s=2,v=2,i=77;{}\x1b\\", b64_std(&pixels)).as_bytes(),
-    );
+    t.feed(format!("\x1b_Ga=t,f=32,s=2,v=2,i=77;{}\x1b\\", b64_std(&pixels)).as_bytes());
     t.feed(b"\x1b_Ga=p,i=77,p=5,U=1,c=2,r=2,C=1\x1b\\");
     let virtual_placement = t.graphics.placements.last().expect("placement");
     assert!(virtual_placement.virtual_placeholder);
@@ -2466,8 +2477,11 @@ fn kitty_delete_frames_resets_animation_state() {
 
     // `d=F` without an id clears all animation state as well.
     t.feed(
-        format!("\x1b_Ga=f,i=30,f=32,s=2,v=1,x=0,y=0,w=2,h=1,z=10;{}\x1b\\", b64_std(&green))
-            .as_bytes(),
+        format!(
+            "\x1b_Ga=f,i=30,f=32,s=2,v=1,x=0,y=0,w=2,h=1,z=10;{}\x1b\\",
+            b64_std(&green)
+        )
+        .as_bytes(),
     );
     t.feed(b"\x1b_Ga=a,i=30,s=3\x1b\\");
     assert_eq!(t.graphics.images.get(&30).unwrap().frames.len(), 1);
@@ -2567,7 +2581,13 @@ fn kitty_functional_keys_and_modifier_events_follow_canonical_forms() {
     );
 
     // Report-all-keys includes standalone modifier press/release events.
-    t.feed(format!("\x1b[>{}u", KITTY_KB_DISAMBIGUATE | KITTY_KB_REPORT_EVENTS | KITTY_KB_ALL_KEYS).as_bytes());
+    t.feed(
+        format!(
+            "\x1b[>{}u",
+            KITTY_KB_DISAMBIGUATE | KITTY_KB_REPORT_EVENTS | KITTY_KB_ALL_KEYS
+        )
+        .as_bytes(),
+    );
     assert_eq!(
         t.encode_key(&KeyInput {
             code: KITTY_KEY_LEFT_SHIFT,
@@ -2618,15 +2638,9 @@ fn keyboard_modes_and_legacy_functional_keys_avoid_raw_pua_output() {
     );
 
     // Backarrow sets whether Backspace emits BS instead of DEL.
-    assert_eq!(
-        t.encode_key(&key(KITTY_KEY_BACKSPACE, 0, None)),
-        vec![0x7f]
-    );
+    assert_eq!(t.encode_key(&key(KITTY_KEY_BACKSPACE, 0, None)), vec![0x7f]);
     t.feed(b"\x1b[?67h");
-    assert_eq!(
-        t.encode_key(&key(KITTY_KEY_BACKSPACE, 0, None)),
-        vec![0x08]
-    );
+    assert_eq!(t.encode_key(&key(KITTY_KEY_BACKSPACE, 0, None)), vec![0x08]);
     t.feed(b"\x1b[?67l");
 
     // Application keypad mode uses SS3 keypad sequences.
@@ -3099,11 +3113,7 @@ fn reflow_preserves_osc66_covered_cells_and_following_text() {
         .lines()
         .iter()
         .flat_map(|line| line.cells.iter())
-        .find(|c| {
-            c.scale_meta
-                .as_deref()
-                .is_some_and(|m| m.is_origin)
-        })
+        .find(|c| c.scale_meta.as_deref().is_some_and(|m| m.is_origin))
         .expect("origin after shrink");
     let meta = origin.scale_meta.as_deref().unwrap();
     assert!(meta.span_cols <= 10, "span_cols={}", meta.span_cols);
@@ -3273,13 +3283,7 @@ fn line_generations_drive_shaping_cache_invalidation() {
     t.feed(b"\x1b[H");
     assert_eq!(t.view_line_with_generation(0, 0).unwrap().0, gen0);
     let palette = t.palette_generation();
-    t.set_theme_colors(
-        [1, 2, 3],
-        [4, 5, 6],
-        [7, 8, 9],
-        [[10, 11, 12]; 16],
-        true,
-    );
+    t.set_theme_colors([1, 2, 3], [4, 5, 6], [7, 8, 9], [[10, 11, 12]; 16], true);
     assert_ne!(t.palette_generation(), palette);
     assert_eq!(t.view_line_with_generation(0, 0).unwrap().0, gen0);
     assert_eq!(t.view_line_with_generation(1, 0).unwrap().0, gen1);

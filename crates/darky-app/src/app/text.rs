@@ -1,4 +1,3 @@
-
 /// Quote a dropped path for the shell, using ANSI-C `$'...'` quoting when
 /// control characters are present so raw Ctrl/ESC/CR bytes can never reach
 /// the PTY.

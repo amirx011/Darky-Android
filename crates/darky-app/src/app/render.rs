@@ -145,7 +145,6 @@ impl App {
         self.sync_keyboard_state(insets.bottom);
         let mut layout = {
             let renderer = self.renderer.as_mut().unwrap();
-            let keybar_rows = self.keybar.max_rows();
             compute_layout(
                 renderer,
                 size.width as f32,
@@ -155,7 +154,6 @@ impl App {
                 self.ui.settings_open,
                 rtl,
                 insets,
-                keybar_rows,
             )
         };
         layout.corner_radius = if cfg!(target_os = "android") || window.is_maximized() {
@@ -336,12 +334,13 @@ impl App {
             }
         });
         let selection_extras = &self.selection_extras;
-        let zmodem_confirm = self.pending_zmodem.as_ref().map(|pending| {
-            ZmodemConfirmOverlay {
+        let zmodem_confirm = self
+            .pending_zmodem
+            .as_ref()
+            .map(|pending| ZmodemConfirmOverlay {
                 kind: pending.kind,
                 destination: pending.destination.as_str(),
-            }
-        });
+            });
         let overlays = FrameOverlays {
             search: search_overlay,
             palette: palette_overlay,
@@ -390,7 +389,6 @@ impl App {
                 &self.presets,
                 theme_ref,
                 &mut self.ui,
-                &self.keybar,
                 &tabs_info,
                 active_entry,
                 &panes,
@@ -488,7 +486,6 @@ impl App {
         gpu.queue.present(frame);
     }
 }
-
 
 /// Build the tab-strip view model for a representative pane, aggregating
 /// alert badges across every split pane in the same tab group.

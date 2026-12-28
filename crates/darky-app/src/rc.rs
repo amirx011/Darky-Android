@@ -257,10 +257,7 @@ fn opt_value(options: &[String], key: &str) -> Option<String> {
 }
 
 #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
-fn opt_tab(
-    options: &[String],
-    match_spec: &mut Option<String>,
-) -> Result<Option<usize>, String> {
+fn opt_tab(options: &[String], match_spec: &mut Option<String>) -> Result<Option<usize>, String> {
     if let Some(value) = opt_value(options, "match") {
         *match_spec = Some(value);
     }
@@ -323,17 +320,11 @@ pub fn command_from_args(args: &[String]) -> Result<RcCommand, String> {
         }
         "focus-window" => {
             let tab_id = opt_tab(&options, &mut match_spec)?;
-            Ok(RcCommand::FocusWindow {
-                tab_id,
-                match_spec,
-            })
+            Ok(RcCommand::FocusWindow { tab_id, match_spec })
         }
         "close-window" => {
             let tab_id = opt_tab(&options, &mut match_spec)?;
-            Ok(RcCommand::CloseWindow {
-                tab_id,
-                match_spec,
-            })
+            Ok(RcCommand::CloseWindow { tab_id, match_spec })
         }
         "set-tab-title" => {
             let tab_id = opt_tab(&options, &mut match_spec)?;
@@ -500,10 +491,8 @@ mod tests {
 
     #[test]
     fn cli_arguments_preserve_subcommand_flags_and_spaced_type() {
-        let launch = command_from_args(&words(
-            "launch --type split-right git log --oneline",
-        ))
-        .unwrap();
+        let launch =
+            command_from_args(&words("launch --type split-right git log --oneline")).unwrap();
         assert_eq!(
             launch,
             RcCommand::Launch {
@@ -527,10 +516,9 @@ mod tests {
 
     #[test]
     fn cli_options_stop_at_payload_and_reject_invalid_tab() {
-        let launch = command_from_args(&words(
-            "launch --type=tab -- bash --title injected --tab=7",
-        ))
-        .unwrap();
+        let launch =
+            command_from_args(&words("launch --type=tab -- bash --title injected --tab=7"))
+                .unwrap();
         assert_eq!(
             launch,
             RcCommand::Launch {

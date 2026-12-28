@@ -108,8 +108,8 @@ pub(crate) fn last_output_text(term: &Terminal) -> Option<String> {
         Some(Selection {
             anchor: (start as usize, 0),
             head: (end.saturating_sub(1) as usize, max_col),
-                mode: SelectionMode::Linear,
-            }),
+            mode: SelectionMode::Linear,
+        }),
     )
 }
 
@@ -227,7 +227,11 @@ pub(crate) fn search_terminal_with(
 
 /// Find a plain URL touching the given viewport cell, including URLs that
 /// were soft-wrapped over several rows.
-pub(crate) fn url_at_view_cell(term: &Terminal, view_row: usize, view_col: usize) -> Option<String> {
+pub(crate) fn url_at_view_cell(
+    term: &Terminal,
+    view_row: usize,
+    view_col: usize,
+) -> Option<String> {
     if view_row >= term.rows || view_col >= term.cols {
         return None;
     }

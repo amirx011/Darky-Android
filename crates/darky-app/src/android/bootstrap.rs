@@ -1,8 +1,7 @@
 use super::*;
 use crate::rootfs_util::{
-    is_volatile_rootfs_path, rewrite_backup_symlink_target,
-    rewrite_restored_symlink_target, rootfs_disk_usage, safe_relative_bytes,
-    safe_zip_symlink_target,
+    is_volatile_rootfs_path, rewrite_backup_symlink_target, rewrite_restored_symlink_target,
+    rootfs_disk_usage, safe_relative_bytes, safe_zip_symlink_target,
 };
 use std::io::Seek;
 use std::os::unix::ffi::OsStrExt;
@@ -43,9 +42,7 @@ pub(crate) fn update_guest_setup(phase: GuestSetupPhase, progress: f32, error: O
     if let Ok(mut state) = GUEST_SETUP.lock() {
         let progress = progress.clamp(0.0, 1.0);
         // Skip redundant redraw requests for tiny increments.
-        if state.phase == phase
-            && state.error == error
-            && (progress - state.progress).abs() < 0.01
+        if state.phase == phase && state.error == error && (progress - state.progress).abs() < 0.01
         {
             return;
         }
@@ -144,7 +141,10 @@ pub(crate) fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
     let _ = fs::set_permissions(&host_home, fs::Permissions::from_mode(0o700));
     let _ = fs::set_permissions(&host_tmp, fs::Permissions::from_mode(0o700));
     let _ = fs::set_permissions(&host_shm, fs::Permissions::from_mode(0o700));
-    let _ = fs::set_permissions(&host_tmp.join(PICKED_DIR_NAME), fs::Permissions::from_mode(0o700));
+    let _ = fs::set_permissions(
+        host_tmp.join(PICKED_DIR_NAME),
+        fs::Permissions::from_mode(0o700),
+    );
     let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
 
     // A user-confirmed "Reset Linux rootfs" removes the guest at the next
@@ -189,8 +189,8 @@ pub(crate) fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
     let _ = fs::remove_file(&paths.fail_marker);
 
     let sdk_int = android_sdk_int();
-    if let Some(zone) = android_timezone()
-        .and_then(|value| darky_core::pty::normalize_timezone_id(&value))
+    if let Some(zone) =
+        android_timezone().and_then(|value| darky_core::pty::normalize_timezone_id(&value))
     {
         std::env::set_var("DARKY_ANDROID_TIMEZONE", zone);
     }
@@ -262,7 +262,10 @@ pub(crate) fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
     paths
 }
 
-pub(crate) fn read_asset_string(manager: &ndk::asset::AssetManager, name: &str) -> Result<String, String> {
+pub(crate) fn read_asset_string(
+    manager: &ndk::asset::AssetManager,
+    name: &str,
+) -> Result<String, String> {
     let cname = CString::new(name).map_err(|_| format!("invalid asset name: {name}"))?;
     let mut asset = manager
         .open(&cname)
@@ -386,8 +389,7 @@ fn write_guest_binary(path: &Path, content: &[u8], mode: u32) -> Result<(), Stri
 /// terminfo entries into the guest so `TERM=darky-256color` works offline.
 pub(crate) fn install_darky_terminfo(rootfs: &Path) -> Result<(), String> {
     let dir = rootfs.join("usr/share/terminfo/d");
-    fs::create_dir_all(&dir)
-        .map_err(|err| format!("could not create {}: {err}", dir.display()))?;
+    fs::create_dir_all(&dir).map_err(|err| format!("could not create {}: {err}", dir.display()))?;
     for (name, bytes) in DARKY_TERMINFO {
         write_guest_binary(&dir.join(name), bytes, 0o644)?;
     }
@@ -434,12 +436,7 @@ fn add_backup_directory(
         match entry {
             Ok(entry) => entries.push(entry),
             Err(err) if is_not_found(&err) => continue,
-            Err(err) => {
-                return Err(format!(
-                    "could not list {}: {err}",
-                    directory.display()
-                ))
-            }
+            Err(err) => return Err(format!("could not list {}: {err}", directory.display())),
         }
     }
     entries.sort_by_key(|entry| entry.file_name());
@@ -482,9 +479,8 @@ fn add_backup_directory(
                 .compression_method(zip::CompressionMethod::Stored)
                 .external_attributes((0o120000 | mode) << 16)
                 .name(&name);
-            zip.start_file_with_options(options).map_err(|err| {
-                format!("could not archive symlink {display_name}: {err}")
-            })?;
+            zip.start_file_with_options(options)
+                .map_err(|err| format!("could not archive symlink {display_name}: {err}"))?;
             zip.write_all(&target)
                 .map_err(|err| format!("could not write symlink {display_name}: {err}"))?;
         } else if metadata.is_dir() {
@@ -493,9 +489,8 @@ fn add_backup_directory(
                 .compression_method(zip::CompressionMethod::Stored)
                 .external_attributes((0o040000 | mode) << 16)
                 .name(&name);
-            zip.start_file_with_options(options).map_err(|err| {
-                format!("could not archive directory {display_name}: {err}")
-            })?;
+            zip.start_file_with_options(options)
+                .map_err(|err| format!("could not archive directory {display_name}: {err}"))?;
             add_backup_directory(
                 zip,
                 host_root,
@@ -509,9 +504,7 @@ fn add_backup_directory(
             let mut source = match File::open(&path) {
                 Ok(source) => source,
                 Err(err) if is_not_found(&err) => continue,
-                Err(err) => {
-                    return Err(format!("could not open {}: {err}", path.display()))
-                }
+                Err(err) => return Err(format!("could not open {}: {err}", path.display())),
             };
             *total = total.saturating_add(metadata.len());
             let options = zip::write::SimpleFileOptions::default()
@@ -572,8 +565,8 @@ pub(crate) fn backup_guest_rootfs(paths: &AndroidGuestPaths) -> Result<u64, Stri
         .base
         .join(format!(".darky-rootfs-backup-{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
-    let file = File::create(&tmp)
-        .map_err(|err| format!("could not create backup archive: {err}"))?;
+    let file =
+        File::create(&tmp).map_err(|err| format!("could not create backup archive: {err}"))?;
     let mut zip = zip::ZipWriter::new(file);
     let mut rootfs_bytes = 0u64;
     let result = (|| -> Result<(), String> {
@@ -675,11 +668,7 @@ fn restore_guest_rootfs(
                 set_guest_setup_progress(0.08 + frac * 0.65);
             },
         )?;
-        apply_runtime_overrides(
-            &paths.rootfs_staging,
-            Some(&paths.host_runtime),
-            version,
-        )?;
+        apply_runtime_overrides(&paths.rootfs_staging, Some(&paths.host_runtime), version)?;
         set_guest_setup_progress(0.80);
         swap_restored_rootfs(paths, if has_home { Some(&home_staging) } else { None })?;
         Ok(())
@@ -870,11 +859,8 @@ where
         for (path, mode) in directory_modes {
             // Keep owner rwx on restored directories so non-root Android
             // updates and `Reset Linux rootfs` never stall on 0555 dirs.
-            fs::set_permissions(
-                &path,
-                fs::Permissions::from_mode((mode & 0o777) | 0o700),
-            )
-            .map_err(|err| format!("could not chmod {}: {err}", path.display()))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode((mode & 0o777) | 0o700))
+                .map_err(|err| format!("could not chmod {}: {err}", path.display()))?;
         }
     }
     Ok(home_seen)
@@ -958,7 +944,12 @@ pub(crate) fn write_guest_file(path: &Path, content: &str, mode: u32) -> Result<
 }
 
 pub(crate) fn patch_zshrc(path: &Path) -> Result<(), String> {
-    if !path.is_file() || path.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+    if !path.is_file()
+        || path
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    {
         return Ok(());
     }
     let mut text = fs::read_to_string(path)
@@ -1045,6 +1036,21 @@ pub(crate) fn apply_runtime_overrides(
         let dir = staging.join(rel);
         let _ = fs::create_dir_all(&dir);
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o1777));
+    }
+    // These directories are only bind-mount skeletons. Ensure existing
+    // entries (for example from an older archive with mode 000) cannot block
+    // rootfs backup/usage traversal.
+    for (rel, mode) in [
+        ("data", 0o755),
+        ("data/data", 0o755),
+        ("data/user", 0o755),
+        ("data/user/0", 0o755),
+        ("data/data/dev.darky.darky", 0o700),
+        ("data/user/0/dev.darky.darky", 0o700),
+    ] {
+        let dir = staging.join(rel);
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode));
     }
 
     // Preserve user customizations (mirrors) and only seed defaults when the
@@ -1198,7 +1204,11 @@ pub(crate) fn seed_guest_home(paths: &AndroidGuestPaths) {
 /// Decide how an app update treats an existing guest rootfs. Once a valid
 /// Debian rootfs exists, only the host runtime/helper/config are refreshed;
 /// `rootfs.zip` is extracted only for a fresh install or explicit reset.
-pub(crate) fn guest_update_action(rootfs_ready: bool, runtime_ready: bool, version_matches: bool) -> GuestUpdate {
+pub(crate) fn guest_update_action(
+    rootfs_ready: bool,
+    runtime_ready: bool,
+    version_matches: bool,
+) -> GuestUpdate {
     if rootfs_ready && runtime_ready && version_matches {
         GuestUpdate::UpToDate
     } else if rootfs_ready {
@@ -1320,9 +1330,8 @@ pub(crate) fn extract_android_assets(
         log::info!("updating Debian guest runtime for {abi} without replacing rootfs");
         let result = (|| -> Result<(), String> {
             let _ = fs::remove_dir_all(&paths.runtime_staging);
-            fs::create_dir_all(&paths.runtime_staging).map_err(|err| {
-                format!("could not create runtime staging directory: {err}")
-            })?;
+            fs::create_dir_all(&paths.runtime_staging)
+                .map_err(|err| format!("could not create runtime staging directory: {err}"))?;
             set_guest_setup_progress(0.15);
             set_guest_setup_progress(0.25);
             extract_asset_zip(
@@ -1458,10 +1467,7 @@ pub(crate) fn spawn_guest_package_repair() {
                     match run_guest_package_command(&["/usr/bin/dpkg", "--configure", "-a"]) {
                         Ok(output) if output.status.success() => false,
                         Ok(output) => {
-                            log::warn!(
-                                "guest dpkg configure failed with status {}",
-                                output.status
-                            );
+                            log::warn!("guest dpkg configure failed with status {}", output.status);
                             true
                         }
                         Err(err) => {
@@ -1527,10 +1533,7 @@ pub(crate) fn start_android_guest_setup(app: &AndroidApp, paths: AndroidGuestPat
                     Ok(()) => {
                         GUEST_SETUP_RUNNING.store(false, Ordering::SeqCst);
                         update_guest_setup(GuestSetupPhase::Ready, 1.0, None);
-                        log::info!(
-                            "Android guest setup ready for {}",
-                            android_abi()
-                        );
+                        log::info!("Android guest setup ready for {}", android_abi());
                     }
                     Err(err) => mark_fail(&paths, &err),
                 }
@@ -1792,7 +1795,12 @@ pub fn request_guest_restore() -> bool {
     if !rootfs_backup_exists(&paths) {
         return false;
     }
-    write_atomic_file(&paths.base.join(".darky-restore-requested"), "restore\n", 0o600).is_ok()
+    write_atomic_file(
+        &paths.base.join(".darky-restore-requested"),
+        "restore\n",
+        0o600,
+    )
+    .is_ok()
 }
 
 fn finish_rootfs_task(outcome: RootfsTaskOutcome) {

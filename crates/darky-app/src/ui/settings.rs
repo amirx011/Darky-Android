@@ -20,7 +20,15 @@ impl<'a> FrameBuilder<'a> {
         (inner, outer)
     }
 
-    pub(crate) fn card_heading(&mut self, x: f32, y: f32, rtl: bool, text: &str, size: f32, clip: Rect) {
+    pub(crate) fn card_heading(
+        &mut self,
+        x: f32,
+        y: f32,
+        rtl: bool,
+        text: &str,
+        size: f32,
+        clip: Rect,
+    ) {
         let w = self.measure_w(text, FontFamily::Ui, size);
         let tx = if rtl { x - w } else { x };
         self.text(
@@ -36,7 +44,16 @@ impl<'a> FrameBuilder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn card_hint(&mut self, x: f32, y: f32, w: f32, rtl: bool, text: &str, size: f32, clip: Rect) {
+    pub(crate) fn card_hint(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        rtl: bool,
+        text: &str,
+        size: f32,
+        clip: Rect,
+    ) {
         let shown = self.elide(text, FontFamily::Ui, size, w);
         let tw = self.measure_w(&shown, FontFamily::Ui, size);
         let tx = if rtl { x - tw } else { x };
@@ -53,13 +70,7 @@ impl<'a> FrameBuilder<'a> {
     }
 
     #[cfg(target_os = "android")]
-    fn settings_action_button(
-        &mut self,
-        rect: Rect,
-        label: &str,
-        action: HitAction,
-        clip: Rect,
-    ) {
+    fn settings_action_button(&mut self, rect: Rect, label: &str, action: HitAction, clip: Rect) {
         let s = self.s();
         let hover = self.hovered(&rect);
         self.bordered(
@@ -257,13 +268,7 @@ impl<'a> FrameBuilder<'a> {
         h
     }
 
-    fn settings_choice_row_height(
-        &mut self,
-        label: &str,
-        value: &str,
-        row_w: f32,
-        s: f32,
-    ) -> f32 {
+    fn settings_choice_row_height(&mut self, label: &str, value: &str, row_w: f32, s: f32) -> f32 {
         let font = 11.0 * s;
         let value_size = 10.5 * s;
         let pad = 10.0 * s;
@@ -953,11 +958,7 @@ impl<'a> FrameBuilder<'a> {
             cy += title_h + 10.0 * s;
 
             let cursor_label_w = self.measure_w(msg.cursor_style, FontFamily::Ui, label_size);
-            let cursor_label_x = if rtl {
-                tx - cursor_label_w
-            } else {
-                tx
-            };
+            let cursor_label_x = if rtl { tx - cursor_label_w } else { tx };
             self.text(
                 cursor_label_x,
                 cy,
@@ -1069,8 +1070,7 @@ impl<'a> FrameBuilder<'a> {
             } else {
                 0.0
             };
-            let card_h =
-                pad_y * 2.0 + title_h + 10.0 * s + select_h + 8.0 * s + hint_h + notice_h;
+            let card_h = pad_y * 2.0 + title_h + 10.0 * s + select_h + 8.0 * s + hint_h + notice_h;
             let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
             let tx = if rtl { card.x + card.w } else { card.x };
             let mut cy = card.y;
@@ -1203,7 +1203,10 @@ impl<'a> FrameBuilder<'a> {
                 (usage_label, HitAction::AndroidRootfsUsage),
                 (backup_label.to_string(), HitAction::AndroidBackupRootfs),
                 (restore_label.to_string(), HitAction::AndroidRestoreRootfs),
-                (msg.android_grant_storage.to_string(), HitAction::AndroidGrantStorage),
+                (
+                    msg.android_grant_storage.to_string(),
+                    HitAction::AndroidGrantStorage,
+                ),
                 (reset_label.to_string(), HitAction::AndroidResetRootfs),
             ];
             let btn_h = 34.0 * s;
@@ -1400,12 +1403,7 @@ impl<'a> FrameBuilder<'a> {
                 );
                 *y += card_h + gap;
             } else {
-                let card_h = pad_y * 2.0
-                    + title_h
-                    + 10.0 * s
-                    + rc_hint_h
-                    + 8.0 * s
-                    + btn_h;
+                let card_h = pad_y * 2.0 + title_h + 10.0 * s + rc_hint_h + 8.0 * s + btn_h;
                 let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
                 let tx = if rtl { card.x + card.w } else { card.x };
                 let mut cy = card.y;
@@ -1432,7 +1430,13 @@ impl<'a> FrameBuilder<'a> {
         }
     }
 
-    pub(crate) fn draw_settings_reset(&mut self, y: &mut f32, inner_x: f32, inner_w: f32, clip: Rect) {
+    pub(crate) fn draw_settings_reset(
+        &mut self,
+        y: &mut f32,
+        inner_x: f32,
+        inner_w: f32,
+        clip: Rect,
+    ) {
         let s = self.s();
         let msg = self.msg();
         let fg = col(self.colors.fg, 1.0);
@@ -1608,12 +1612,7 @@ impl<'a> FrameBuilder<'a> {
         // controls painted underneath the dropdown.
         self.register(menu, HitAction::Noop, Some(body));
         let clip_tuple = content.tuple();
-        for (idx, item) in items
-            .iter()
-            .enumerate()
-            .skip(scroll)
-            .take(visible)
-        {
+        for (idx, item) in items.iter().enumerate().skip(scroll).take(visible) {
             let rect = Rect::new(
                 menu.x + pad,
                 menu.y + pad + (idx - scroll) as f32 * item_h,
@@ -1719,8 +1718,8 @@ impl<'a> FrameBuilder<'a> {
             };
             let track_h = content.h.max(0.0);
             if track_h > 0.0 {
-                let thumb_h = (track_h * visible as f32 / items.len() as f32)
-                    .max((18.0 * s).min(track_h));
+                let thumb_h =
+                    (track_h * visible as f32 / items.len() as f32).max((18.0 * s).min(track_h));
                 let progress = scroll as f32 / max_scroll as f32;
                 let thumb_y = content.y + (track_h - thumb_h) * progress;
                 self.rounded(
@@ -1729,7 +1728,12 @@ impl<'a> FrameBuilder<'a> {
                     track_w,
                     track_h,
                     track_w * 0.5,
-                    [self.colors.muted[0], self.colors.muted[1], self.colors.muted[2], 0.18],
+                    [
+                        self.colors.muted[0],
+                        self.colors.muted[1],
+                        self.colors.muted[2],
+                        0.18,
+                    ],
                 );
                 self.rounded(
                     track_x,
@@ -1737,14 +1741,25 @@ impl<'a> FrameBuilder<'a> {
                     track_w,
                     thumb_h,
                     track_w * 0.5,
-                    [self.colors.muted[0], self.colors.muted[1], self.colors.muted[2], 0.65],
+                    [
+                        self.colors.muted[0],
+                        self.colors.muted[1],
+                        self.colors.muted[2],
+                        0.65,
+                    ],
                 );
             }
         }
         self.quad_clip = None;
     }
 
-    pub(crate) fn draw_dialog_button(&mut self, rect: Rect, label: &str, primary: bool, action: HitAction) {
+    pub(crate) fn draw_dialog_button(
+        &mut self,
+        rect: Rect,
+        label: &str,
+        primary: bool,
+        action: HitAction,
+    ) {
         let s = self.s();
         let hovered = self.hovered(&rect);
         let (bg, border, fg) = if primary {
@@ -1765,7 +1780,12 @@ impl<'a> FrameBuilder<'a> {
             )
         };
         self.bordered(rect.x, rect.y, rect.w, rect.h, 9.0 * s, bg, 1.0 * s, border);
-        let shown = self.elide(label, FontFamily::Ui, 11.5 * s, (rect.w - 12.0 * s).max(10.0));
+        let shown = self.elide(
+            label,
+            FontFamily::Ui,
+            11.5 * s,
+            (rect.w - 12.0 * s).max(10.0),
+        );
         self.text_aligned(
             rect,
             &shown,
@@ -1780,7 +1800,11 @@ impl<'a> FrameBuilder<'a> {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn draw_guest_setup_modal(&mut self, full: Rect, setup: crate::android::GuestSetupView) {
+    pub(crate) fn draw_guest_setup_modal(
+        &mut self,
+        full: Rect,
+        setup: crate::android::GuestSetupView,
+    ) {
         let s = self.s();
         let c = self.colors;
         let msg = self.msg();
@@ -1815,7 +1839,12 @@ impl<'a> FrameBuilder<'a> {
         let bar_h = 12.0 * s;
         let btn_h = 34.0 * s;
         let max_card_h = (safe.h - 24.0 * s).max(1.0);
-        let card_h = (pad + 24.0 * s + line_h + 10.0 * s + text_h + 16.0 * s
+        let card_h = (pad
+            + 24.0 * s
+            + line_h
+            + 10.0 * s
+            + text_h
+            + 16.0 * s
             + if failed { btn_h + 12.0 * s } else { bar_h }
             + pad)
             .min(max_card_h);
@@ -1917,13 +1946,14 @@ impl<'a> FrameBuilder<'a> {
             } else {
                 content_w.min(180.0 * s)
             };
-            let button_x = if rtl {
-                x + content_w - button_w
-            } else {
-                x
-            };
+            let button_x = if rtl { x + content_w - button_w } else { x };
             let btn = Rect::new(button_x, button_y, button_w, btn_h);
-            self.draw_dialog_button(btn, msg.android_setup_retry, true, HitAction::GuestSetupRetry);
+            self.draw_dialog_button(
+                btn,
+                msg.android_setup_retry,
+                true,
+                HitAction::GuestSetupRetry,
+            );
             if show_cancel_restore {
                 let cancel_x = if rtl {
                     button_x - button_gap - button_w
@@ -2006,11 +2036,30 @@ impl<'a> FrameBuilder<'a> {
         let btn_h = 34.0 * s;
         let btn_gap = 8.0 * s;
 
-        let intro = self.wrap_text(msg.android_guide_intro, FontFamily::Ui, body_size, content_w);
-        let step1 = self.wrap_text(msg.android_guide_battery, FontFamily::Ui, body_size, content_w);
-        let step2 = self.wrap_text(msg.android_guide_phantom, FontFamily::Ui, body_size, content_w);
-        let step3 =
-            self.wrap_text(msg.android_guide_notifications, FontFamily::Ui, body_size, content_w);
+        let intro = self.wrap_text(
+            msg.android_guide_intro,
+            FontFamily::Ui,
+            body_size,
+            content_w,
+        );
+        let step1 = self.wrap_text(
+            msg.android_guide_battery,
+            FontFamily::Ui,
+            body_size,
+            content_w,
+        );
+        let step2 = self.wrap_text(
+            msg.android_guide_phantom,
+            FontFamily::Ui,
+            body_size,
+            content_w,
+        );
+        let step3 = self.wrap_text(
+            msg.android_guide_notifications,
+            FontFamily::Ui,
+            body_size,
+            content_w,
+        );
         let mut content_h = 28.0 * s;
         for lines in [&intro, &step1, &step2, &step3] {
             content_h += lines.len() as f32 * line_h + paragraph_gap;

@@ -267,8 +267,7 @@ pub fn safe_share_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-            {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                 '_'
             } else {
                 c
@@ -478,7 +477,15 @@ mod tests {
     #[test]
     fn dev_pack_lists_expected_tools_and_rejects_unknown_packs() {
         let dev = pack_packages("dev").unwrap();
-        for tool in ["bat", "fzf", "ripgrep", "zsh", "fastfetch", "starship", "tmux"] {
+        for tool in [
+            "bat",
+            "fzf",
+            "ripgrep",
+            "zsh",
+            "fastfetch",
+            "starship",
+            "tmux",
+        ] {
             assert!(dev.contains(&tool), "dev pack missing {tool}");
         }
         assert!(!dev.contains(&"bash"));
@@ -502,10 +509,18 @@ mod tests {
 
     #[test]
     fn notification_and_dialog_options_parse_and_validate() {
-        let args: Vec<String> = ["--id", "job-1", "--urgency", "high", "Build", "finished", "ok"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        let args: Vec<String> = [
+            "--id",
+            "job-1",
+            "--urgency",
+            "high",
+            "Build",
+            "finished",
+            "ok",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
         let parsed = parse_notification_args(&args).unwrap();
         assert_eq!(parsed.id.as_deref(), Some("job-1"));
         assert_eq!(parsed.urgency, 2);

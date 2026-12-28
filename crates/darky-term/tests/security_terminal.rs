@@ -26,11 +26,7 @@ fn encoded(path: &Path) -> String {
 }
 
 fn kitty_file_payload(transmit: &str, path: &Path) -> Vec<u8> {
-    format!(
-        "Ga=t,f=32,s=1,v=1,t={transmit};{}",
-        encoded(path)
-    )
-    .into_bytes()
+    format!("Ga=t,f=32,s=1,v=1,t={transmit};{}", encoded(path)).into_bytes()
 }
 
 fn last_kitty_reply(graphics: &mut KittyGraphics) -> String {
@@ -110,13 +106,7 @@ fn kitty_file_transmit_rejects_hidden_and_outside_roots_with_uniform_eperm() {
 
     for hidden in [".ssh", ".gnupg", ".config", ".darky-secret"] {
         let path = base.join(hidden).join("image.png");
-        graphics.handle_apc(
-            &kitty_file_payload("f", &path),
-            (0, 0),
-            0,
-            (10, 10),
-            false,
-        );
+        graphics.handle_apc(&kitty_file_payload("f", &path), (0, 0), 0, (10, 10), false);
         let reply = last_kitty_reply(&mut graphics);
         assert!(
             reply.contains("EPERM:path not allowed"),
@@ -133,13 +123,7 @@ fn kitty_file_transmit_rejects_hidden_and_outside_roots_with_uniform_eperm() {
     let outside_missing = Path::new("/etc/darky-security-missing-file");
     let mut replies = Vec::new();
     for path in [outside_existing, outside_missing] {
-        graphics.handle_apc(
-            &kitty_file_payload("f", path),
-            (0, 0),
-            0,
-            (10, 10),
-            false,
-        );
+        graphics.handle_apc(&kitty_file_payload("f", path), (0, 0), 0, (10, 10), false);
         replies.push(last_kitty_reply(&mut graphics));
     }
     assert_eq!(replies[0], replies[1]);
@@ -197,30 +181,24 @@ fn kitty_temp_transmit_requires_temp_dir_marker_and_rejects_symlinks() {
     fs::write(&target, b"secret").unwrap();
     let link = base.join("tty-graphics-protocol-link");
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    graphics.handle_apc(
-        &kitty_file_payload("t", &link),
-        (0, 0),
-        0,
-        (10, 10),
-        false,
-    );
+    graphics.handle_apc(&kitty_file_payload("t", &link), (0, 0), 0, (10, 10), false);
     let reply = last_kitty_reply(&mut graphics);
     assert!(reply.contains("EPERM:symlinks not allowed"), "{reply:?}");
     assert!(target.exists(), "symlink target must never be unlinked");
-    assert!(fs::symlink_metadata(&link).is_ok(), "symlink itself must stay");
+    assert!(
+        fs::symlink_metadata(&link).is_ok(),
+        "symlink itself must stay"
+    );
 
     // A valid marked regular temp file is consumed and removed.
     let valid = base.join("tty-graphics-protocol-ok");
     fs::write(&valid, [1u8, 2, 3, 4]).unwrap();
-    graphics.handle_apc(
-        &kitty_file_payload("t", &valid),
-        (0, 0),
-        0,
-        (10, 10),
-        false,
-    );
+    graphics.handle_apc(&kitty_file_payload("t", &valid), (0, 0), 0, (10, 10), false);
     let reply = last_kitty_reply(&mut graphics);
-    assert!(reply.contains("OK"), "valid temp transmit should succeed: {reply:?}");
+    assert!(
+        reply.contains("OK"),
+        "valid temp transmit should succeed: {reply:?}"
+    );
     assert!(!valid.exists(), "consumed temp file must be removed");
 
     let _ = fs::remove_dir_all(&base);

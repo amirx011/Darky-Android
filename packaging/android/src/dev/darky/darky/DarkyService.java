@@ -71,6 +71,7 @@ public class DarkyService extends Service {
         if (ACTION_EXIT.equals(action)) {
             setWakeLock(false);
             foreground = false;
+            DarkyNotifications.cancelSession(this);
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -158,6 +159,7 @@ public class DarkyService extends Service {
         }
         setWakeLock(false);
         stopForeground(true);
+        DarkyNotifications.cancelSession(this);
         super.onDestroy();
     }
 

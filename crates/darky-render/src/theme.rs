@@ -421,7 +421,11 @@ impl Config {
             }
         }
         if let Some(v) = obj.get("wordChars").and_then(|v| v.as_str()) {
-            let cleaned: String = v.chars().filter(|c| !c.is_control() && !c.is_whitespace()).take(32).collect();
+            let cleaned: String = v
+                .chars()
+                .filter(|c| !c.is_control() && !c.is_whitespace())
+                .take(32)
+                .collect();
             cfg.word_chars = cleaned;
         }
         if let Some(v) = obj.get("scrollbackLines").and_then(|v| v.as_u64()) {

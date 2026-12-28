@@ -105,13 +105,9 @@ impl App {
             self.apply_config();
             reloaded = true;
         }
-        let keybar_exists = keybar_config_path().is_file();
-        self.keybar = load_keybar_layout();
-        self.ui.mobile_keybar_page = self.keybar.page_index(self.ui.mobile_keybar_page) as u8;
-        self.ui.keybar_scroll = 0.0;
         self.reload_profiles();
         self.request_redraw();
-        reloaded || keybar_exists || !self.profiles.is_empty()
+        reloaded || !self.profiles.is_empty()
     }
 
     pub(crate) fn blink_on(&self, now: Instant) -> bool {
@@ -223,7 +219,8 @@ impl App {
                 tab.terminal.cursor_shape = shape;
                 tab.terminal.default_cursor_shape = shape;
                 if tab.profile_name.is_empty() {
-                    tab.terminal.set_scrollback_limit(self.config.scrollback_lines);
+                    tab.terminal
+                        .set_scrollback_limit(self.config.scrollback_lines);
                 }
             }
             self.refresh_window_icons(fg, bg);

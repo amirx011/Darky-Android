@@ -98,15 +98,17 @@ pub fn take_settings_reload() -> bool {
 
 /// Take the latest locale tag reported by an Android configuration change.
 pub fn take_locale_change() -> Option<String> {
-    PENDING_LOCALE
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take())
+    PENDING_LOCALE.lock().ok().and_then(|mut slot| slot.take())
 }
 
 /// Whether Java asked the event loop to shut down cleanly.
 pub fn take_exit_requested() -> bool {
     EXIT_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+/// Non-destructive check used before starting services or helper processes.
+pub fn exit_requested() -> bool {
+    EXIT_REQUESTED.load(Ordering::SeqCst)
 }
 
 /// Register the event-loop proxy used to deliver notification clicks.
@@ -263,7 +265,7 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnSharedFile<'lo
     _this: JObject<'local>,
     guest_path: JString<'local>,
 ) {
-    let _ = unowned_env
+    unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
             let raw = guest_path.as_raw();
             if raw.is_null() {
@@ -286,7 +288,7 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnNotificationCl
     _this: JObject<'local>,
     id: JString<'local>,
 ) {
-    let _ = unowned_env
+    unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
             let text = java_string(env, &id)?;
             queue_notification_click(text);
@@ -347,7 +349,7 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnLocaleChanged<
     _this: JObject<'local>,
     locale: JString<'local>,
 ) {
-    let _ = unowned_env
+    unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
             if locale.as_raw().is_null() {
                 return Ok(());
@@ -372,7 +374,7 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImeCommit<'loc
     _this: JObject<'local>,
     text: JString<'local>,
 ) {
-    let _ = unowned_env
+    unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
             if text.as_raw().is_null() {
                 return Ok(());
@@ -391,7 +393,7 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImePreedit<'lo
     _this: JObject<'local>,
     text: JString<'local>,
 ) {
-    let _ = unowned_env
+    unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
             if text.as_raw().is_null() {
                 return Ok(());
@@ -431,6 +433,21 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImeKey<'local>
     });
 }
 
+/// Latest sanitized modifier bits from Android hardware `KeyEvent`s.
+pub(crate) fn hardware_meta_state() -> i32 {
+    HARDWARE_META_STATE.load(Ordering::Acquire)
+}
+
+/// JNI entry point called by `DarkyActivity.nativeOnHardwareMods`.
+#[no_mangle]
+pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnHardwareMods<'local>(
+    _env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    meta_state: jni::sys::jint,
+) {
+    HARDWARE_META_STATE.store(meta_state, Ordering::Release);
+}
+
 /// JNI entry point called by `DarkyActivity.nativeOnImeAction`.
 #[no_mangle]
 pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImeAction<'local>(
@@ -454,15 +471,7 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnImeState<'loca
     use_insets: jni::sys::jboolean,
     screen_height: jni::sys::jint,
 ) {
-    update_ime_insets(
-        left,
-        top,
-        right,
-        bottom,
-        visible,
-        use_insets,
-        screen_height,
-    );
+    update_ime_insets(left, top, right, bottom, visible, use_insets, screen_height);
 }
 
 /// JNI entry point called by `DarkyActivity.nativeOnExitRequested`.
@@ -496,7 +505,7 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnFilePicked<'lo
     _this: JObject<'local>,
     name: JString<'local>,
 ) {
-    let _ = unowned_env
+    unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
             let raw = name.as_raw();
             let result = if raw.is_null() {
@@ -523,7 +532,7 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnRcIntent<'loca
     _this: JObject<'local>,
     command: JString<'local>,
 ) {
-    let _ = unowned_env
+    unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
             let raw = command.as_raw();
             if raw.is_null() {
@@ -534,8 +543,7 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnRcIntent<'loca
             let parsed = if trimmed.starts_with('{') {
                 crate::rc::parse_command_json(trimmed)
             } else {
-                parse_shell_words(trimmed)
-                    .and_then(|words| crate::rc::command_from_args(&words))
+                parse_shell_words(trimmed).and_then(|words| crate::rc::command_from_args(&words))
             };
             match parsed {
                 Ok(cmd) => crate::rc::submit_command_async(cmd),
@@ -703,9 +711,7 @@ pub fn android_main(app: AndroidApp) {
         EXIT_REQUESTED.store(true, Ordering::SeqCst);
         wake_event_loop();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while EVENT_LOOP_ACTIVE.load(Ordering::SeqCst)
-            && std::time::Instant::now() < deadline
-        {
+        while EVENT_LOOP_ACTIVE.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         relaunch_fresh_process(&app);
@@ -738,9 +744,12 @@ pub fn android_main(app: AndroidApp) {
         }
     };
     EVENT_LOOP_ACTIVE.store(true, Ordering::SeqCst);
-    start_session_service();
-    start_android_helper_server(&paths);
-    start_android_guest_setup(&app, paths.clone());
+    let already_exiting = exit_requested();
+    if !already_exiting {
+        start_session_service();
+        start_android_helper_server(&paths);
+        start_android_guest_setup(&app, paths.clone());
+    }
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let app = App::new(proxy);

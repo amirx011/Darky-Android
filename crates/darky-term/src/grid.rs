@@ -284,7 +284,11 @@ fn map_logical_offset(
         }
     }
     let &(_, count, global) = segments.last().expect("logical line has a segment");
-    let col = if count >= new_cols { new_cols - 1 } else { count };
+    let col = if count >= new_cols {
+        new_cols - 1
+    } else {
+        count
+    };
     (global, col.min(new_cols.saturating_sub(1)))
 }
 
@@ -339,7 +343,11 @@ pub fn reflow_primary(
             cells.extend_from_slice(&line.cells);
             i += 1;
         }
-        logicals.push(LogicalLine { cells, rows, size_attr });
+        logicals.push(LogicalLine {
+            cells,
+            rows,
+            size_attr,
+        });
     }
 
     let mut rebuilt: Vec<Line> = Vec::new();
@@ -418,8 +426,7 @@ pub fn reflow_primary(
                             meta.span_cols =
                                 meta.span_cols.min(new_cols.min(u16::MAX as usize) as u16);
                         }
-                        meta.span_rows =
-                            meta.span_rows.min(new_rows.min(u8::MAX as usize) as u8);
+                        meta.span_rows = meta.span_rows.min(new_rows.min(u8::MAX as usize) as u8);
                     }
                     line.cells[col] = placed;
                     if w == 2 && col + 1 < new_cols {

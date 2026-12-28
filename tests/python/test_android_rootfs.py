@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -106,6 +107,15 @@ class AndroidRootfsTests(unittest.TestCase):
         self.assertTrue((etc / "zsh" / "zshrc.d" / "00-darky-osc7.zsh").is_file())
         self.assertIn("00-darky-osc7.zsh", (etc / "zsh" / "zshrc").read_text(encoding="utf-8"))
         self.assertTrue(directory.joinpath("usr/local/sbin/darky-dpkg-hook").is_file())
+        self.assertEqual(stat.S_IMODE((directory / "data").stat().st_mode), 0o755)
+        self.assertEqual(
+            stat.S_IMODE((directory / "data/data/dev.darky.darky").stat().st_mode),
+            0o700,
+        )
+        self.assertEqual(
+            stat.S_IMODE((directory / "data/user/0/dev.darky.darky").stat().st_mode),
+            0o700,
+        )
 
     def test_helper_cache_stamp_tracks_revision_and_source_hash(self) -> None:
         rootfs = self.rootfs
@@ -296,6 +306,20 @@ class AndroidRootfsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, output)
         self.assertNotIn("FAILED", output)
         self.assertNotIn("fuzz", output.lower())
+
+    def test_proot_link2symlink_patch_tolerates_stale_l2s_links(self) -> None:
+        patch = (
+            ROOT
+            / "packaging/android-runtime/patches/proot-android-seccomp.patch"
+        ).read_text(encoding="utf-8")
+        c_section = patch.split("+++ b/src/extension/link2symlink/link2symlink.c", 1)[1]
+        # Stale/broken l2s links must not redirect lstat/unlink to a missing
+        # final target, and failed bookkeeping operations must tolerate ENOENT.
+        self.assertIn("parse_link_count", c_section)
+        self.assertIn("if (lstat(path2, &statl) < 0)", c_section)
+        self.assertIn("if (size < 0) {", c_section)
+        self.assertIn("if (size == -ENOENT)", c_section)
+        self.assertIn("AT_REMOVEDIR", c_section)
 
 
 if __name__ == "__main__":

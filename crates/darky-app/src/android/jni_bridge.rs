@@ -33,7 +33,10 @@ pub(crate) fn with_activity_ref_checked<R>(
     Some(result)
 }
 
-pub(crate) fn java_string(env: &mut jni::Env<'_>, object: &JObject<'_>) -> jni::errors::Result<String> {
+pub(crate) fn java_string(
+    env: &mut jni::Env<'_>,
+    object: &JObject<'_>,
+) -> jni::errors::Result<String> {
     let raw = object.as_raw();
     let jstr = unsafe { env.as_cast_raw::<JString>(&raw)? };
     jstr.try_to_string(env)
@@ -131,12 +134,7 @@ pub(crate) fn android_timezone() -> Option<String> {
 /// falling back to winit's Android input method when JNI is unavailable.
 pub fn show_soft_keyboard() {
     let java_result = with_activity_checked(|env, activity| {
-        env.call_method(
-            activity,
-            jni_str!("showIme"),
-            jni_sig!("()V"),
-            &[],
-        )?;
+        env.call_method(activity, jni_str!("showIme"), jni_sig!("()V"), &[])?;
         Ok(())
     });
     match java_result {
@@ -265,7 +263,10 @@ pub fn share_file(path: &Path) -> bool {
             std::env::var_os("DARKY_ANDROID_GUEST_CACHE").map(PathBuf::from)
         });
     let Some(host_cache) = host_cache else {
-        log::warn!("could not share {}: Android cache directory unavailable", path.display());
+        log::warn!(
+            "could not share {}: Android cache directory unavailable",
+            path.display()
+        );
         return false;
     };
     let shared = host_cache.join(SHARE_DIR_NAME);
@@ -648,6 +649,31 @@ pub fn move_task_to_back() {
     }
 }
 
+/// Ask Android to cancel the session notification, stop the service, remove
+/// the task and terminate the process after native teardown completes.
+pub fn request_exit_session() -> bool {
+    let result = with_activity_checked(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("requestExitSession"),
+            jni_sig!("()V"),
+            &[],
+        )?;
+        Ok(())
+    });
+    match result {
+        Some(Ok(())) => true,
+        Some(Err(err)) => {
+            log::warn!("could not request Android session exit: {err:?}");
+            false
+        }
+        None => {
+            log::warn!("could not request Android session exit: Activity unavailable");
+            false
+        }
+    }
+}
+
 pub fn clipboard_store(text: &str) -> bool {
     let result = with_activity_checked(|env, activity| {
         let value = env.new_string(text)?;
@@ -858,12 +884,7 @@ pub fn diagnostics_report() -> Option<String> {
 pub fn boot_enabled() -> bool {
     let result = with_activity_checked(|env, activity| {
         let enabled = env
-            .call_method(
-                activity,
-                jni_str!("isBootEnabled"),
-                jni_sig!("()Z"),
-                &[],
-            )?
+            .call_method(activity, jni_str!("isBootEnabled"), jni_sig!("()Z"), &[])?
             .z()?;
         Ok(enabled)
     });
@@ -967,7 +988,9 @@ pub(crate) fn open_android_settings(action_name: &str, data_uri: Option<&str>) {
         match result {
             Some(Ok(())) => {}
             Some(Err(err)) => log::warn!("could not open Android settings {action_name}: {err:?}"),
-            None => log::warn!("could not open Android settings {action_name}: Activity unavailable"),
+            None => {
+                log::warn!("could not open Android settings {action_name}: Activity unavailable")
+            }
         }
     }));
 }

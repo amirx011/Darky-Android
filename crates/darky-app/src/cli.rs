@@ -4,7 +4,7 @@
 //! terminal. Commands are intentionally thin wrappers around
 //! [`darky_core::snippets`] so the same bookmarks are shared with the UI.
 
-use darky_core::snippets::{self, SshHost, SnippetsFile};
+use darky_core::snippets::{self, SnippetsFile, SshHost};
 use std::path::Path;
 use std::process::Command;
 
@@ -39,10 +39,14 @@ fn usage() -> String {
     text.push_str("Usage: darky ssh <command> [options]\n");
     text.push_str("       darky sftp <command> [options]\n\n");
     text.push_str("Commands:\n");
-    text.push_str("  list                                  List bookmarked and ~/.ssh/config hosts\n");
+    text.push_str(
+        "  list                                  List bookmarked and ~/.ssh/config hosts\n",
+    );
     text.push_str("  add NAME [--hostname H] [--user U] [--port P] [--identity FILE] [--sftp]\n");
     text.push_str("  remove NAME                           Remove a bookmark\n");
-    text.push_str("  import [FILE]                         Import concrete Host entries from ssh_config\n");
+    text.push_str(
+        "  import [FILE]                         Import concrete Host entries from ssh_config\n",
+    );
     text.push_str("  command NAME [--sftp]                 Print the ssh/sftp command line\n");
     text.push_str("  connect NAME [--sftp]                 Launch ssh/sftp for a host\n");
     text
@@ -54,11 +58,7 @@ fn config_hosts(path: Option<&Path>) -> Vec<SshHost> {
         .unwrap_or_default()
 }
 
-fn find_host<'a>(
-    data: &'a SnippetsFile,
-    config: &'a [SshHost],
-    name: &str,
-) -> Option<&'a SshHost> {
+fn find_host<'a>(data: &'a SnippetsFile, config: &'a [SshHost], name: &str) -> Option<&'a SshHost> {
     data.ssh_hosts
         .iter()
         .find(|host| host.name == name)
@@ -348,17 +348,29 @@ mod tests {
         let (snippets_file, ssh_config) = temp_paths("bookmarks");
         let add = dispatch_cli(
             &args(&[
-                "ssh", "add", "prod", "--hostname", "prod.example.com", "--user", "deploy",
-                "--port", "2222", "--identity", "~/.ssh/prod", "--sftp",
+                "ssh",
+                "add",
+                "prod",
+                "--hostname",
+                "prod.example.com",
+                "--user",
+                "deploy",
+                "--port",
+                "2222",
+                "--identity",
+                "~/.ssh/prod",
+                "--sftp",
             ]),
             &snippets_file,
             Some(&ssh_config),
         )
         .unwrap();
         assert_eq!(add.code, 0, "{}", add.stderr);
-        let listed = dispatch_cli(&args(&["ssh", "list"]), &snippets_file, Some(&ssh_config))
-            .unwrap();
-        assert!(listed.stdout.contains("prod\tdeploy@prod.example.com port=2222 sftp bookmark"));
+        let listed =
+            dispatch_cli(&args(&["ssh", "list"]), &snippets_file, Some(&ssh_config)).unwrap();
+        assert!(listed
+            .stdout
+            .contains("prod\tdeploy@prod.example.com port=2222 sftp bookmark"));
         let command = dispatch_cli(
             &args(&["ssh", "command", "prod"]),
             &snippets_file,
@@ -394,14 +406,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(remove.code, 0);
-        assert!(dispatch_cli(
-            &args(&["ssh", "command", "prod"]),
-            &snippets_file,
-            Some(&ssh_config)
-        )
-        .unwrap()
-        .code
-            != 0);
+        assert!(
+            dispatch_cli(
+                &args(&["ssh", "command", "prod"]),
+                &snippets_file,
+                Some(&ssh_config)
+            )
+            .unwrap()
+            .code
+                != 0
+        );
         let _ = fs::remove_dir_all(snippets_file.parent().unwrap());
     }
 
@@ -427,10 +441,7 @@ mod tests {
             Some(&ssh_config),
         )
         .unwrap();
-        assert_eq!(
-            command.stdout,
-            "sftp -P 2200 -- ops@stage.example.com\n"
-        );
+        assert_eq!(command.stdout, "sftp -P 2200 -- ops@stage.example.com\n");
         let data = snippets::load_snippets_from(&snippets_file);
         assert_eq!(data.ssh_hosts.len(), 1);
         assert!(data.ssh_hosts[0].bookmark);
@@ -463,9 +474,11 @@ mod tests {
         .unwrap();
         assert_eq!(updated.code, 0, "{}", updated.stderr);
         assert_eq!(updated.stdout, "saved bookmark alpha\n");
-        let listed = dispatch_cli(&args(&["ssh", "list"]), &snippets_file, Some(&ssh_config))
-            .unwrap();
-        assert!(listed.stdout.contains("alpha\talpha2.example.com sftp bookmark"));
+        let listed =
+            dispatch_cli(&args(&["ssh", "list"]), &snippets_file, Some(&ssh_config)).unwrap();
+        assert!(listed
+            .stdout
+            .contains("alpha\talpha2.example.com sftp bookmark"));
         let data = snippets::load_snippets_from(&snippets_file);
         assert_eq!(data.ssh_hosts.len(), 2);
         let _ = fs::remove_dir_all(snippets_file.parent().unwrap());

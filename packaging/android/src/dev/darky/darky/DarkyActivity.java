@@ -104,6 +104,7 @@ public class DarkyActivity extends NativeActivity {
     private boolean notificationPermissionRequested;
     private volatile String pickDestinationDir;
     private volatile boolean nativeTeardownComplete;
+    private final AtomicBoolean killScheduled = new AtomicBoolean(false);
     private final AtomicBoolean pickerActive = new AtomicBoolean(false);
     private final ExecutorService pickExecutor = Executors.newSingleThreadExecutor();
     private final AtomicLong lastAudibleBellMs = new AtomicLong(0L);
@@ -128,6 +129,7 @@ public class DarkyActivity extends NativeActivity {
     private native void nativeOnImePreedit(String text);
     private native void nativeOnImeDelete(int beforeLength, int afterLength);
     private native void nativeOnImeKey(int keyCode, int metaState);
+    private native void nativeOnHardwareMods(int metaState);
     private native void nativeOnImeAction(int actionId);
     private native void nativeOnImeState(
             int left,
@@ -141,6 +143,7 @@ public class DarkyActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        DarkyNotifications.ensureInternalNonce(this);
         activeInstance = new WeakReference<DarkyActivity>(this);
         Intent intent = getIntent();
         if (intent != null && ACTION_EXIT.equals(intent.getAction())) {
@@ -249,7 +252,66 @@ public class DarkyActivity extends NativeActivity {
         if (hasFocus) {
             ensureImeViewFocused();
             refreshClipboardCache();
+        } else {
+            notifyHardwareMods(0);
         }
+    }
+
+    /** Normalize modifier bits for a hardware key event before winit sees it. */
+    static int normalizeHardwareMetaState(int keyCode, int action, int metaState) {
+        final int shiftMask = 0x1 | 0x40 | 0x80;
+        final int altMask = 0x2 | 0x10 | 0x20;
+        final int ctrlMask = 0x1000 | 0x2000 | 0x4000;
+        final int metaMask = 0x10000 | 0x20000 | 0x40000;
+        final int knownMask = shiftMask | altMask | ctrlMask | metaMask;
+        int mask = 0;
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_SHIFT_LEFT:
+            case KeyEvent.KEYCODE_SHIFT_RIGHT:
+                mask = shiftMask;
+                break;
+            case KeyEvent.KEYCODE_ALT_LEFT:
+            case KeyEvent.KEYCODE_ALT_RIGHT:
+                mask = altMask;
+                break;
+            case KeyEvent.KEYCODE_CTRL_LEFT:
+            case KeyEvent.KEYCODE_CTRL_RIGHT:
+                mask = ctrlMask;
+                break;
+            case KeyEvent.KEYCODE_META_LEFT:
+            case KeyEvent.KEYCODE_META_RIGHT:
+                mask = metaMask;
+                break;
+            default:
+                break;
+        }
+        int normalized = metaState & knownMask;
+        if (mask != 0) {
+            if (action == KeyEvent.ACTION_UP) {
+                normalized &= ~mask;
+            } else if (action == KeyEvent.ACTION_DOWN) {
+                normalized |= mask;
+            }
+        }
+        return normalized;
+    }
+
+    private void notifyHardwareMods(int metaState) {
+        try {
+            nativeOnHardwareMods(metaState);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library not loaded yet.
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event != null) {
+            int normalized = normalizeHardwareMetaState(
+                    event.getKeyCode(), event.getAction(), event.getMetaState());
+            notifyHardwareMods(normalized);
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @Override
@@ -320,11 +382,35 @@ public class DarkyActivity extends NativeActivity {
         boolean changingConfigurations = isChangingConfigurations();
         super.onDestroy();
         if (!changingConfigurations) {
-            // winit cannot recreate its EventLoop in the same process. Exit
-            // cleanly after the native loop has saved its state so the next
-            // launch starts with a fresh process instead of a black Activity.
-            android.os.Process.killProcess(android.os.Process.myPid());
+            // winit cannot recreate its EventLoop in the same process. Ask the
+            // native loop to save/teardown, remove the session notification and
+            // terminate only after teardown completes (or the timeout fires).
+            DarkyNotifications.cancelSession(this);
+            stopService(new Intent(this, DarkyService.class));
+            scheduleProcessKillAfterTeardown();
         }
+    }
+
+    /** Wait for Rust teardown before terminating; bounded by a timeout. */
+    private void scheduleProcessKillAfterTeardown() {
+        if (!killScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        final android.os.Handler handler =
+                new android.os.Handler(Looper.getMainLooper());
+        final long deadline = SystemClock.elapsedRealtime() + 5000L;
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (nativeTeardownComplete
+                        || SystemClock.elapsedRealtime() >= deadline) {
+                    android.os.Process.killProcess(
+                            android.os.Process.myPid());
+                } else {
+                    handler.postDelayed(this, 25L);
+                }
+            }
+        });
     }
 
     /**
@@ -377,6 +463,7 @@ public class DarkyActivity extends NativeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        DarkyNotifications.ensureInternalNonce(this);
         if (intent != null && ACTION_EXIT.equals(intent.getAction())) {
             if (hasValidInternalNonce(intent)) {
                 exitSession();
@@ -2210,7 +2297,22 @@ public class DarkyActivity extends NativeActivity {
         nativeTeardownComplete = true;
     }
 
+    /** Called from Rust through JNI when the last tab is closed. */
+    public void requestExitSession() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    requestExitSession();
+                }
+            });
+            return;
+        }
+        exitSession();
+    }
+
     private void exitSession() {
+        DarkyNotifications.cancelSession(this);
         boolean notified = false;
         try {
             nativeOnExitRequested();
@@ -2227,19 +2329,6 @@ public class DarkyActivity extends NativeActivity {
         // Wait for Rust's teardown acknowledgment (state saved, PTYs closed)
         // before terminating; keep a conservative timeout as a last resort if
         // the event loop is no longer running.
-        final android.os.Handler handler =
-                new android.os.Handler(Looper.getMainLooper());
-        final long deadline = SystemClock.elapsedRealtime() + 5000L;
-        handler.post(new Runnable() {
-            @Override
-            public void run() {
-                if (nativeTeardownComplete
-                        || SystemClock.elapsedRealtime() >= deadline) {
-                    android.os.Process.killProcess(android.os.Process.myPid());
-                } else {
-                    handler.postDelayed(this, 25L);
-                }
-            }
-        });
+        scheduleProcessKillAfterTeardown();
     }
 }

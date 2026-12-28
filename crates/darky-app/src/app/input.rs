@@ -59,8 +59,7 @@ impl App {
             );
         }
         self.ui.mobile_keyboard = show;
-        self.ui.ime_request_grace_until =
-            Some(Instant::now() + Duration::from_millis(350));
+        self.ui.ime_request_grace_until = Some(Instant::now() + Duration::from_millis(350));
         self.request_redraw();
     }
 
@@ -72,12 +71,6 @@ impl App {
         if self.ui.mobile_alt {
             mods |= KITTY_MOD_ALT;
         }
-        if self.ui.mobile_shift {
-            mods |= KITTY_MOD_SHIFT;
-        }
-        if self.ui.mobile_super {
-            mods |= KITTY_MOD_SUPER;
-        }
         mods
     }
 
@@ -85,8 +78,7 @@ impl App {
     pub(crate) fn cancel_touch_gesture(&mut self) {
         if let Some(touch) = self.touch.take() {
             if touch.mouse_sent {
-                if let Some((col, row)) =
-                    self.mouse_report_point(touch.last.0, touch.last.1, true)
+                if let Some((col, row)) = self.mouse_report_point(touch.last.0, touch.last.1, true)
                 {
                     self.send_mouse_report(0, MouseReport::Release, col, row);
                 }
@@ -95,7 +87,6 @@ impl App {
         }
         self.touches.clear();
         self.pinch = None;
-        self.keybar_repeat = None;
         self.ui.hover = None;
     }
 
@@ -127,11 +118,10 @@ impl App {
     }
 
     /// Pinch zoom is only allowed on the terminal viewport itself; touches
-    /// that begin on the keybar, settings, dropdown or an overlay must remain
-    /// ordinary multi-touch controls.
+    /// that begin on settings, dropdown or an overlay must remain ordinary
+    /// multi-touch controls.
     fn touch_allows_pinch(&self, touch: &TouchGesture) -> bool {
-        !touch.keybar
-            && !touch.panel
+        !touch.panel
             && !touch.dropdown
             && !self.ui.settings_open
             && !self.ui.tab_list_open
@@ -217,62 +207,6 @@ impl App {
         if !self.ui.mobile_alt_sticky {
             self.ui.mobile_alt = false;
         }
-        if !self.ui.mobile_shift_sticky {
-            self.ui.mobile_shift = false;
-        }
-        self.ui.mobile_super = false;
-    }
-
-    /// Emit a repeatable keybar key without clearing non-sticky modifiers so a
-    /// held arrow keeps honouring a latched Ctrl/Alt/Shift.
-    pub(crate) fn repeat_mobile_key(&mut self, key: MobileKey) {
-        let (code, text) = match mobile_key_event(key) {
-            Some(event) => event,
-            None => return,
-        };
-        let mods = self.mobile_key_mods();
-        if self.handle_overlay_ime_key(code, mods) {
-            self.ui.preedit.clear();
-            return;
-        }
-        let bytes = {
-            let Some(tab) = self.tabs.get(self.active) else {
-                return;
-            };
-            encode_mobile_key_bytes(&tab.terminal, code, text, mods)
-        };
-        if !bytes.is_empty() {
-            self.last_input = Instant::now();
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                tab.selection = None;
-            }
-            self.send_active(&bytes);
-        }
-        self.request_redraw();
-    }
-
-    pub(crate) fn emit_mobile_key(&mut self, code: u32, text: Option<String>) {
-        let mods = self.mobile_key_mods();
-        if self.handle_overlay_ime_key(code, mods) {
-            self.ui.preedit.clear();
-            self.clear_mobile_key_mods();
-            return;
-        }
-        let bytes = {
-            let Some(tab) = self.tabs.get(self.active) else {
-                return;
-            };
-            encode_mobile_key_bytes(&tab.terminal, code, text, mods)
-        };
-        self.clear_mobile_key_mods();
-        if !bytes.is_empty() {
-            self.last_input = Instant::now();
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                tab.selection = None;
-            }
-            self.send_active(&bytes);
-        }
-        self.request_redraw();
     }
 
     #[cfg(target_os = "android")]
@@ -302,9 +236,10 @@ impl App {
         self.submit_terminal_input(&bytes);
     }
 
-    /// Route IME / keybar special keys (Backspace, Enter, Escape, arrows) to whichever
+    /// Route IME special keys (Backspace, Enter, Escape, arrows) to whichever
     /// modal/overlay is currently open so soft-keyboard edits never leak into
     /// the background shell.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn handle_overlay_ime_key(&mut self, code: u32, mods: u8) -> bool {
         #[cfg(target_os = "android")]
         if crate::android::guest_setup_modal_active() {
@@ -615,6 +550,7 @@ impl App {
         self.emit_ime_key(KITTY_KEY_ENTER, Some("\r".to_string()), 0);
     }
 
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn toggle_mobile_modifier(&mut self, ctrl: bool, now: Instant) {
         let double_tap = Duration::from_millis(400);
         if ctrl {
@@ -655,121 +591,23 @@ impl App {
         self.request_redraw();
     }
 
-    pub(crate) fn toggle_mobile_shift(&mut self, now: Instant) {
-        let double_tap = Duration::from_millis(400);
-        if self.ui.mobile_shift_sticky {
-            self.ui.mobile_shift_sticky = false;
-            self.ui.mobile_shift = false;
-            self.last_shift_tap = None;
-        } else if self.ui.mobile_shift
-            && self
-                .last_shift_tap
-                .is_some_and(|at| now.saturating_duration_since(at) < double_tap)
+    fn combined_hardware_mods(&self) -> ModifiersState {
+        #[cfg(target_os = "android")]
         {
-            self.ui.mobile_shift_sticky = true;
-            self.ui.mobile_shift = true;
-            self.last_shift_tap = None;
-        } else {
-            self.ui.mobile_shift = !self.ui.mobile_shift;
-            self.ui.mobile_shift_sticky = false;
-            self.last_shift_tap = self.ui.mobile_shift.then_some(now);
+            merge_hardware_mods(self.modifiers, crate::android::hardware_meta_state())
         }
-        self.request_redraw();
-    }
-
-    pub(crate) fn handle_mobile_key(&mut self, key: MobileKey, event_loop: &dyn ActiveEventLoop) {
-        match key {
-            MobileKey::Ctrl => self.toggle_mobile_modifier(true, Instant::now()),
-            MobileKey::Alt => self.toggle_mobile_modifier(false, Instant::now()),
-            MobileKey::Shift => self.toggle_mobile_shift(Instant::now()),
-            MobileKey::Super => {
-                self.ui.mobile_super = !self.ui.mobile_super;
-                self.request_redraw();
-            }
-            MobileKey::Copy => {
-                self.clear_mobile_key_mods();
-                self.copy_selection();
-            }
-            MobileKey::Paste => {
-                self.clear_mobile_key_mods();
-                self.paste_into_terminal();
-            }
-            MobileKey::Keyboard => {
-                self.clear_mobile_key_mods();
-                let show = !self.ui.mobile_keyboard;
-                self.set_soft_keyboard(show);
-            }
-            MobileKey::Pipe => self.emit_mobile_key('|' as u32, Some("|".to_string())),
-            MobileKey::Slash => self.emit_mobile_key('/' as u32, Some("/".to_string())),
-            MobileKey::Tilde => self.emit_mobile_key('~' as u32, Some("~".to_string())),
-            MobileKey::Minus => self.emit_mobile_key('-' as u32, Some("-".to_string())),
-            MobileKey::Backslash => self.emit_mobile_key('\\' as u32, Some("\\".to_string())),
-            MobileKey::BraceOpen => self.emit_mobile_key('{' as u32, Some("{".to_string())),
-            MobileKey::BraceClose => self.emit_mobile_key('}' as u32, Some("}".to_string())),
-            MobileKey::Colon => self.emit_mobile_key(':' as u32, Some(":".to_string())),
-            MobileKey::Char(ch) => self.emit_mobile_key(ch as u32, Some(ch.to_string())),
-            MobileKey::More => {
-                self.clear_mobile_key_mods();
-                if self.palette_open {
-                    self.close_palette();
-                } else {
-                    self.open_palette();
-                }
-            }
-            MobileKey::Hints => {
-                self.clear_mobile_key_mods();
-                self.open_hints();
-            }
-            MobileKey::Zoom => {
-                self.clear_mobile_key_mods();
-                self.toggle_pane_zoom();
-            }
-            MobileKey::Broadcast => {
-                self.clear_mobile_key_mods();
-                self.broadcast = match self.broadcast {
-                    BroadcastMode::Off => BroadcastMode::AllTabs,
-                    _ => BroadcastMode::Off,
-                };
-                self.request_redraw();
-            }
-            MobileKey::ReadOnly => {
-                self.clear_mobile_key_mods();
-                self.toggle_read_only();
-            }
-            MobileKey::Esc
-            | MobileKey::Tab
-            | MobileKey::Left
-            | MobileKey::Up
-            | MobileKey::Down
-            | MobileKey::Right
-            | MobileKey::Home
-            | MobileKey::End
-            | MobileKey::PgUp
-            | MobileKey::PgDn
-            | MobileKey::Delete
-            | MobileKey::Insert
-            | MobileKey::F1
-            | MobileKey::F2
-            | MobileKey::F3
-            | MobileKey::F4
-            | MobileKey::F5
-            | MobileKey::F6
-            | MobileKey::F7
-            | MobileKey::F8
-            | MobileKey::F9
-            | MobileKey::F10
-            | MobileKey::F11
-            | MobileKey::F12 => {
-                if let Some((code, text)) = mobile_key_event(key) {
-                    let _ = event_loop;
-                    self.emit_mobile_key(code, text);
-                }
-            }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.modifiers
         }
     }
 
-    pub(crate) fn handle_shortcut(&mut self, event: &KeyEvent, event_loop: &dyn ActiveEventLoop) -> bool {
-        let mods = self.modifiers;
+    pub(crate) fn handle_shortcut(
+        &mut self,
+        event: &KeyEvent,
+        event_loop: &dyn ActiveEventLoop,
+    ) -> bool {
+        let mods = self.combined_hardware_mods();
         let ctrl = mods.control_key();
         let shift = mods.shift_key();
         let alt = mods.alt_key();
@@ -946,20 +784,15 @@ impl App {
         };
         #[cfg(target_os = "android")]
         if event.state == ElementState::Pressed {
-            let volume_down = matches!(
-                event.physical_key,
-                PhysicalKey::Code(KeyCode::AudioVolumeDown)
-            ) || matches!(
-                event.logical_key,
-                Key::Named(NamedKey::AudioVolumeDown)
-            );
+            let volume_down =
+                matches!(
+                    event.physical_key,
+                    PhysicalKey::Code(KeyCode::AudioVolumeDown)
+                ) || matches!(event.logical_key, Key::Named(NamedKey::AudioVolumeDown));
             let volume_up = matches!(
                 event.physical_key,
                 PhysicalKey::Code(KeyCode::AudioVolumeUp)
-            ) || matches!(
-                event.logical_key,
-                Key::Named(NamedKey::AudioVolumeUp)
-            );
+            ) || matches!(event.logical_key, Key::Named(NamedKey::AudioVolumeUp));
             if volume_down {
                 self.toggle_mobile_modifier(true, Instant::now());
                 return;
@@ -1083,8 +916,7 @@ impl App {
                     Key::Named(NamedKey::ArrowDown) => {
                         let visible = self.ui.tab_list_visible.max(1);
                         let max_scroll = self.group_count().saturating_sub(visible);
-                        self.ui.tab_list_scroll =
-                            (self.ui.tab_list_scroll + 1).min(max_scroll);
+                        self.ui.tab_list_scroll = (self.ui.tab_list_scroll + 1).min(max_scroll);
                         self.request_redraw();
                     }
                     _ => {}
@@ -1123,18 +955,12 @@ impl App {
         if event.state == ElementState::Released && (kitty_flags & KITTY_KB_REPORT_EVENTS) == 0 {
             return;
         }
-        let mut effective_mods = self.modifiers;
+        let mut effective_mods = self.combined_hardware_mods();
         if self.ui.mobile_ctrl {
             effective_mods |= ModifiersState::CONTROL;
         }
         if self.ui.mobile_alt {
             effective_mods |= ModifiersState::ALT;
-        }
-        if self.ui.mobile_shift {
-            effective_mods |= ModifiersState::SHIFT;
-        }
-        if self.ui.mobile_super {
-            effective_mods |= ModifiersState::META;
         }
         let input = build_key_input(&event, effective_mods, kitty_active);
         let bytes = {
@@ -1192,8 +1018,8 @@ impl App {
         self.request_redraw();
     }
 
-    /// Handle a single-letter Ctrl/Alt keybar combo committed through the
-    /// IME while a text overlay is open. Returns true when consumed.
+    /// Handle a single-letter Ctrl/Alt combo committed through the IME
+    /// while a text overlay is open. Returns true when consumed.
     fn overlay_ime_shortcut(&mut self, text: &str) -> bool {
         let mods = self.mobile_key_mods();
         let ctrl = (mods & KITTY_MOD_CTRL) != 0;
@@ -1296,8 +1122,8 @@ impl App {
         }
         // Soft keyboards usually deliver characters as key events, but some
         // (gesture typing, clipboard suggestions) send an IME commit instead.
-        // Honor all mobile keybar latches (Ctrl/Alt/Shift/Super) and preserve
-        // sticky modifiers via `clear_mobile_key_mods`.
+        // Honor mobile Ctrl/Alt latches and preserve sticky modifiers via
+        // `clear_mobile_key_mods`.
         let mobile_mods = self.mobile_key_mods();
         if mobile_mods != 0 {
             let mut kitty_mods = mobile_mods;
@@ -1402,7 +1228,12 @@ impl App {
         }
     }
 
-    pub(crate) fn mouse_report_point(&self, x: f32, y: f32, clamped: bool) -> Option<(usize, usize)> {
+    pub(crate) fn mouse_report_point(
+        &self,
+        x: f32,
+        y: f32,
+        clamped: bool,
+    ) -> Option<(usize, usize)> {
         let grid = self.ui.grid?;
         if grid.cols == 0 || grid.rows == 0 {
             return None;
@@ -1431,7 +1262,13 @@ impl App {
         }
     }
 
-    pub(crate) fn send_mouse_report(&mut self, button: u8, kind: MouseReport, col: usize, row: usize) {
+    pub(crate) fn send_mouse_report(
+        &mut self,
+        button: u8,
+        kind: MouseReport,
+        col: usize,
+        row: usize,
+    ) {
         let bytes = {
             let Some(tab) = self.tabs.get(self.active) else {
                 return;
@@ -1553,16 +1390,8 @@ impl App {
                             HitAction::PaletteItem(_) | HitAction::PaletteClose => {
                                 self.handle_hit(hit, x, y, event_loop);
                             }
-                            HitAction::MobileKey(key) => {
-                                self.handle_mobile_key(key, event_loop);
-                            }
-                            HitAction::KeybarPage(page) => {
-                                self.ui.mobile_keybar_page =
-                                    self.keybar.page_index(page) as u8;
-                                self.ui.keybar_scroll = 0.0;
-                                self.request_redraw();
-                            }
-                            HitAction::Noop => {
+                            HitAction::Noop =>
+                            {
                                 #[cfg(target_os = "android")]
                                 if !self.ui.mobile_keyboard {
                                     self.set_soft_keyboard(true);
@@ -1587,14 +1416,6 @@ impl App {
                                 self.handle_hit(hit, x, y, event_loop);
                             }
                             HitAction::Noop => {}
-                            HitAction::MobileKey(key) => {
-                                self.handle_mobile_key(key, event_loop);
-                            }
-                            HitAction::KeybarPage(page) => {
-                                self.ui.mobile_keybar_page = self.keybar.page_index(page) as u8;
-                                self.ui.keybar_scroll = 0.0;
-                                self.request_redraw();
-                            }
                             _ => {
                                 self.ui.tab_list_open = false;
                                 self.request_redraw();
@@ -1613,9 +1434,7 @@ impl App {
                             | HitAction::HintOpen(_)
                             | HitAction::HintCopy(_)
                             | HitAction::HintPaste(_)
-                            | HitAction::HintClose
-                            | HitAction::MobileKey(_)
-                            | HitAction::KeybarPage(_) => {
+                            | HitAction::HintClose => {
                                 self.handle_hit(hit, x, y, event_loop);
                             }
                             HitAction::Noop => {}
@@ -1632,20 +1451,12 @@ impl App {
                             HitAction::OverlayItem(_) | HitAction::OverlayClose => {
                                 self.handle_hit(hit, x, y, event_loop);
                             }
-                            HitAction::Noop => {
+                            HitAction::Noop =>
+                            {
                                 #[cfg(target_os = "android")]
                                 if !self.ui.mobile_keyboard {
                                     self.set_soft_keyboard(true);
                                 }
-                            }
-                            HitAction::MobileKey(key) => {
-                                self.handle_mobile_key(key, event_loop);
-                            }
-                            HitAction::KeybarPage(page) => {
-                                self.ui.mobile_keybar_page =
-                                    self.keybar.page_index(page) as u8;
-                                self.ui.keybar_scroll = 0.0;
-                                self.request_redraw();
                             }
                             _ => self.close_list(),
                         }
@@ -1796,7 +1607,12 @@ impl App {
                                             mode: SelectionMode::Linear,
                                         }
                                     } else {
-                                        word_selection_in_line(&line, abs, col, &self.config.word_chars)
+                                        word_selection_in_line(
+                                            &line,
+                                            abs,
+                                            col,
+                                            &self.config.word_chars,
+                                        )
                                     };
                                     (selection.anchor, selection.head)
                                 } else {
@@ -1809,11 +1625,7 @@ impl App {
                                 } else {
                                     SelectionMode::Linear
                                 };
-                                tab.selection = Some(Selection {
-                                    anchor,
-                                    head,
-                                    mode,
-                                });
+                                tab.selection = Some(Selection { anchor, head, mode });
                             }
                             self.selection_drag = true;
                             self.selection_drag_keep = count >= 2;
@@ -1910,7 +1722,6 @@ impl App {
                     if let Some(touch) = self.touch.as_mut() {
                         touch.moved = true;
                     }
-                    self.keybar_repeat = None;
                     if pinch_ok {
                         self.update_pinch();
                     } else {
@@ -1939,8 +1750,7 @@ impl App {
                 // anywhere on the settings panel scrolls it. Sliders are the
                 // exception: they need immediate press-and-drag adjustment.
                 if self.ui.settings_open && self.ui.panel_rect.is_some_and(|r| r.contains(x, y)) {
-                    let dropdown_hit = (self.ui.theme_menu_open
-                        || self.ui.starship_menu_open)
+                    let dropdown_hit = (self.ui.theme_menu_open || self.ui.starship_menu_open)
                         && self
                             .ui
                             .dropdown_menu_rect
@@ -1962,8 +1772,6 @@ impl App {
                             mouse_sent: false,
                             panel: true,
                             dropdown: true,
-                            keybar: false,
-                            keybar_swiped: false,
                             scroll_accum: 0.0,
                         });
                         return true;
@@ -1989,39 +1797,6 @@ impl App {
                             mouse_sent: false,
                             panel: true,
                             dropdown: false,
-                            keybar: false,
-                            keybar_swiped: false,
-                            scroll_accum: 0.0,
-                        });
-                        return true;
-                    }
-                }
-                if self.ui.keybar_rect.is_some_and(|rect| rect.contains(x, y)) {
-                    let keybar_hit = self.ui.hit_at(x, y).is_some_and(|hit| {
-                        matches!(
-                            hit.action,
-                            HitAction::MobileKey(_) | HitAction::KeybarPage(_)
-                        )
-                    });
-                    if keybar_hit || self.ui.hit_at(x, y).is_none() {
-                        self.touch_contact_press(finger_id, x, y);
-                        self.touch = Some(TouchGesture {
-                            finger: finger_id,
-                            start: (x, y),
-                            last: (x, y),
-                            started: Instant::now(),
-                            moved: false,
-                            long_press: false,
-                            mode: TouchMode::Tap,
-                            cell: None,
-                            anchor: None,
-                            initial_selection: None,
-                            mouse_passthrough: false,
-                            mouse_sent: false,
-                            panel: false,
-                            dropdown: false,
-                            keybar: true,
-                            keybar_swiped: false,
                             scroll_accum: 0.0,
                         });
                         return true;
@@ -2044,8 +1819,6 @@ impl App {
                         mouse_sent: false,
                         panel: true,
                         dropdown: false,
-                        keybar: false,
-                        keybar_swiped: false,
                         scroll_accum: 0.0,
                     });
                     return true;
@@ -2094,8 +1867,6 @@ impl App {
                     mouse_sent: false,
                     panel: false,
                     dropdown: false,
-                    keybar: false,
-                    keybar_swiped: false,
                     scroll_accum: 0.0,
                 });
                 true
@@ -2115,7 +1886,6 @@ impl App {
                     self.request_redraw();
                     return true;
                 }
-                self.keybar_repeat = None;
                 let Some(touch) = self.touch.take() else {
                     return false;
                 };
@@ -2124,34 +1894,10 @@ impl App {
                     return false;
                 }
                 let now = Instant::now();
-                if touch.keybar {
-                    if !touch.moved && !touch.long_press {
-                        if let Some(hit) = self.ui.hit_at(touch.start.0, touch.start.1).cloned() {
-                            match hit.action {
-                                HitAction::MobileKey(key) => {
-                                    self.handle_mobile_key(key, event_loop);
-                                }
-                                HitAction::KeybarPage(page) => {
-                                    self.ui.mobile_keybar_page =
-                                        self.keybar.page_index(page) as u8;
-                                    self.ui.keybar_scroll = 0.0;
-                                    self.request_redraw();
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    self.request_redraw();
-                    return true;
-                }
                 if touch.panel {
                     if !touch.moved {
                         if self.overlay_touch_active() {
-                            self.handle_overlay_touch_tap(
-                                touch.start.0,
-                                touch.start.1,
-                                event_loop,
-                            );
+                            self.handle_overlay_touch_tap(touch.start.0, touch.start.1, event_loop);
                         } else if let Some(hit) =
                             self.ui.hit_at(touch.start.0, touch.start.1).cloned()
                         {
@@ -2216,12 +1962,8 @@ impl App {
         }
         if self.ui.tab_list_open {
             let visible = self.ui.tab_list_visible.max(1);
-            let next = overlay_scroll_offset(
-                self.ui.tab_list_scroll,
-                self.group_count(),
-                visible,
-                rows,
-            );
+            let next =
+                overlay_scroll_offset(self.ui.tab_list_scroll, self.group_count(), visible, rows);
             if next != self.ui.tab_list_scroll {
                 self.ui.tab_list_scroll = next;
                 self.request_redraw();
@@ -2269,12 +2011,7 @@ impl App {
         }
     }
 
-    fn handle_overlay_touch_tap(
-        &mut self,
-        x: f32,
-        y: f32,
-        event_loop: &dyn ActiveEventLoop,
-    ) {
+    fn handle_overlay_touch_tap(&mut self, x: f32, y: f32, event_loop: &dyn ActiveEventLoop) {
         let hit = self.ui.hit_at(x, y).cloned();
         if self.ui.tab_list_open {
             match hit {
@@ -2284,9 +2021,7 @@ impl App {
                     | HitAction::TabListDismiss
                     | HitAction::TabListToggle
                     | HitAction::TabListScrollUp
-                    | HitAction::TabListScrollDown
-                    | HitAction::MobileKey(_)
-                    | HitAction::KeybarPage(_) => {
+                    | HitAction::TabListScrollDown => {
                         self.handle_hit(hit, x, y, event_loop);
                     }
                     HitAction::Noop => {}
@@ -2308,17 +2043,12 @@ impl App {
                     HitAction::OverlayItem(_) | HitAction::OverlayClose => {
                         self.handle_hit(hit, x, y, event_loop);
                     }
-                    HitAction::Noop => {
+                    HitAction::Noop =>
+                    {
                         #[cfg(target_os = "android")]
                         if !self.ui.mobile_keyboard {
                             self.set_soft_keyboard(true);
                         }
-                    }
-                    HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
-                    HitAction::KeybarPage(page) => {
-                        self.ui.mobile_keybar_page = self.keybar.page_index(page) as u8;
-                        self.ui.keybar_scroll = 0.0;
-                        self.request_redraw();
                     }
                     _ => self.close_list(),
                 },
@@ -2332,17 +2062,12 @@ impl App {
                     HitAction::PaletteItem(_) | HitAction::PaletteClose => {
                         self.handle_hit(hit, x, y, event_loop);
                     }
-                    HitAction::Noop => {
+                    HitAction::Noop =>
+                    {
                         #[cfg(target_os = "android")]
                         if !self.ui.mobile_keyboard {
                             self.set_soft_keyboard(true);
                         }
-                    }
-                    HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
-                    HitAction::KeybarPage(page) => {
-                        self.ui.mobile_keybar_page = self.keybar.page_index(page) as u8;
-                        self.ui.keybar_scroll = 0.0;
-                        self.request_redraw();
                     }
                     _ => self.close_palette(),
                 },
@@ -2385,69 +2110,18 @@ impl App {
     /// Turn a stationary press on the terminal into word selection. Runs from
     /// `about_to_wait` once the finger has been held for `TOUCH_LONG_PRESS`.
     pub(crate) fn trigger_touch_long_press(&mut self) {
-        if self.touch.as_ref().is_some_and(|touch| {
-            touch.keybar && !touch.moved && !touch.long_press
-        }) {
-            let Some((sx, sy)) = self.touch.as_ref().map(|touch| touch.start) else {
-                return;
-            };
-            let Some(hit) = self.ui.hit_at(sx, sy).cloned() else {
-                return;
-            };
-            if let HitAction::MobileKey(key) = hit.action {
-                if keybar_key_repeats(key) {
-                    // Held cursor/editing keys begin repeating immediately
-                    // after the long-press threshold; release stops the timer.
-                    self.repeat_mobile_key(key);
-                    self.keybar_repeat =
-                        Some((key, Instant::now() + KEYBAR_REPEAT_INTERVAL));
-                    if let Some(touch) = self.touch.as_mut() {
-                        touch.long_press = true;
-                    }
-                    self.request_redraw();
-                    return;
-                }
-                match key {
-                    MobileKey::Ctrl => {
-                        self.ui.mobile_ctrl = true;
-                        self.ui.mobile_ctrl_sticky = true;
-                        self.last_ctrl_tap = None;
-                    }
-                    MobileKey::Alt => {
-                        self.ui.mobile_alt = true;
-                        self.ui.mobile_alt_sticky = true;
-                        self.last_alt_tap = None;
-                    }
-                    MobileKey::Shift => {
-                        self.ui.mobile_shift = true;
-                        self.ui.mobile_shift_sticky = true;
-                        self.last_shift_tap = None;
-                    }
-                    _ => return,
-                }
-                if let Some(touch) = self.touch.as_mut() {
-                    touch.long_press = true;
-                }
-                self.request_redraw();
-            }
-            return;
-        }
         let Some((row, col)) = self
             .touch
             .as_ref()
-            .filter(|touch| !touch.panel && !touch.keybar && !touch.moved && !touch.long_press)
+            .filter(|touch| !touch.panel && !touch.moved && !touch.long_press)
             .and_then(|touch| touch.cell)
         else {
             return;
         };
-        let Some(mut selection) = self
-            .tabs
-            .get(self.active)
-            .and_then(|tab| {
-                let word_chars = self.config.word_chars.as_str();
-                word_selection_at_with(&tab.terminal, row, col, word_chars)
-            })
-        else {
+        let Some(mut selection) = self.tabs.get(self.active).and_then(|tab| {
+            let word_chars = self.config.word_chars.as_str();
+            word_selection_at_with(&tab.terminal, row, col, word_chars)
+        }) else {
             return;
         };
         if self.selection_block {
@@ -2492,52 +2166,6 @@ impl App {
         }
         let dx = x - touch.start.0;
         let dy = y - touch.start.1;
-        if touch.keybar {
-            if !touch.moved {
-                if dx.abs() < slop && dy.abs() < slop {
-                    self.touch = Some(touch);
-                    return;
-                }
-                touch.moved = true;
-            }
-            let delta_x = x - touch.last.0;
-            touch.last = (x, y);
-            if self.ui.keybar_max_scroll > 0.0 {
-                // Wide configured rows scroll horizontally instead of paging.
-                let next = (self.ui.keybar_scroll - delta_x)
-                    .clamp(0.0, self.ui.keybar_max_scroll);
-                if (next - self.ui.keybar_scroll).abs() > 0.01 {
-                    self.ui.keybar_scroll = next;
-                    self.request_redraw();
-                }
-                self.touch = Some(touch);
-                return;
-            }
-            if !touch.keybar_swiped {
-                let threshold = slop * 2.0;
-                let delta = if dx <= -threshold {
-                    1
-                } else if dx >= threshold {
-                    -1
-                } else {
-                    0
-                };
-                if delta != 0 {
-                    self.ui.mobile_keybar_page = keybar_swipe_page(
-                        self.ui.mobile_keybar_page,
-                        delta,
-                        self.keybar.page_count(),
-                    );
-                    self.ui.keybar_scroll = 0.0;
-                    touch.keybar_swiped = true;
-                    self.touch = Some(touch);
-                    self.request_redraw();
-                    return;
-                }
-            }
-            self.touch = Some(touch);
-            return;
-        }
         if !touch.moved {
             if dx.abs() < slop && dy.abs() < slop {
                 self.touch = Some(touch);
@@ -2892,16 +2520,12 @@ impl App {
             }
             return;
         }
-        if let Some((true, app_keys)) = self
-            .tabs
-            .get(self.active)
-            .map(|t| {
-                (
-                    t.terminal.alt_active() && t.terminal.alternate_scroll,
-                    t.terminal.app_cursor_keys,
-                )
-            })
-        {
+        if let Some((true, app_keys)) = self.tabs.get(self.active).map(|t| {
+            (
+                t.terminal.alt_active() && t.terminal.alternate_scroll,
+                t.terminal.app_cursor_keys,
+            )
+        }) {
             // No scrollback on the alternate screen: let the app see arrow keys.
             let key: &[u8] = match (rows > 0.0, app_keys) {
                 (true, true) => b"\x1bOA",
@@ -2941,54 +2565,6 @@ impl App {
 mod tests {
     use super::*;
 
-    fn keybar_touch(finger: FingerId) -> TouchGesture {
-        TouchGesture {
-            finger,
-            start: (80.0, 700.0),
-            last: (80.0, 700.0),
-            started: Instant::now(),
-            moved: false,
-            long_press: false,
-            mode: TouchMode::Tap,
-            cell: None,
-            anchor: None,
-            initial_selection: None,
-            mouse_passthrough: false,
-            mouse_sent: false,
-            panel: false,
-            dropdown: false,
-            keybar: true,
-            keybar_swiped: false,
-            scroll_accum: 0.0,
-        }
-    }
-
-    #[test]
-    fn keybar_multi_touch_pinch_is_ignored_and_font_size_stays() {
-        let mut app = App::new_for_test();
-        let initial_font = app.config.font_size;
-        let primary = FingerId::from_raw(1);
-        let second = FingerId::from_raw(2);
-
-        app.touch = Some(keybar_touch(primary));
-        app.touch_contact_press(primary, 80.0, 700.0);
-        // Second finger touchdown while the primary gesture is on the keybar.
-        app.touch_contact_press(second, 220.0, 560.0);
-
-        assert!(
-            !app.touch_allows_pinch(app.touch.as_ref().expect("primary touch")),
-            "keybar gestures must not start pinch zoom"
-        );
-        app.update_pinch();
-        assert!(app.pinch.is_none());
-        assert_eq!(app.config.font_size, initial_font);
-
-        // Even moving both fingers apart must not change the font size.
-        app.handle_touch_moved(second, 380.0, 420.0);
-        assert!(app.pinch.is_none());
-        assert_eq!(app.config.font_size, initial_font);
-    }
-
     #[test]
     fn ime_grace_window_ignores_stale_not_visible_report() {
         let mut app = App::new_for_test();
@@ -3027,7 +2603,10 @@ mod tests {
 
         app.handle_ime_commit("v");
 
-        assert!(!app.ui.mobile_ctrl, "Ctrl must be consumed by the paste shortcut");
+        assert!(
+            !app.ui.mobile_ctrl,
+            "Ctrl must be consumed by the paste shortcut"
+        );
         assert_eq!(app.mobile_key_mods(), 0);
         assert!(
             app.search_query.is_empty(),

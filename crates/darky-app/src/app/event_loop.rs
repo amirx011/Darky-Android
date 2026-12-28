@@ -1,13 +1,23 @@
 use crate::*;
 
 impl ApplicationHandler for App {
-    fn resumed(&mut self, _event_loop: &dyn ActiveEventLoop) {
+    fn resumed(&mut self, event_loop: &dyn ActiveEventLoop) {
         #[cfg(target_os = "android")]
         {
             self.suspended_background = false;
+            if crate::android::take_exit_requested() {
+                self.flush_save();
+                self.save_session();
+                self.pty.close_all();
+                crate::android::stop_session_service();
+                event_loop.exit();
+                return;
+            }
             crate::android::start_session_service();
             self.ensure_initial_tab();
         }
+        #[cfg(not(target_os = "android"))]
+        let _ = event_loop;
     }
 
     fn suspended(&mut self, _event_loop: &dyn ActiveEventLoop) {
@@ -70,15 +80,14 @@ impl ApplicationHandler for App {
             let surface = instance
                 .create_surface(Arc::clone(&window))
                 .map_err(|err| format!("could not create surface: {err}"))?;
-            let adapter = pollster::block_on(instance.request_adapter(
-                &wgpu::RequestAdapterOptions {
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
                     compatible_surface: Some(&surface),
                     force_fallback_adapter: false,
                     apply_limit_buckets: false,
-                },
-            ))
-            .map_err(|err| format!("no compatible GPU adapter: {err}"))?;
+                }))
+                .map_err(|err| format!("no compatible GPU adapter: {err}"))?;
             // Android phones and GLES drivers commonly expose an adapter whose
             // compute/storage limits are below wgpu's full desktop defaults; the
             // renderer only needs uniform buffers and 2D textures.
@@ -89,15 +98,14 @@ impl ApplicationHandler for App {
                 .or_worse_values_from(&adapter.limits());
             #[cfg(not(target_os = "android"))]
             let required_limits = wgpu::Limits::default();
-            let (device, queue) = pollster::block_on(adapter.request_device(
-                &wgpu::DeviceDescriptor {
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     label: Some("darky device"),
                     required_features: wgpu::Features::empty(),
                     required_limits,
                     ..Default::default()
-                },
-            ))
-            .map_err(|err| format!("could not create GPU device: {err}"))?;
+                }))
+                .map_err(|err| format!("could not create GPU device: {err}"))?;
             let size = window.surface_size();
             let (config, transparent) = configure_surface(
                 &surface,
@@ -131,17 +139,13 @@ impl ApplicationHandler for App {
         // fails. Each failed attempt drops its Vulkan surface before EGL touches
         // the native window, avoiding the "already connected" conflict.
         #[cfg(target_os = "android")]
-        let attempts: Vec<Option<wgpu::Backends>> = vec![
-            Some(wgpu::Backends::VULKAN),
-            Some(wgpu::Backends::GL),
-        ];
+        let attempts: Vec<Option<wgpu::Backends>> =
+            vec![Some(wgpu::Backends::VULKAN), Some(wgpu::Backends::GL)];
         #[cfg(not(target_os = "android"))]
         let attempts: Vec<Option<wgpu::Backends>> = vec![None];
         let mut created: Option<(Gpu, Renderer)> = None;
         for backends in attempts {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                create_gpu(backends)
-            })) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| create_gpu(backends))) {
                 Ok(Ok(pair)) => {
                     #[cfg(target_os = "android")]
                     log::info!("GPU backend initialized (requested={backends:?})");
@@ -200,7 +204,6 @@ impl ApplicationHandler for App {
                 let insets = self.surface_insets(size.width, size.height);
                 let layout = {
                     let renderer = self.renderer.as_mut().unwrap();
-                    let keybar_rows = self.keybar.max_rows();
                     compute_layout(
                         renderer,
                         size.width as f32,
@@ -210,7 +213,6 @@ impl ApplicationHandler for App {
                         self.ui.settings_open,
                         rtl,
                         insets,
-                        keybar_rows,
                     )
                 };
                 let cell_w = layout.cell_w.max(1.0);
@@ -243,6 +245,14 @@ impl ApplicationHandler for App {
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         #[cfg(target_os = "android")]
         {
+            if crate::android::take_exit_requested() {
+                self.flush_save();
+                self.save_session();
+                self.pty.close_all();
+                crate::android::stop_session_service();
+                event_loop.exit();
+                return;
+            }
             if !self.background_suspended() {
                 self.ensure_initial_tab();
             }
@@ -282,16 +292,8 @@ impl ApplicationHandler for App {
                     self.show_toast(msg.settings_not_found, true);
                 }
             }
-            if crate::android::take_exit_requested() {
-                self.flush_save();
-                self.save_session();
-                self.pty.close_all();
-                crate::android::stop_session_service();
-                event_loop.exit();
-                return;
-            }
         }
-        self.drain_rc_requests();
+        self.drain_rc_requests(event_loop);
         self.poll_zmodem_pick();
         self.drain_pty_events();
         #[cfg(target_os = "android")]
@@ -318,17 +320,12 @@ impl ApplicationHandler for App {
         if !self.background_suspended() {
             self.request_redraw();
         }
-        if self.config.close_on_exit
+        if self.window.is_some()
+            && self.config.close_on_exit
             && self.tabs.is_empty()
             && !self.initial_tab_deferred()
         {
-            #[cfg(target_os = "android")]
-            {
-                self.flush_save();
-                crate::android::move_task_to_back();
-            }
-            #[cfg(not(target_os = "android"))]
-            event_loop.exit();
+            self.exit_after_last_tab(event_loop);
         }
     }
 
@@ -466,7 +463,6 @@ impl ApplicationHandler for App {
                     }
                     self.touches.clear();
                     self.pinch = None;
-                    self.keybar_repeat = None;
                 }
                 if self.ui.hover.take().is_some() {
                     self.request_redraw();
@@ -555,7 +551,7 @@ impl ApplicationHandler for App {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
-        self.drain_rc_requests();
+        self.drain_rc_requests(event_loop);
         self.poll_zmodem_pick();
         self.finish_zmodem_if_done();
         self.poll_starship_install();
@@ -620,20 +616,6 @@ impl ApplicationHandler for App {
             }
         }
 
-        if let Some((key, next)) = self.keybar_repeat {
-            if self.touch.as_ref().is_some_and(|touch| touch.keybar) {
-                if now >= next {
-                    self.repeat_mobile_key(key);
-                    self.keybar_repeat = Some((key, now + KEYBAR_REPEAT_INTERVAL));
-                    wake = wake.min(now + KEYBAR_REPEAT_INTERVAL);
-                } else {
-                    wake = wake.min(next);
-                }
-            } else {
-                self.keybar_repeat = None;
-            }
-        }
-
         if let Some(until) = self.toast_until {
             if now >= until {
                 self.toast_until = None;
@@ -682,7 +664,8 @@ impl ApplicationHandler for App {
 
         #[cfg(not(target_os = "android"))]
         {
-            if self.save_deadline.is_none() && now >= self.next_config_poll && self.poll_config(now) {
+            if self.save_deadline.is_none() && now >= self.next_config_poll && self.poll_config(now)
+            {
                 self.request_redraw();
             }
             wake = wake.min(self.next_config_poll);
@@ -716,5 +699,12 @@ impl ApplicationHandler for App {
         }
 
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+        if self.window.is_some()
+            && self.config.close_on_exit
+            && self.tabs.is_empty()
+            && !self.initial_tab_deferred()
+        {
+            self.exit_after_last_tab(event_loop);
+        }
     }
 }

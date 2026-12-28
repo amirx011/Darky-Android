@@ -78,8 +78,7 @@ impl Canvas {
         for y in 0..self.height {
             let src = y * self.cap_w * 4;
             let dst = y * new_cap_w * 4;
-            next[dst..dst + self.width * 4]
-                .copy_from_slice(&self.data[src..src + self.width * 4]);
+            next[dst..dst + self.width * 4].copy_from_slice(&self.data[src..src + self.width * 4]);
         }
         self.width = req_w;
         self.height = req_h;
@@ -153,11 +152,7 @@ fn default_palette() -> [[u8; 3]; 256] {
     let levels = [0u8, 95, 135, 175, 215, 255];
     for (i, slot) in palette.iter_mut().enumerate().take(232).skip(16) {
         let idx = i - 16;
-        *slot = [
-            levels[idx / 36],
-            levels[(idx / 6) % 6],
-            levels[idx % 6],
-        ];
+        *slot = [levels[idx / 36], levels[(idx / 6) % 6], levels[idx % 6]];
     }
     for (i, slot) in palette.iter_mut().skip(232).take(24).enumerate() {
         let v = (8 + i * 10) as u8;
@@ -198,11 +193,7 @@ fn hsl_to_rgb(h: f64, l: f64, s: f64) -> [u8; 3] {
         };
         (v.clamp(0.0, 1.0) * 255.0).round() as u8
     };
-    [
-        channel(h + 1.0 / 3.0),
-        channel(h),
-        channel(h - 1.0 / 3.0),
-    ]
+    [channel(h + 1.0 / 3.0), channel(h), channel(h - 1.0 / 3.0)]
 }
 
 fn read_number(data: &[u8], i: &mut usize) -> Option<u32> {
@@ -300,11 +291,7 @@ pub fn decode_sixel(dcs_body: &[u8], default_bg: [u8; 3]) -> Option<SixelImage> 
                                 let scale = |v: u32| ((v.min(100) * 255 + 50) / 100) as u8;
                                 [scale(a), scale(c), scale(d)]
                             } else {
-                                hsl_to_rgb(
-                                    a as f64,
-                                    c as f64 / 100.0,
-                                    d as f64 / 100.0,
-                                )
+                                hsl_to_rgb(a as f64, c as f64 / 100.0, d as f64 / 100.0)
                             };
                         }
                     }

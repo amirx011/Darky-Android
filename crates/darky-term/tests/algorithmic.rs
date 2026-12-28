@@ -22,7 +22,10 @@ fn assert_wide_pairing(line: &Line, context: &str) {
                     .get(i + 1)
                     .is_some_and(|next| next.width == 0 && next.is_spacer()),
                 "{context}: wide head at {i} missing spacer: {:?}",
-                line.cells.iter().map(|c| (c.ch, c.width)).collect::<Vec<_>>()
+                line.cells
+                    .iter()
+                    .map(|c| (c.ch, c.width))
+                    .collect::<Vec<_>>()
             );
         } else if cell.width == 0 {
             assert!(
@@ -53,14 +56,28 @@ fn alt_screen_image_anchors_track_scroll_resize_and_ed3() {
     t.feed(b"\x1b[2;1H\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
     let primary_before = placement_row(&t, 1).expect("primary placement");
     assert_eq!(primary_before.1, 1);
-    assert!(!t.graphics.placements.iter().find(|p| p.image_id == 1).unwrap().alt_screen);
+    assert!(
+        !t.graphics
+            .placements
+            .iter()
+            .find(|p| p.image_id == 1)
+            .unwrap()
+            .alt_screen
+    );
 
     // Enter the alternate screen and place an image on alt row 1.
     t.feed(b"\x1b[?1049h\x1b[2;1H");
     t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=2,C=1,c=1,r=1;/wAAAP8A\x1b\\");
     let alt_start = placement_row(&t, 2).expect("alt placement");
     assert_eq!(alt_start.1, 1);
-    assert!(t.graphics.placements.iter().find(|p| p.image_id == 2).unwrap().alt_screen);
+    assert!(
+        t.graphics
+            .placements
+            .iter()
+            .find(|p| p.image_id == 2)
+            .unwrap()
+            .alt_screen
+    );
 
     // Alt-screen scroll up moves the alt image with its row; primary stays.
     t.feed(b"\x1b[S");
@@ -95,7 +112,14 @@ fn alt_screen_image_anchors_track_scroll_resize_and_ed3() {
     assert!(!t.is_alt_screen());
     assert!(placement_row(&t, 2).is_some(), "alt placement stays scoped");
     assert_eq!(placement_row(&t, 1).unwrap(), primary_after);
-    assert!(t.graphics.placements.iter().find(|p| p.image_id == 2).unwrap().alt_screen);
+    assert!(
+        t.graphics
+            .placements
+            .iter()
+            .find(|p| p.image_id == 2)
+            .unwrap()
+            .alt_screen
+    );
 }
 
 #[test]
@@ -151,7 +175,10 @@ fn selective_erase_preserves_protected_wide_cells() {
         .filter(|c| c.attrs.protected)
         .map(|c| c.text())
         .collect();
-    assert!(protected.contains('中'), "wide protected cell erased: {protected:?}");
+    assert!(
+        protected.contains('中'),
+        "wide protected cell erased: {protected:?}"
+    );
     assert_eq!(row_text(&t, 0), "A中B");
     assert_eq!(t.lines()[0].cells[4].ch, ' ');
 }

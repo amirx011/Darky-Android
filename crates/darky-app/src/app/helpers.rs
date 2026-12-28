@@ -43,10 +43,7 @@ pub(crate) fn finish_notice_messages(
     let msg = messages(lang);
     let title = fmt_arg(msg.finish_notice_title, title);
     let body = match code {
-        Some(code) => fmt_arg(
-            msg.finish_notice_exit,
-            &fmt_num(lang, &code.to_string()),
-        ),
+        Some(code) => fmt_arg(msg.finish_notice_exit, &fmt_num(lang, &code.to_string())),
         None => msg.finish_notice_done.to_string(),
     };
     (title, body)
@@ -96,7 +93,12 @@ pub(crate) fn tab_display_title(tab: &Tab) -> String {
 }
 
 /// Whether a monitored tab has been silent for its configured duration.
-pub(crate) fn silence_due(last_output_at: Instant, secs: u64, notified: bool, now: Instant) -> bool {
+pub(crate) fn silence_due(
+    last_output_at: Instant,
+    secs: u64,
+    notified: bool,
+    now: Instant,
+) -> bool {
     !notified && now.saturating_duration_since(last_output_at) >= Duration::from_secs(secs)
 }
 
@@ -162,7 +164,10 @@ pub(crate) fn next_tab_color(current: Option<Rgb>) -> Option<Rgb> {
 
 /// Resolve a Konsole-style theme name (`blue`, `blue-light`, or a custom
 /// preset key) to its base colour and optional forced appearance mode.
-pub(crate) fn resolve_profile_theme(theme: &str, presets: &PresetFile) -> Option<(String, Option<&'static str>)> {
+pub(crate) fn resolve_profile_theme(
+    theme: &str,
+    presets: &PresetFile,
+) -> Option<(String, Option<&'static str>)> {
     let theme = theme.trim();
     if theme.is_empty() {
         return None;
@@ -261,7 +266,9 @@ pub(crate) fn encode_mime_rdata_reply(mime: &str, id: Option<&str>, data: &[u8])
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(data);
     match id {
-        Some(id) => format!("\x1b]5522;type=rdata;mime={mime};id={id};{encoded}\x1b\\").into_bytes(),
+        Some(id) => {
+            format!("\x1b]5522;type=rdata;mime={mime};id={id};{encoded}\x1b\\").into_bytes()
+        }
         None => format!("\x1b]5522;type=rdata;mime={mime};{encoded}\x1b\\").into_bytes(),
     }
 }

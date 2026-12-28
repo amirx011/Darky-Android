@@ -67,7 +67,12 @@ fn assert_wide_pairing(line: &Line) {
 
 fn check_invariants(term: &Terminal) {
     let (x, y) = term.cursor_position();
-    assert!(x < term.cols && y < term.rows, "cursor ({x},{y}) outside {}x{}", term.cols, term.rows);
+    assert!(
+        x < term.cols && y < term.rows,
+        "cursor ({x},{y}) outside {}x{}",
+        term.cols,
+        term.rows
+    );
     for (_, line) in term.searchable_lines() {
         assert_wide_pairing(line);
     }
@@ -134,7 +139,7 @@ fn alt_screen_resize_does_not_truncate_primary_history() {
         for i in 0..12 {
             let token = format!("tk{i:02}");
             term.feed(token.as_bytes());
-            term.feed(b" " .as_slice());
+            term.feed(b" ".as_slice());
             term.feed(PIECES[rng.below(PIECES.len())].as_bytes());
             term.feed(b"\r\n");
             tokens.push(token);

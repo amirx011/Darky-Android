@@ -703,7 +703,6 @@ fn detect_monochrome(pixels: &[u8]) -> bool {
             .all(|(lo, hi)| i16::from(*hi) - i16::from(*lo) <= 32)
 }
 
-
 #[cfg(target_os = "android")]
 #[derive(Clone, Debug, Default)]
 pub struct WindowIconSources;

@@ -587,8 +587,7 @@ impl App {
             }
             Key::Named(NamedKey::Enter) => {
                 let index = self.list_selected;
-                let copy = self.modifiers.shift_key()
-                    && self.list_mode == Some(ListMode::Unicode);
+                let copy = self.modifiers.shift_key() && self.list_mode == Some(ListMode::Unicode);
                 self.activate_list_item_with(index, copy);
                 return;
             }
@@ -696,8 +695,7 @@ impl App {
         // apply to this tab like any other non-profile pane.
         let mut profile = Profile::new("");
         profile.command = Some(argv);
-        let Some(index) =
-            self.add_tab_at_profile(None, cols, rows, group, true, Some(&profile))
+        let Some(index) = self.add_tab_at_profile(None, cols, rows, group, true, Some(&profile))
         else {
             return;
         };
@@ -716,23 +714,19 @@ impl App {
         let Some(mode) = self.list_mode else {
             return;
         };
-        let entry = self
-            .list_entries
-            .get(index)
-            .cloned()
-            .or_else(|| {
-                if mode == ListMode::Unicode && self.list_entries.is_empty() {
-                    unicode_picker::resolve_glyph(&self.list_query).map(|glyph| ListEntry {
-                        label: glyph.clone(),
-                        sub: String::new(),
-                        value: glyph,
-                        auto_enter: false,
-                        argv: None,
-                    })
-                } else {
-                    None
-                }
-            });
+        let entry = self.list_entries.get(index).cloned().or_else(|| {
+            if mode == ListMode::Unicode && self.list_entries.is_empty() {
+                unicode_picker::resolve_glyph(&self.list_query).map(|glyph| ListEntry {
+                    label: glyph.clone(),
+                    sub: String::new(),
+                    value: glyph,
+                    auto_enter: false,
+                    argv: None,
+                })
+            } else {
+                None
+            }
+        });
         let Some(entry) = entry else {
             return;
         };
@@ -829,9 +823,10 @@ impl App {
     /// full `selection_text_for()` scan (which can copy the entire scrollback
     /// on Select All) must not run per frame.
     pub(crate) fn refresh_selection_extras(&mut self) {
-        let key = self.tabs.get(self.active).and_then(|tab| {
-            selection_extras_cache_key(tab.id, tab.selection, self.lang)
-        });
+        let key = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| selection_extras_cache_key(tab.id, tab.selection, self.lang));
         if key == self.selection_extras_key {
             return;
         }
@@ -937,19 +932,22 @@ pub(crate) fn selection_extras_for(
             term.hyperlinks.get(&id).cloned()
         });
     if let Some(url) = url {
-        extras.push((
-            msg.open_url.to_string(),
-            HitAction::SelectionOpenUrl(url),
-        ));
+        extras.push((msg.open_url.to_string(), HitAction::SelectionOpenUrl(url)));
     }
     let marks = term.shell_marks();
     if command_output_range(marks, start_row as i64).is_some()
         || command_output_range(marks, end_row as i64).is_some()
     {
-        extras.push((msg.select_output.to_string(), HitAction::SelectionOutputBlock));
+        extras.push((
+            msg.select_output.to_string(),
+            HitAction::SelectionOutputBlock,
+        ));
     }
     #[cfg(target_os = "android")]
-    if selected_text.as_deref().is_some_and(|text| !text.is_empty()) {
+    if selected_text
+        .as_deref()
+        .is_some_and(|text| !text.is_empty())
+    {
         extras.push((msg.share.to_string(), HitAction::SelectionShare));
     }
     extras
@@ -968,8 +966,14 @@ mod tests {
         };
         let base = selection_extras_cache_key(1, Some(selection), Lang::En);
         assert!(base.is_some());
-        assert_ne!(base, selection_extras_cache_key(2, Some(selection), Lang::En));
-        assert_ne!(base, selection_extras_cache_key(1, Some(selection), Lang::Fa));
+        assert_ne!(
+            base,
+            selection_extras_cache_key(2, Some(selection), Lang::En)
+        );
+        assert_ne!(
+            base,
+            selection_extras_cache_key(1, Some(selection), Lang::Fa)
+        );
         assert_ne!(
             base,
             selection_extras_cache_key(

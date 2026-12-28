@@ -1194,6 +1194,18 @@ def apply_rootfs_config(rootfs: pathlib.Path, abi: str, debian_arch: str) -> Non
         (rootfs / rel).mkdir(parents=True, exist_ok=True)
     os.chmod(rootfs / "tmp", 0o1777)
     os.chmod(rootfs / "var/tmp", 0o1777)
+    # Android app-data alias mount points are empty skeletons; keep traversable
+    # modes so rootfs backup/usage never trip over mode-000 directories.
+    for rel, mode in (
+        ("data", 0o755),
+        ("data/data", 0o755),
+        ("data/user", 0o755),
+        ("data/user/0", 0o755),
+        ("data/data/dev.darky.darky", 0o700),
+        ("data/user/0/dev.darky.darky", 0o700),
+    ):
+        (rootfs / rel).mkdir(parents=True, exist_ok=True)
+        os.chmod(rootfs / rel, mode)
     for name in HELPER_SYMLINKS:
         write_symlink(rootfs / "usr/local/bin" / name, "darky")
     # Debian ships fd as `fdfind` and bat as `batcat`; expose the familiar

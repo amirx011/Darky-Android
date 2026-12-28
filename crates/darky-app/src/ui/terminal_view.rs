@@ -102,6 +102,15 @@ impl<'a> FrameBuilder<'a> {
         let oy = term_rect.y + pad;
         let cols = term.cols;
         let rows = term.rows;
+        // On narrow viewports the settings panel overlays almost the whole
+        // terminal, leaving only a thin edge strip. Drawing terminal content
+        // clipped to that strip shows broken word fragments on whichever side
+        // the panel does not cover (more noticeable in RTL). Leave a clean
+        // terminal background in the strip instead.
+        if self.layout.settings_overlay && self.layout.panel.is_some() {
+            return;
+        }
+
         let clip = term_rect;
         let grid = GridGeom {
             origin_x: ox,
@@ -112,34 +121,7 @@ impl<'a> FrameBuilder<'a> {
             rows,
             clip,
         };
-
-        // Region that stays visible if the settings panel overlays the terminal.
-        let mut var_clip = clip;
-        if let Some(panel) = self.layout.panel {
-            if self.layout.settings_overlay {
-                var_clip = if self.layout.rtl {
-                    if let Some(inter) = var_clip.intersect(&Rect::new(
-                        panel.right(),
-                        panel.y,
-                        var_clip.right() - panel.right(),
-                        var_clip.h,
-                    )) {
-                        inter
-                    } else {
-                        var_clip
-                    }
-                } else if let Some(inter) = var_clip.intersect(&Rect::new(
-                    var_clip.x,
-                    panel.y,
-                    panel.x - var_clip.x,
-                    var_clip.h,
-                )) {
-                    inter
-                } else {
-                    var_clip
-                };
-            }
-        }
+        let var_clip = clip;
         if focused {
             let mut grid = grid;
             grid.clip = var_clip;
@@ -283,9 +265,10 @@ impl<'a> FrameBuilder<'a> {
                 })
                 .or_else(|| {
                     if placement_id == 0 {
-                        placements.iter().copied().find(|p| {
-                            p.virtual_placeholder && p.image_id == image_id
-                        })
+                        placements
+                            .iter()
+                            .copied()
+                            .find(|p| p.virtual_placeholder && p.image_id == image_id)
                     } else {
                         None
                     }
@@ -431,8 +414,7 @@ impl<'a> FrameBuilder<'a> {
             if row_y + cell_h < var_clip.y || row_y > var_clip.bottom() {
                 continue;
             }
-            let Some((line_generation, line)) = term.view_line_with_generation(row, scroll)
-            else {
+            let Some((line_generation, line)) = term.view_line_with_generation(row, scroll) else {
                 continue;
             };
             let abs_row = if term.alt_active() {
@@ -450,9 +432,9 @@ impl<'a> FrameBuilder<'a> {
             {
                 let cells: Vec<Option<char>> = (0..cols)
                     .map(|idx| {
-                        line.cells.get(idx).and_then(|cell| {
-                            (!cell.is_spacer()).then_some(cell.ch)
-                        })
+                        line.cells
+                            .get(idx)
+                            .and_then(|cell| (!cell.is_spacer()).then_some(cell.ch))
                     })
                     .collect();
                 rtl_run_mask(&cells)
@@ -463,27 +445,19 @@ impl<'a> FrameBuilder<'a> {
             let advance = if doubled { cell_w * 2.0 } else { cell_w };
             let glyph_px = if doubled { font_px * 2.0 } else { font_px };
             let (draw_y, line_height, row_clip) = match line.size_attr {
-                LineSize::Normal | LineSize::DoubleWidth => {
-                    (row_y, cell_h, var_clip)
-                }
+                LineSize::Normal | LineSize::DoubleWidth => (row_y, cell_h, var_clip),
                 LineSize::DoubleHeightTop => {
-                    let Some(clip) = var_clip.intersect(&Rect::new(
-                        var_clip.x,
-                        row_y,
-                        var_clip.w,
-                        cell_h,
-                    )) else {
+                    let Some(clip) =
+                        var_clip.intersect(&Rect::new(var_clip.x, row_y, var_clip.w, cell_h))
+                    else {
                         continue;
                     };
                     (row_y, cell_h * 2.0, clip)
                 }
                 LineSize::DoubleHeightBottom => {
-                    let Some(clip) = var_clip.intersect(&Rect::new(
-                        var_clip.x,
-                        row_y,
-                        var_clip.w,
-                        cell_h,
-                    )) else {
+                    let Some(clip) =
+                        var_clip.intersect(&Rect::new(var_clip.x, row_y, var_clip.w, cell_h))
+                    else {
                         continue;
                     };
                     (row_y - cell_h, cell_h * 2.0, clip)
@@ -594,13 +568,7 @@ impl<'a> FrameBuilder<'a> {
                         let block = Rect::new(x, row_y, block_w, block_h);
                         if let Some(clip_rect) = var_clip.intersect(&block) {
                             if bg_rgb != c_bg {
-                                self.quad(
-                                    block.x,
-                                    block.y,
-                                    block.w,
-                                    block.h,
-                                    col(bg_rgb, 1.0),
-                                );
+                                self.quad(block.x, block.y, block.w, block.h, col(bg_rgb, 1.0));
                             }
                             if !attrs.hidden {
                                 let factor = (meta.scale as f32 * meta.num as f32
@@ -621,12 +589,13 @@ impl<'a> FrameBuilder<'a> {
                                     _ => block.y,
                                 };
                                 let text_color = col(fg_rgb, 1.0);
-                                let shape_tag = row_tag.get().map(|(slot, line_generation)| ShapeTag {
-                                    slot,
-                                    line_generation,
-                                    style_generation: row_style_generation.get(),
-                                    index: col_i as u32,
-                                });
+                                let shape_tag =
+                                    row_tag.get().map(|(slot, line_generation)| ShapeTag {
+                                        slot,
+                                        line_generation,
+                                        style_generation: row_style_generation.get(),
+                                        index: col_i as u32,
+                                    });
                                 self.scene.text(TextItem {
                                     x: tx,
                                     y: ty,
@@ -1131,9 +1100,8 @@ pub(crate) fn rtl_run_mask(cells: &[Option<char>]) -> Vec<bool> {
             .and_then(|offset| bidi.original_classes.get(offset))
             .is_some_and(|class| *class == BidiClass::L)
     };
-    let attaches = |idx: usize| -> bool {
-        cells[idx].is_some_and(|ch| ch != ' ') && !strong_ltr(idx)
-    };
+    let attaches =
+        |idx: usize| -> bool { cells[idx].is_some_and(|ch| ch != ' ') && !strong_ltr(idx) };
     let mut right = last;
     loop {
         let mut probe = right + 1;

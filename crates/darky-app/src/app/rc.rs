@@ -46,14 +46,14 @@ fn apply_set_color_pairs(
 }
 
 impl App {
-    pub(crate) fn drain_rc_requests(&mut self) {
+    pub(crate) fn drain_rc_requests(&mut self, event_loop: &dyn ActiveEventLoop) {
         // Cold-start RUN_COMMAND intents can arrive before the window/tab is
         // ready; leaving them queued avoids failing with "no active tab".
         if self.tabs.is_empty() {
             return;
         }
         for envelope in rc::take_requests() {
-            let reply = self.handle_rc_command(envelope.cmd);
+            let reply = self.handle_rc_command(envelope.cmd, event_loop);
             let _ = envelope.reply_tx.send(reply);
         }
     }
@@ -264,8 +264,12 @@ impl App {
         }))
     }
 
-    pub(crate) fn handle_rc_command(&mut self, cmd: rc::RcCommand) -> rc::RcReply {
-        match self.execute_rc_command(cmd) {
+    pub(crate) fn handle_rc_command(
+        &mut self,
+        cmd: rc::RcCommand,
+        event_loop: &dyn ActiveEventLoop,
+    ) -> rc::RcReply {
+        match self.execute_rc_command(cmd, event_loop) {
             Ok(data) => rc::RcReply::ok(data),
             Err(err) => rc::RcReply::error(err),
         }
@@ -274,6 +278,7 @@ impl App {
     pub(crate) fn execute_rc_command(
         &mut self,
         cmd: rc::RcCommand,
+        event_loop: &dyn ActiveEventLoop,
     ) -> Result<serde_json::Value, String> {
         use crate::rc::RcCommand;
         match cmd {
@@ -341,10 +346,7 @@ impl App {
                     "text": text,
                 }))
             }
-            RcCommand::FocusWindow {
-                tab_id,
-                match_spec,
-            } => {
+            RcCommand::FocusWindow { tab_id, match_spec } => {
                 let index = self.rc_tab_index(tab_id, match_spec.as_deref())?;
                 self.select_tab(index);
                 if let Some(window) = &self.window {
@@ -352,19 +354,11 @@ impl App {
                 }
                 Ok(serde_json::json!({"tab": self.tabs[index].id}))
             }
-            RcCommand::CloseWindow {
-                tab_id,
-                match_spec,
-            } => {
+            RcCommand::CloseWindow { tab_id, match_spec } => {
                 let index = self.rc_tab_index(tab_id, match_spec.as_deref())?;
                 let id = self.tabs[index].id;
                 self.close_tab(index);
-                #[cfg(target_os = "android")]
-                if self.tabs.is_empty() {
-                    self.add_tab();
-                    self.save_session();
-                    self.request_redraw();
-                }
+                self.after_tab_closed(event_loop);
                 Ok(serde_json::json!({"closed": id}))
             }
             RcCommand::SetTabTitle {
@@ -458,21 +452,16 @@ mod tests {
         let mut config = Config::defaults(&presets);
         assert_eq!(config.mode, "system");
 
-        assert!(apply_set_color_pairs(
-            &mut config,
-            &presets,
-            &pairs(&[("theme", "blue")])
-        )
-        .unwrap());
+        assert!(
+            apply_set_color_pairs(&mut config, &presets, &pairs(&[("theme", "blue")])).unwrap()
+        );
         assert_eq!(config.theme, "blue");
         assert_eq!(config.mode, "system");
 
-        assert!(apply_set_color_pairs(
-            &mut config,
-            &presets,
-            &pairs(&[("theme", "purple-light")])
-        )
-        .unwrap());
+        assert!(
+            apply_set_color_pairs(&mut config, &presets, &pairs(&[("theme", "purple-light")]))
+                .unwrap()
+        );
         assert_eq!(config.theme, "purple");
         assert_eq!(config.mode, "system");
 
@@ -492,11 +481,8 @@ mod tests {
         .unwrap());
         assert_eq!(config.mode, "light");
 
-        assert!(apply_set_color_pairs(
-            &mut config,
-            &presets,
-            &pairs(&[("theme", "nonsense")])
-        )
-        .is_err());
+        assert!(
+            apply_set_color_pairs(&mut config, &presets, &pairs(&[("theme", "nonsense")])).is_err()
+        );
     }
 }

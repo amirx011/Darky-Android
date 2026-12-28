@@ -8,84 +8,396 @@ pub struct UnicodeEntry {
 }
 
 pub const UNICODE_TABLE: &[UnicodeEntry] = &[
-    UnicodeEntry { glyph: "\u{2713}", name: "check mark", keywords: "tick ok success done" },
-    UnicodeEntry { glyph: "\u{2717}", name: "ballot x", keywords: "cross fail error wrong" },
-    UnicodeEntry { glyph: "\u{2714}", name: "heavy check mark", keywords: "tick ok" },
-    UnicodeEntry { glyph: "\u{26a0}", name: "warning sign", keywords: "warn alert" },
-    UnicodeEntry { glyph: "\u{2192}", name: "rightwards arrow", keywords: "right arrow" },
-    UnicodeEntry { glyph: "\u{2190}", name: "leftwards arrow", keywords: "left arrow" },
-    UnicodeEntry { glyph: "\u{2191}", name: "upwards arrow", keywords: "up arrow" },
-    UnicodeEntry { glyph: "\u{2193}", name: "downwards arrow", keywords: "down arrow" },
-    UnicodeEntry { glyph: "\u{21d2}", name: "rightwards double arrow", keywords: "implies arrow" },
-    UnicodeEntry { glyph: "\u{2194}", name: "left right arrow", keywords: "swap arrow" },
-    UnicodeEntry { glyph: "\u{221a}", name: "square root", keywords: "math sqrt radical" },
-    UnicodeEntry { glyph: "\u{221e}", name: "infinity", keywords: "math infinite" },
-    UnicodeEntry { glyph: "\u{2248}", name: "almost equal to", keywords: "math approx" },
-    UnicodeEntry { glyph: "\u{2260}", name: "not equal to", keywords: "math neq" },
-    UnicodeEntry { glyph: "\u{2264}", name: "less-than or equal to", keywords: "math le" },
-    UnicodeEntry { glyph: "\u{2265}", name: "greater-than or equal to", keywords: "math ge" },
-    UnicodeEntry { glyph: "\u{00d7}", name: "multiplication sign", keywords: "math times" },
-    UnicodeEntry { glyph: "\u{00f7}", name: "division sign", keywords: "math divide" },
-    UnicodeEntry { glyph: "\u{00b1}", name: "plus-minus sign", keywords: "math pm" },
-    UnicodeEntry { glyph: "\u{2211}", name: "n-ary summation", keywords: "math sum sigma" },
-    UnicodeEntry { glyph: "\u{220f}", name: "n-ary product", keywords: "math product" },
-    UnicodeEntry { glyph: "\u{222b}", name: "integral", keywords: "math" },
-    UnicodeEntry { glyph: "\u{2202}", name: "partial differential", keywords: "math" },
-    UnicodeEntry { glyph: "\u{2207}", name: "nabla", keywords: "math del gradient" },
-    UnicodeEntry { glyph: "\u{2208}", name: "element of", keywords: "math in set" },
-    UnicodeEntry { glyph: "\u{2205}", name: "empty set", keywords: "math null" },
-    UnicodeEntry { glyph: "\u{2229}", name: "intersection", keywords: "math cap" },
-    UnicodeEntry { glyph: "\u{222a}", name: "union", keywords: "math cup" },
-    UnicodeEntry { glyph: "\u{2500}", name: "box drawings light horizontal", keywords: "box line" },
-    UnicodeEntry { glyph: "\u{2502}", name: "box drawings light vertical", keywords: "box line" },
-    UnicodeEntry { glyph: "\u{250c}", name: "box drawings light down and right", keywords: "box corner" },
-    UnicodeEntry { glyph: "\u{2510}", name: "box drawings light down and left", keywords: "box corner" },
-    UnicodeEntry { glyph: "\u{2514}", name: "box drawings light up and right", keywords: "box corner" },
-    UnicodeEntry { glyph: "\u{2518}", name: "box drawings light up and left", keywords: "box corner" },
-    UnicodeEntry { glyph: "\u{251c}", name: "box drawings light vertical and right", keywords: "box tee" },
-    UnicodeEntry { glyph: "\u{2524}", name: "box drawings light vertical and left", keywords: "box tee" },
-    UnicodeEntry { glyph: "\u{252c}", name: "box drawings light down and horizontal", keywords: "box tee" },
-    UnicodeEntry { glyph: "\u{2534}", name: "box drawings light up and horizontal", keywords: "box tee" },
-    UnicodeEntry { glyph: "\u{253c}", name: "box drawings light vertical and horizontal", keywords: "box cross" },
-    UnicodeEntry { glyph: "\u{2571}", name: "box drawings light diagonal upper right to lower left", keywords: "box diagonal" },
-    UnicodeEntry { glyph: "\u{2572}", name: "box drawings light diagonal upper left to lower right", keywords: "box diagonal" },
-    UnicodeEntry { glyph: "\u{2588}", name: "full block", keywords: "block bar progress" },
-    UnicodeEntry { glyph: "\u{2591}", name: "light shade", keywords: "block shade" },
-    UnicodeEntry { glyph: "\u{2592}", name: "medium shade", keywords: "block shade" },
-    UnicodeEntry { glyph: "\u{2593}", name: "dark shade", keywords: "block shade" },
-    UnicodeEntry { glyph: "\u{2800}", name: "braille pattern blank", keywords: "braille blank" },
-    UnicodeEntry { glyph: "\u{2801}", name: "braille pattern dots-1", keywords: "braille" },
-    UnicodeEntry { glyph: "\u{28ff}", name: "braille pattern all dots", keywords: "braille full" },
-    UnicodeEntry { glyph: "\u{e0b0}", name: "powerline right triangle", keywords: "powerline nerd prompt" },
-    UnicodeEntry { glyph: "\u{e0b2}", name: "powerline right arrow", keywords: "powerline nerd prompt" },
-    UnicodeEntry { glyph: "\u{e0b4}", name: "powerline left half circle", keywords: "powerline nerd prompt" },
-    UnicodeEntry { glyph: "\u{f07b}", name: "nerd folder", keywords: "nerd font folder directory" },
-    UnicodeEntry { glyph: "\u{f15b}", name: "nerd file", keywords: "nerd font file" },
-    UnicodeEntry { glyph: "\u{f121}", name: "nerd terminal", keywords: "nerd font terminal shell" },
-    UnicodeEntry { glyph: "\u{f0c5}", name: "nerd copy", keywords: "nerd font copy files" },
-    UnicodeEntry { glyph: "\u{f1c0}", name: "nerd database", keywords: "nerd font database" },
-    UnicodeEntry { glyph: "\u{f0e7}", name: "nerd bolt", keywords: "nerd font flash fast" },
-    UnicodeEntry { glyph: "\u{f00c}", name: "nerd check", keywords: "nerd font ok" },
-    UnicodeEntry { glyph: "\u{f00d}", name: "nerd times", keywords: "nerd font close cancel" },
-    UnicodeEntry { glyph: "\u{f05a}", name: "nerd info circle", keywords: "nerd font info" },
-    UnicodeEntry { glyph: "\u{1f680}", name: "rocket", keywords: "emoji launch deploy ship" },
-    UnicodeEntry { glyph: "\u{2728}", name: "sparkles", keywords: "emoji magic new clean" },
-    UnicodeEntry { glyph: "\u{1f525}", name: "fire", keywords: "emoji hot" },
-    UnicodeEntry { glyph: "\u{1f41b}", name: "bug", keywords: "emoji debug insect" },
-    UnicodeEntry { glyph: "\u{1f4a1}", name: "light bulb", keywords: "emoji idea tip" },
-    UnicodeEntry { glyph: "\u{1f4dd}", name: "memo", keywords: "emoji note write" },
-    UnicodeEntry { glyph: "\u{1f4e6}", name: "package", keywords: "emoji box build" },
-    UnicodeEntry { glyph: "\u{1f527}", name: "wrench", keywords: "emoji fix tool" },
-    UnicodeEntry { glyph: "\u{1f6e0}", name: "hammer and wrench", keywords: "emoji tools" },
-    UnicodeEntry { glyph: "\u{1f9ea}", name: "test tube", keywords: "emoji science test" },
-    UnicodeEntry { glyph: "\u{1f4bb}", name: "laptop", keywords: "emoji computer code" },
-    UnicodeEntry { glyph: "\u{1f30d}", name: "globe europe africa", keywords: "emoji world earth" },
-    UnicodeEntry { glyph: "\u{26a1}", name: "high voltage", keywords: "emoji bolt zap lightning" },
-    UnicodeEntry { glyph: "\u{2705}", name: "check mark button", keywords: "emoji ok done" },
-    UnicodeEntry { glyph: "\u{274c}", name: "cross mark", keywords: "emoji no fail error" },
-    UnicodeEntry { glyph: "\u{2b50}", name: "star", keywords: "emoji favorite" },
-    UnicodeEntry { glyph: "\u{1f44d}", name: "thumbs up", keywords: "emoji like ok" },
-    UnicodeEntry { glyph: "\u{1f44b}", name: "waving hand", keywords: "emoji hello hi" },
+    UnicodeEntry {
+        glyph: "\u{2713}",
+        name: "check mark",
+        keywords: "tick ok success done",
+    },
+    UnicodeEntry {
+        glyph: "\u{2717}",
+        name: "ballot x",
+        keywords: "cross fail error wrong",
+    },
+    UnicodeEntry {
+        glyph: "\u{2714}",
+        name: "heavy check mark",
+        keywords: "tick ok",
+    },
+    UnicodeEntry {
+        glyph: "\u{26a0}",
+        name: "warning sign",
+        keywords: "warn alert",
+    },
+    UnicodeEntry {
+        glyph: "\u{2192}",
+        name: "rightwards arrow",
+        keywords: "right arrow",
+    },
+    UnicodeEntry {
+        glyph: "\u{2190}",
+        name: "leftwards arrow",
+        keywords: "left arrow",
+    },
+    UnicodeEntry {
+        glyph: "\u{2191}",
+        name: "upwards arrow",
+        keywords: "up arrow",
+    },
+    UnicodeEntry {
+        glyph: "\u{2193}",
+        name: "downwards arrow",
+        keywords: "down arrow",
+    },
+    UnicodeEntry {
+        glyph: "\u{21d2}",
+        name: "rightwards double arrow",
+        keywords: "implies arrow",
+    },
+    UnicodeEntry {
+        glyph: "\u{2194}",
+        name: "left right arrow",
+        keywords: "swap arrow",
+    },
+    UnicodeEntry {
+        glyph: "\u{221a}",
+        name: "square root",
+        keywords: "math sqrt radical",
+    },
+    UnicodeEntry {
+        glyph: "\u{221e}",
+        name: "infinity",
+        keywords: "math infinite",
+    },
+    UnicodeEntry {
+        glyph: "\u{2248}",
+        name: "almost equal to",
+        keywords: "math approx",
+    },
+    UnicodeEntry {
+        glyph: "\u{2260}",
+        name: "not equal to",
+        keywords: "math neq",
+    },
+    UnicodeEntry {
+        glyph: "\u{2264}",
+        name: "less-than or equal to",
+        keywords: "math le",
+    },
+    UnicodeEntry {
+        glyph: "\u{2265}",
+        name: "greater-than or equal to",
+        keywords: "math ge",
+    },
+    UnicodeEntry {
+        glyph: "\u{00d7}",
+        name: "multiplication sign",
+        keywords: "math times",
+    },
+    UnicodeEntry {
+        glyph: "\u{00f7}",
+        name: "division sign",
+        keywords: "math divide",
+    },
+    UnicodeEntry {
+        glyph: "\u{00b1}",
+        name: "plus-minus sign",
+        keywords: "math pm",
+    },
+    UnicodeEntry {
+        glyph: "\u{2211}",
+        name: "n-ary summation",
+        keywords: "math sum sigma",
+    },
+    UnicodeEntry {
+        glyph: "\u{220f}",
+        name: "n-ary product",
+        keywords: "math product",
+    },
+    UnicodeEntry {
+        glyph: "\u{222b}",
+        name: "integral",
+        keywords: "math",
+    },
+    UnicodeEntry {
+        glyph: "\u{2202}",
+        name: "partial differential",
+        keywords: "math",
+    },
+    UnicodeEntry {
+        glyph: "\u{2207}",
+        name: "nabla",
+        keywords: "math del gradient",
+    },
+    UnicodeEntry {
+        glyph: "\u{2208}",
+        name: "element of",
+        keywords: "math in set",
+    },
+    UnicodeEntry {
+        glyph: "\u{2205}",
+        name: "empty set",
+        keywords: "math null",
+    },
+    UnicodeEntry {
+        glyph: "\u{2229}",
+        name: "intersection",
+        keywords: "math cap",
+    },
+    UnicodeEntry {
+        glyph: "\u{222a}",
+        name: "union",
+        keywords: "math cup",
+    },
+    UnicodeEntry {
+        glyph: "\u{2500}",
+        name: "box drawings light horizontal",
+        keywords: "box line",
+    },
+    UnicodeEntry {
+        glyph: "\u{2502}",
+        name: "box drawings light vertical",
+        keywords: "box line",
+    },
+    UnicodeEntry {
+        glyph: "\u{250c}",
+        name: "box drawings light down and right",
+        keywords: "box corner",
+    },
+    UnicodeEntry {
+        glyph: "\u{2510}",
+        name: "box drawings light down and left",
+        keywords: "box corner",
+    },
+    UnicodeEntry {
+        glyph: "\u{2514}",
+        name: "box drawings light up and right",
+        keywords: "box corner",
+    },
+    UnicodeEntry {
+        glyph: "\u{2518}",
+        name: "box drawings light up and left",
+        keywords: "box corner",
+    },
+    UnicodeEntry {
+        glyph: "\u{251c}",
+        name: "box drawings light vertical and right",
+        keywords: "box tee",
+    },
+    UnicodeEntry {
+        glyph: "\u{2524}",
+        name: "box drawings light vertical and left",
+        keywords: "box tee",
+    },
+    UnicodeEntry {
+        glyph: "\u{252c}",
+        name: "box drawings light down and horizontal",
+        keywords: "box tee",
+    },
+    UnicodeEntry {
+        glyph: "\u{2534}",
+        name: "box drawings light up and horizontal",
+        keywords: "box tee",
+    },
+    UnicodeEntry {
+        glyph: "\u{253c}",
+        name: "box drawings light vertical and horizontal",
+        keywords: "box cross",
+    },
+    UnicodeEntry {
+        glyph: "\u{2571}",
+        name: "box drawings light diagonal upper right to lower left",
+        keywords: "box diagonal",
+    },
+    UnicodeEntry {
+        glyph: "\u{2572}",
+        name: "box drawings light diagonal upper left to lower right",
+        keywords: "box diagonal",
+    },
+    UnicodeEntry {
+        glyph: "\u{2588}",
+        name: "full block",
+        keywords: "block bar progress",
+    },
+    UnicodeEntry {
+        glyph: "\u{2591}",
+        name: "light shade",
+        keywords: "block shade",
+    },
+    UnicodeEntry {
+        glyph: "\u{2592}",
+        name: "medium shade",
+        keywords: "block shade",
+    },
+    UnicodeEntry {
+        glyph: "\u{2593}",
+        name: "dark shade",
+        keywords: "block shade",
+    },
+    UnicodeEntry {
+        glyph: "\u{2800}",
+        name: "braille pattern blank",
+        keywords: "braille blank",
+    },
+    UnicodeEntry {
+        glyph: "\u{2801}",
+        name: "braille pattern dots-1",
+        keywords: "braille",
+    },
+    UnicodeEntry {
+        glyph: "\u{28ff}",
+        name: "braille pattern all dots",
+        keywords: "braille full",
+    },
+    UnicodeEntry {
+        glyph: "\u{e0b0}",
+        name: "powerline right triangle",
+        keywords: "powerline nerd prompt",
+    },
+    UnicodeEntry {
+        glyph: "\u{e0b2}",
+        name: "powerline right arrow",
+        keywords: "powerline nerd prompt",
+    },
+    UnicodeEntry {
+        glyph: "\u{e0b4}",
+        name: "powerline left half circle",
+        keywords: "powerline nerd prompt",
+    },
+    UnicodeEntry {
+        glyph: "\u{f07b}",
+        name: "nerd folder",
+        keywords: "nerd font folder directory",
+    },
+    UnicodeEntry {
+        glyph: "\u{f15b}",
+        name: "nerd file",
+        keywords: "nerd font file",
+    },
+    UnicodeEntry {
+        glyph: "\u{f121}",
+        name: "nerd terminal",
+        keywords: "nerd font terminal shell",
+    },
+    UnicodeEntry {
+        glyph: "\u{f0c5}",
+        name: "nerd copy",
+        keywords: "nerd font copy files",
+    },
+    UnicodeEntry {
+        glyph: "\u{f1c0}",
+        name: "nerd database",
+        keywords: "nerd font database",
+    },
+    UnicodeEntry {
+        glyph: "\u{f0e7}",
+        name: "nerd bolt",
+        keywords: "nerd font flash fast",
+    },
+    UnicodeEntry {
+        glyph: "\u{f00c}",
+        name: "nerd check",
+        keywords: "nerd font ok",
+    },
+    UnicodeEntry {
+        glyph: "\u{f00d}",
+        name: "nerd times",
+        keywords: "nerd font close cancel",
+    },
+    UnicodeEntry {
+        glyph: "\u{f05a}",
+        name: "nerd info circle",
+        keywords: "nerd font info",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f680}",
+        name: "rocket",
+        keywords: "emoji launch deploy ship",
+    },
+    UnicodeEntry {
+        glyph: "\u{2728}",
+        name: "sparkles",
+        keywords: "emoji magic new clean",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f525}",
+        name: "fire",
+        keywords: "emoji hot",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f41b}",
+        name: "bug",
+        keywords: "emoji debug insect",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f4a1}",
+        name: "light bulb",
+        keywords: "emoji idea tip",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f4dd}",
+        name: "memo",
+        keywords: "emoji note write",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f4e6}",
+        name: "package",
+        keywords: "emoji box build",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f527}",
+        name: "wrench",
+        keywords: "emoji fix tool",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f6e0}",
+        name: "hammer and wrench",
+        keywords: "emoji tools",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f9ea}",
+        name: "test tube",
+        keywords: "emoji science test",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f4bb}",
+        name: "laptop",
+        keywords: "emoji computer code",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f30d}",
+        name: "globe europe africa",
+        keywords: "emoji world earth",
+    },
+    UnicodeEntry {
+        glyph: "\u{26a1}",
+        name: "high voltage",
+        keywords: "emoji bolt zap lightning",
+    },
+    UnicodeEntry {
+        glyph: "\u{2705}",
+        name: "check mark button",
+        keywords: "emoji ok done",
+    },
+    UnicodeEntry {
+        glyph: "\u{274c}",
+        name: "cross mark",
+        keywords: "emoji no fail error",
+    },
+    UnicodeEntry {
+        glyph: "\u{2b50}",
+        name: "star",
+        keywords: "emoji favorite",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f44d}",
+        name: "thumbs up",
+        keywords: "emoji like ok",
+    },
+    UnicodeEntry {
+        glyph: "\u{1f44b}",
+        name: "waving hand",
+        keywords: "emoji hello hi",
+    },
 ];
 
 /// Parse a hex codepoint entry such as `U+2713`, `u2713`, or `0x2713`.
@@ -110,9 +422,7 @@ pub fn parse_codepoint_entry(query: &str) -> Option<char> {
     if hex.is_empty() || hex.len() > 6 || (!prefixed && hex.len() < 2) {
         return None;
     }
-    u32::from_str_radix(hex, 16)
-        .ok()
-        .and_then(char::from_u32)
+    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
 }
 
 pub fn entry_matches(entry: &UnicodeEntry, needle: &str) -> bool {
@@ -122,7 +432,11 @@ pub fn entry_matches(entry: &UnicodeEntry, needle: &str) -> bool {
     entry.glyph == needle
         || entry.name.to_ascii_lowercase().contains(needle)
         || entry.keywords.to_ascii_lowercase().contains(needle)
-        || format!("u+{:04x}", entry.glyph.chars().next().unwrap_or('\0') as u32).contains(needle)
+        || format!(
+            "u+{:04x}",
+            entry.glyph.chars().next().unwrap_or('\0') as u32
+        )
+        .contains(needle)
 }
 
 /// Search the table by name, keyword, glyph or hex codepoint. A hex-query
@@ -195,7 +509,11 @@ mod tests {
         for entry in UNICODE_TABLE {
             assert!(!entry.glyph.is_empty());
             assert!(!entry.name.is_empty());
-            assert!(seen.insert(entry.glyph), "duplicate glyph {:?}", entry.glyph);
+            assert!(
+                seen.insert(entry.glyph),
+                "duplicate glyph {:?}",
+                entry.glyph
+            );
         }
     }
 }

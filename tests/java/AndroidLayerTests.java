@@ -37,6 +37,7 @@ public final class AndroidLayerTests {
         run("DocumentsProvider path safety", AndroidLayerTests::testDocumentsProviderPaths);
         run("DocumentsProvider symlink escape", AndroidLayerTests::testDocumentsProviderSymlinkEscape);
         run("IME UTF-16 surrogate deletion", AndroidLayerTests::testUtf16TrailingCodePoints);
+        run("hardware metaState normalization", AndroidLayerTests::testHardwareMetaState);
 
         System.out.println();
         System.out.println("Java tests: " + passed + " passed, " + failures.size() + " failed");
@@ -153,7 +154,43 @@ public final class AndroidLayerTests {
                 "2 UTF-16 chars must not split the surrogate pair");
     }
 
+
+    private static int normalizeHardwareMeta(int keyCode, int action, int metaState)
+            throws Exception {
+        Method method = DarkyActivity.class.getDeclaredMethod(
+                "normalizeHardwareMetaState", int.class, int.class, int.class);
+        method.setAccessible(true);
+        return (Integer) method.invoke(null, keyCode, action, metaState);
+    }
+
+    private static void testHardwareMetaState() throws Exception {
+        final int actionDown = 0;
+        final int actionUp = 1;
+        final int shiftMask = 0x1 | 0x40 | 0x80;
+        final int ctrlMask = 0x1000 | 0x2000 | 0x4000;
+        final int metaMask = 0x10000 | 0x20000 | 0x40000;
+
+        check(normalizeHardwareMeta(59, actionDown, 0) == shiftMask,
+                "Shift down must ensure shift bits even if metaState omitted them");
+        check(normalizeHardwareMeta(60, actionUp, shiftMask | 0x1000) == 0x1000,
+                "Shift up must clear every shift alias and keep Ctrl");
+        check(normalizeHardwareMeta(113, actionDown, 0) == ctrlMask,
+                "Ctrl down must set Ctrl aliases");
+        check(normalizeHardwareMeta(114, actionUp, ctrlMask | 0x1) == 0x1,
+                "Ctrl up must clear Ctrl and keep Shift");
+        check(normalizeHardwareMeta(117, actionDown, 0) == metaMask,
+                "Meta down must set Meta aliases");
+        check(normalizeHardwareMeta(118, actionUp, metaMask) == 0,
+                "Meta up must clear Meta aliases");
+        check(normalizeHardwareMeta(29, actionDown, 0x1 | 0x2 | 0x10000 | 0x8 | 0x800000)
+                        == (0x1 | 0x2 | 0x10000),
+                "non-modifier keys keep known modifier bits and drop unknown bits");
+        check(normalizeHardwareMeta(29, actionDown, -1) == 0x770f3,
+                "negative/all-bits metaState is masked to known modifier aliases");
+    }
+
     private static String repeat(String value, int count) {
+
         StringBuilder builder = new StringBuilder();
         for (int i = 0; i < count; i++) {
             builder.append(value);

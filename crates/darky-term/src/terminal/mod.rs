@@ -1,7 +1,6 @@
 //! Native terminal emulator: VT parser state, Kitty keyboard/graphics
 //! protocols, scrollback, SGR, cursor and screen modes.
 
-
 mod csi;
 mod dcs;
 mod keyboard;
@@ -18,11 +17,8 @@ fn next_color_generation() -> u64 {
 use csi::*;
 pub(crate) use osc::*;
 
-
 use crate::color::{Cell, Color, Pen, Rgb, TextScaleMeta, UnderlineStyle};
-use crate::grid::{
-    reflow_primary, Charset, Line, LineSize, SavedCursor, Screen, Scrollback,
-};
+use crate::grid::{reflow_primary, Charset, Line, LineSize, SavedCursor, Screen, Scrollback};
 use crate::kitty_graphics::KittyGraphics;
 use crate::parser::Parser;
 use crate::sixel::decode_sixel;
@@ -719,16 +715,13 @@ impl Terminal {
     /// Return a line from the combined scrollback + active screen. `row` is
     /// 0-based from the top of the visible viewport.
     pub fn view_line(&self, row: usize, offset: usize) -> Option<&Line> {
-        self.view_line_with_generation(row, offset).map(|(_, line)| line)
+        self.view_line_with_generation(row, offset)
+            .map(|(_, line)| line)
     }
 
     /// Like [`Self::view_line`], also returning the line's content generation
     /// so the renderer can reuse shaped text for unchanged rows.
-    pub fn view_line_with_generation(
-        &self,
-        row: usize,
-        offset: usize,
-    ) -> Option<(u64, &Line)> {
+    pub fn view_line_with_generation(&self, row: usize, offset: usize) -> Option<(u64, &Line)> {
         let line = if self.alt_active {
             self.alt.lines.get(row)?
         } else {
@@ -884,7 +877,11 @@ impl Terminal {
         self.base_bg = bg;
         self.base_cursor = cursor;
         self.light_theme = light;
-        let (fg, bg) = if self.reverse_video { (bg, fg) } else { (fg, bg) };
+        let (fg, bg) = if self.reverse_video {
+            (bg, fg)
+        } else {
+            (fg, bg)
+        };
         self.default_fg = fg;
         self.default_bg = bg;
         self.cursor_color = cursor;
@@ -1164,9 +1161,7 @@ impl Terminal {
             // A zero-width joiner joins the next base symbol into the cluster.
             return true;
         }
-        is_regional_indicator(ch)
-            && is_regional_indicator(cell.ch)
-            && cell.extra.is_none()
+        is_regional_indicator(ch) && is_regional_indicator(cell.ch) && cell.extra.is_none()
     }
 
     fn join_previous_cluster(&mut self, ch: char) -> bool {
@@ -1229,11 +1224,7 @@ impl Terminal {
                         spacer.width = 0;
                         *next = spacer;
                     }
-                } else if line
-                    .cells
-                    .get(x + 1)
-                    .is_some_and(Cell::is_spacer)
-                {
+                } else if line.cells.get(x + 1).is_some_and(Cell::is_spacer) {
                     line.cells[x + 1] = Cell::blank(&pen);
                 }
                 let next_x = x + new_width;
@@ -1598,7 +1589,11 @@ impl Terminal {
         } else {
             let raw = (y as i32 + dy).clamp(0, rows.saturating_sub(1) as i32) as usize;
             if dy < 0 {
-                if y >= top { raw.max(top) } else { 0 }
+                if y >= top {
+                    raw.max(top)
+                } else {
+                    0
+                }
             } else if y <= bottom {
                 raw.min(bottom)
             } else {
@@ -1701,16 +1696,11 @@ impl Terminal {
                         kept_protected = true;
                         continue;
                     }
-                    if line.cells[i].is_spacer()
-                        && i > 0
-                        && line.cells[i - 1].attrs.protected
-                    {
+                    if line.cells[i].is_spacer() && i > 0 && line.cells[i - 1].attrs.protected {
                         kept_protected = true;
                         continue;
                     }
-                    if line.cells[i].width == 2
-                        && i + 1 < len
-                        && line.cells[i + 1].attrs.protected
+                    if line.cells[i].width == 2 && i + 1 < len && line.cells[i + 1].attrs.protected
                     {
                         kept_protected = true;
                         continue;
@@ -1761,9 +1751,7 @@ impl Terminal {
                     self.erase_cells_selective(row, 0, cols, selective);
                 }
                 if self.alt_active {
-                    self.graphics
-                        .placements
-                        .retain(|p| !p.alt_screen);
+                    self.graphics.placements.retain(|p| !p.alt_screen);
                 } else {
                     self.graphics
                         .placements
@@ -2184,39 +2172,7 @@ impl Terminal {
             _ => {}
         }
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 }
-
-
-
-
 
 fn translate_charset(charset: Charset, ch: char) -> char {
     match charset {
@@ -2268,8 +2224,6 @@ fn line_is_blank(line: &Line) -> bool {
         .all(|c| c.ch == ' ' && c.extra.is_none() && c.bg == Color::Default)
 }
 
-
-
 /// XTGETTCAP answers for capabilities Darky really implements. `Some(None)`
 /// is a true boolean capability, `Some(Some(value))` a string/number one.
 /// Capability names are case-sensitive terminfo names.
@@ -2300,10 +2254,7 @@ fn normalize_wide(line: &mut Line, pen: &Pen) {
             2 => i + 1 >= len || !line.cells[i + 1].is_spacer(),
             // Kitty OSC 66 covered cells also use width 0, but they carry
             // scale metadata and are owned by their origin cell.
-            0 => {
-                line.cells[i].scale_meta.is_none()
-                    && (i == 0 || line.cells[i - 1].width != 2)
-            }
+            0 => line.cells[i].scale_meta.is_none() && (i == 0 || line.cells[i - 1].width != 2),
             _ => false,
         };
         if orphan {
@@ -2461,20 +2412,6 @@ fn scroll_region_down(
         blank_line_segment(line, left, right, pen);
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 fn default_palette() -> [Rgb; 256] {
     let mut pal = [[0u8; 3]; 256];

@@ -38,9 +38,7 @@ impl Terminal {
         let rest = parts.next().unwrap_or("");
         // Titles are echoed back to the PTY by title-reporting queries, so they
         // must never carry control bytes (OSC terminators, CR/LF, etc.).
-        let clean_title = |s: &str| -> String {
-            s.chars().filter(|c| !c.is_control()).collect()
-        };
+        let clean_title = |s: &str| -> String { s.chars().filter(|c| !c.is_control()).collect() };
         match code {
             "0" => {
                 let title = clean_title(rest);
@@ -327,7 +325,10 @@ impl Terminal {
                 _ => {}
             }
         }
-        let text: String = payload.chars().filter(|c| *c == '\t' || !c.is_control()).collect();
+        let text: String = payload
+            .chars()
+            .filter(|c| *c == '\t' || !c.is_control())
+            .collect();
         if text.is_empty() {
             return;
         }
@@ -356,7 +357,10 @@ impl Terminal {
                 self.do_wrap();
             }
         }
-        let x = self.active_screen().cursor_x.clamp(left_m, right_m.saturating_sub(1));
+        let x = self
+            .active_screen()
+            .cursor_x
+            .clamp(left_m, right_m.saturating_sub(1));
         let span_cols = natural_span.min(right_m.saturating_sub(x).max(1));
         let y = self.active_screen().cursor_y;
         let overflow = (y + span_rows).saturating_sub(self.rows);
@@ -452,11 +456,8 @@ impl Terminal {
             };
             match key {
                 "i" => {
-                    let clean: String = value
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(64)
-                        .collect();
+                    let clean: String =
+                        value.chars().filter(|c| !c.is_control()).take(64).collect();
                     if !clean.is_empty() {
                         id = Some(clean);
                     }
@@ -642,8 +643,8 @@ impl Terminal {
                 if !payload_started {
                     if let Some((key, value)) = field.split_once('=') {
                         match key {
-                            "type" | "mime" | "m" | "id" | "len" | "size" | "f"
-                            | "final" | "last" | "done" | "end" | "loc" | "pw" | "name" => {
+                            "type" | "mime" | "m" | "id" | "len" | "size" | "f" | "final"
+                            | "last" | "done" | "end" | "loc" | "pw" | "name" => {
                                 pairs.push((key, value));
                                 continue;
                             }
@@ -713,11 +714,7 @@ impl Terminal {
                 }
                 let bytes = decoded.unwrap_or_default();
                 let had_payload = !payload.is_empty() || !bytes.is_empty();
-                self.mime_write = Some((
-                    explicit_mime.unwrap_or_default(),
-                    bytes,
-                    total,
-                ));
+                self.mime_write = Some((explicit_mime.unwrap_or_default(), bytes, total));
                 let complete = last
                     || self
                         .mime_write
@@ -752,11 +749,8 @@ impl Terminal {
                     }
                 }
                 if self.mime_write.is_none() {
-                    self.mime_write = Some((
-                        incoming_mime.clone().unwrap_or_default(),
-                        Vec::new(),
-                        total,
-                    ));
+                    self.mime_write =
+                        Some((incoming_mime.clone().unwrap_or_default(), Vec::new(), total));
                 } else if let Some((current_mime, _, len)) = &mut self.mime_write {
                     if current_mime.is_empty() {
                         if let Some(incoming) = &incoming_mime {
@@ -805,7 +799,10 @@ impl Terminal {
                             }
                             let mime = sanitize_osc5522_mime(token);
                             self.mime_clipboard_requests
-                                .push(MimeClipboardRequest::Read { mime, id: id.clone() });
+                                .push(MimeClipboardRequest::Read {
+                                    mime,
+                                    id: id.clone(),
+                                });
                         }
                     }
                 }
@@ -1095,15 +1092,11 @@ pub(crate) fn format_rgb_osc(rgb: Rgb) -> String {
     )
 }
 
-
 /// Parse an OSC 7 working-directory URI. RFC 8089 style
 /// `file://host/abs/path` is accepted, query/fragment components are dropped,
 /// and only absolute, valid UTF-8 paths survive strict percent-decoding.
 pub(crate) fn parse_osc7(rest: &str) -> Option<String> {
-    let raw = rest
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("");
+    let raw = rest.split(['?', '#']).next().unwrap_or("");
     if raw.len() < 7 || !raw.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
         return None;
     }

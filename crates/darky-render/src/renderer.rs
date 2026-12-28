@@ -3,9 +3,7 @@
 //! corners. Terminal text is drawn from a GPU glyph atlas, never a browser.
 
 use crate::scene::{FontFamily, Quad, Scene, ShapeTag, TextItem};
-use crate::shaders::{
-    BACKGROUND_WGSL, COMPOSITE_WGSL, IMAGE_WGSL, KAWASE_WGSL, QUAD_WGSL,
-};
+use crate::shaders::{BACKGROUND_WGSL, COMPOSITE_WGSL, IMAGE_WGSL, KAWASE_WGSL, QUAD_WGSL};
 use darky_term::Image;
 use glyphon::{
     cosmic_text::Hinting, Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, PrepareError,
@@ -374,8 +372,7 @@ fn spawn_system_font_loader(
             if let Some(wake) = on_ready {
                 wake();
             }
-        })
-    {
+        }) {
         Ok(_) => Some(rx),
         Err(err) => {
             eprintln!("darky: could not start system font loader: {err}");
@@ -448,7 +445,6 @@ impl ShapedHasher {
     fn write_u32(&mut self, value: u32) {
         self.write_bytes(&value.to_le_bytes());
     }
-
 
     #[inline]
     fn write_usize(&mut self, value: usize) {
@@ -1273,8 +1269,7 @@ impl Renderer {
                     if loaded == 0 {
                         return false;
                     }
-                    self.font_system =
-                        crate::fonts::android_font_system_with_cached_extra();
+                    self.font_system = crate::fonts::android_font_system_with_cached_extra();
                     self.ui_family = pick_installed_ui_font(&self.font_system);
                     self.installed_cache.clear();
                     self.shaped.clear();
@@ -1439,9 +1434,9 @@ impl Renderer {
             pass.draw(0..6, 0..ui_quad_count);
         }
         if ui_ready {
-            if let Err(err) =
-                self.ui_text_renderer
-                    .render(&self.atlas, &self.viewport, &mut pass)
+            if let Err(err) = self
+                .ui_text_renderer
+                .render(&self.atlas, &self.viewport, &mut pass)
             {
                 eprintln!("darky: ui text render failed: {err:?}");
             }
@@ -1612,10 +1607,7 @@ impl Renderer {
             return;
         }
         if let Some(chain) = &self.blur_chain {
-            if chain.width == width
-                && chain.height == height
-                && chain.levels.len() == max_levels
-            {
+            if chain.width == width && chain.height == height && chain.levels.len() == max_levels {
                 return;
             }
         }
@@ -2096,9 +2088,15 @@ impl Renderer {
             label: Some("darky frame"),
         });
 
-        let active_blur_levels =
-            blur_levels.min(self.blur_chain.as_ref().map_or(0, |chain| chain.levels.len()));
-        let blur_generation = self.background.as_ref().map(|background| background.generation);
+        let active_blur_levels = blur_levels.min(
+            self.blur_chain
+                .as_ref()
+                .map_or(0, |chain| chain.levels.len()),
+        );
+        let blur_generation = self
+            .background
+            .as_ref()
+            .map(|background| background.generation);
         let blur_cache_key = blur_generation.map(|generation| (generation, active_blur_levels));
         let needs_blur = active_blur_levels > 0
             && self
@@ -2173,7 +2171,9 @@ impl Renderer {
                 .and_then(|chain| chain.levels.first())
                 .map(|level| &level.bind_group)
         } else {
-            self.background.as_ref().map(|background| &background.bind_group)
+            self.background
+                .as_ref()
+                .map(|background| &background.bind_group)
         };
 
         if direct_target {
@@ -2279,10 +2279,7 @@ fn choose_alpha_mode(modes: &[CompositeAlphaMode]) -> CompositeAlphaMode {
         if modes.contains(&CompositeAlphaMode::Opaque) {
             return CompositeAlphaMode::Opaque;
         }
-        return modes
-            .first()
-            .copied()
-            .unwrap_or(CompositeAlphaMode::Opaque);
+        return modes.first().copied().unwrap_or(CompositeAlphaMode::Opaque);
     }
     if modes.contains(&CompositeAlphaMode::PreMultiplied) {
         CompositeAlphaMode::PreMultiplied
@@ -2419,7 +2416,10 @@ mod tests {
             assert!(quad_instance(quad).is_none(), "width {bad} must be skipped");
             quad.w = 4.0;
             quad.h = bad;
-            assert!(quad_instance(quad).is_none(), "height {bad} must be skipped");
+            assert!(
+                quad_instance(quad).is_none(),
+                "height {bad} must be skipped"
+            );
         }
     }
 
@@ -2427,8 +2427,10 @@ mod tests {
     fn procedural_quad_passes_kind_and_pattern() {
         use crate::procedural::ProceduralKind;
         assert_eq!(std::mem::size_of::<QuadInstance>(), 96);
-        let quad = Quad::rect(0.0, 0.0, 8.0, 16.0, [1.0; 4])
-            .procedural(ProceduralKind::BoxDrawing, [0x055 as f32, 1.5, 0x253C as f32, 0.0]);
+        let quad = Quad::rect(0.0, 0.0, 8.0, 16.0, [1.0; 4]).procedural(
+            ProceduralKind::BoxDrawing,
+            [0x055 as f32, 1.5, 0x253C as f32, 0.0],
+        );
         let instance = quad_instance(quad).expect("visible quad");
         assert_eq!(instance.params[3], 1.0);
         assert_eq!(instance.pattern, [0x055 as f32, 1.5, 0x253C as f32, 0.0]);

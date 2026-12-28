@@ -9,10 +9,7 @@ pub(crate) fn pager_output_guest_path() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    format!(
-        "/tmp/darky-output-{}-{nanos}-{seq}.txt",
-        std::process::id()
-    )
+    format!("/tmp/darky-output-{}-{nanos}-{seq}.txt", std::process::id())
 }
 
 /// Build the throwaway profile that runs a pager directly in the new pane.
@@ -177,9 +174,9 @@ impl App {
                     }
                     #[cfg(not(target_os = "android"))]
                     {
-                        let _ = self.pty.resize(
-                            pty_id, desired.0, desired.1, desired.2, desired.3,
-                        );
+                        let _ = self
+                            .pty
+                            .resize(pty_id, desired.0, desired.1, desired.2, desired.3);
                         tab.pty_size = desired;
                     }
                 }
@@ -194,6 +191,19 @@ impl App {
             self.selection_handle_drag = None;
             if self.search_open {
                 self.recompute_search();
+            }
+            if self.hints_open {
+                let matches = self
+                    .tabs
+                    .get(self.active)
+                    .map(|tab| hints::scan_viewport(&tab.terminal))
+                    .unwrap_or_default();
+                self.hint_matches = matches;
+                self.hint_picked = None;
+                if self.hint_matches.is_empty() {
+                    self.hints_open = false;
+                    self.hint_filter.clear();
+                }
             }
         }
         active_geom
@@ -492,9 +502,10 @@ impl App {
                 }
             }
             "monitor_silence" => {
-                let next = self.tabs.get(self.active).and_then(|tab| {
-                    next_silence_monitor(tab.monitor_silence_secs)
-                });
+                let next = self
+                    .tabs
+                    .get(self.active)
+                    .and_then(|tab| next_silence_monitor(tab.monitor_silence_secs));
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.monitor_silence_secs = next;
                     tab.silence_notified = false;
@@ -578,13 +589,7 @@ impl App {
                 false,
                 Some(profile),
             )?,
-            None => self.add_tab_at(
-                cwd_opt.as_deref(),
-                cols.max(2),
-                rows.max(2),
-                group,
-                false,
-            )?,
+            None => self.add_tab_at(cwd_opt.as_deref(), cols.max(2), rows.max(2), group, false)?,
         };
         let new_id = self.tabs[new_index].id;
         let replacement = SplitNode::Split {
@@ -688,15 +693,15 @@ impl App {
         if term.alt_active() {
             return;
         }
-        let top_abs = term.scrolled_lines.saturating_sub(term.scroll_offset as u64);
+        let top_abs = term
+            .scrolled_lines
+            .saturating_sub(term.scroll_offset as u64);
         let max_forward = if term.scroll_offset == 0 {
             term.scrolled_lines
         } else {
             u64::MAX
         };
-        let Some(target) =
-            error_jump_target(term.shell_marks(), top_abs, max_forward, dir)
-        else {
+        let Some(target) = error_jump_target(term.shell_marks(), top_abs, max_forward, dir) else {
             self.show_toast(messages(self.lang).no_error_mark, true);
             return;
         };
@@ -766,8 +771,8 @@ impl App {
         tab.selection = Some(Selection {
             anchor: (start as usize, 0),
             head: (end.saturating_sub(1) as usize, max_col),
-                mode: SelectionMode::Linear,
-            });
+            mode: SelectionMode::Linear,
+        });
         let _ = col;
         self.request_redraw();
         true
@@ -846,6 +851,54 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_refreshes_open_hints_and_clears_stale_pick() {
+        let mut app = App::new_for_test();
+        let mut tab = crate::test_tab(1, 1);
+        tab.terminal = Terminal::new(20, 10, 100);
+        let urls: String = (1..=12)
+            .map(|i| format!("https://e.co/{i}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        tab.terminal.feed(urls.as_bytes());
+        app.tabs.push(tab);
+        app.active = 0;
+        app.open_hints();
+        assert!(app.hints_open);
+        assert_eq!(app.hint_matches.len(), 10);
+        app.hint_filter = "a".to_string();
+        app.hint_picked = Some(0);
+
+        let layout = crate::Layout {
+            scale: 1.0,
+            width: 160.0,
+            height: 320.0,
+            insets: Insets::default(),
+            topbar_h: 40.0,
+            titlebar_h: 20.0,
+            toolbar_h: 20.0,
+            settings_overlay: false,
+            panel: None,
+            term: Rect::new(0.0, 40.0, 160.0, 280.0),
+            font_px: 14.0,
+            pad: 0.0,
+            cell_w: 8.0,
+            cell_h: 8.0,
+            rtl: false,
+            corner_radius: 0.0,
+            bg_alpha: 1.0,
+            mobile: false,
+        };
+        app.resize_panes(
+            &[(app.tabs[0].id, Rect::new(0.0, 0.0, 160.0, 280.0))],
+            &layout,
+        );
+        assert_eq!(app.tabs[0].terminal.rows, 35);
+        assert_eq!(app.hint_filter, "a");
+        assert!(app.hint_picked.is_none());
+        assert_eq!(app.hint_matches.len(), 12);
+    }
 
     #[test]
     fn pager_profile_uses_unique_file_and_fallback_shell() {

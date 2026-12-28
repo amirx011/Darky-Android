@@ -23,7 +23,6 @@ mod app {
     pub(crate) mod helpers;
     mod input;
     pub(crate) mod input_mapping;
-    pub(crate) mod keybar;
     pub(crate) mod layout;
     mod overlays;
     mod pty;
@@ -41,7 +40,6 @@ mod app {
 pub(crate) use app::export::*;
 pub(crate) use app::helpers::*;
 pub(crate) use app::input_mapping::*;
-pub(crate) use app::keybar::*;
 pub(crate) use app::layout::*;
 pub(crate) use app::search::*;
 pub(crate) use app::selection::*;
@@ -74,29 +72,26 @@ use darky_core::config as app_config;
 use darky_core::profiles::{load_profiles, BellMode, Profile};
 use darky_core::pty::{PtyEvent, PtyManager};
 use darky_core::snippets;
-use darky_render::theme::{
-    is_valid_mode, next_osc52_read_policy, resolve_theme, COLOR_THEMES,
-};
+use darky_render::theme::{is_valid_mode, next_osc52_read_policy, resolve_theme, COLOR_THEMES};
 use darky_render::{configure_surface, hex_to_rgb, presets, Config, PresetFile, Renderer, Scene};
 use darky_term::terminal::{
-    KITTY_KB_ALL_KEYS, KITTY_KB_REPORT_EVENTS, KITTY_KEY_BACKSPACE,
-    KITTY_KEY_CAPS_LOCK, KITTY_KEY_DELETE, KITTY_KEY_DOWN, KITTY_KEY_END, KITTY_KEY_ENTER,
-    KITTY_KEY_ESCAPE, KITTY_KEY_F1, KITTY_KEY_HOME, KITTY_KEY_INSERT,
-    KITTY_KEY_ISO_LEVEL5_SHIFT, KITTY_KEY_LEFT, KITTY_KEY_LEFT_ALT, KITTY_KEY_LEFT_CONTROL,
-    KITTY_KEY_LEFT_HYPER, KITTY_KEY_LEFT_META, KITTY_KEY_LEFT_SHIFT, KITTY_KEY_LEFT_SUPER,
-    KITTY_KEY_MENU, KITTY_KEY_MEDIA_FAST_FORWARD, KITTY_KEY_MEDIA_PAUSE, KITTY_KEY_MEDIA_PLAY,
-    KITTY_KEY_MEDIA_PLAY_PAUSE, KITTY_KEY_MEDIA_RECORD,
-    KITTY_KEY_MEDIA_REWIND, KITTY_KEY_MEDIA_STOP, KITTY_KEY_MEDIA_TRACK_NEXT,
-    KITTY_KEY_MEDIA_TRACK_PREVIOUS, KITTY_KEY_NUM_LOCK, KITTY_KEY_PAGE_DOWN, KITTY_KEY_PAGE_UP,
-    KITTY_KEY_PAUSE, KITTY_KEY_PRINT_SCREEN, KITTY_KEY_RIGHT, KITTY_KEY_RIGHT_ALT,
-    KITTY_KEY_RIGHT_CONTROL, KITTY_KEY_RIGHT_HYPER, KITTY_KEY_RIGHT_META, KITTY_KEY_RIGHT_SHIFT,
-    KITTY_KEY_RIGHT_SUPER, KITTY_KEY_SCROLL_LOCK, KITTY_KEY_TAB, KITTY_KEY_UP, KITTY_MOD_ALT,
-    KITTY_MOD_CTRL, KITTY_MOD_SHIFT, KITTY_MOD_SUPER,
+    KITTY_KB_ALL_KEYS, KITTY_KB_REPORT_EVENTS, KITTY_KEY_BACKSPACE, KITTY_KEY_CAPS_LOCK,
+    KITTY_KEY_DELETE, KITTY_KEY_DOWN, KITTY_KEY_END, KITTY_KEY_ENTER, KITTY_KEY_ESCAPE,
+    KITTY_KEY_F1, KITTY_KEY_HOME, KITTY_KEY_INSERT, KITTY_KEY_ISO_LEVEL5_SHIFT, KITTY_KEY_LEFT,
+    KITTY_KEY_LEFT_ALT, KITTY_KEY_LEFT_CONTROL, KITTY_KEY_LEFT_HYPER, KITTY_KEY_LEFT_META,
+    KITTY_KEY_LEFT_SHIFT, KITTY_KEY_LEFT_SUPER, KITTY_KEY_MEDIA_FAST_FORWARD,
+    KITTY_KEY_MEDIA_PAUSE, KITTY_KEY_MEDIA_PLAY, KITTY_KEY_MEDIA_PLAY_PAUSE,
+    KITTY_KEY_MEDIA_RECORD, KITTY_KEY_MEDIA_REWIND, KITTY_KEY_MEDIA_STOP,
+    KITTY_KEY_MEDIA_TRACK_NEXT, KITTY_KEY_MEDIA_TRACK_PREVIOUS, KITTY_KEY_MENU, KITTY_KEY_NUM_LOCK,
+    KITTY_KEY_PAGE_DOWN, KITTY_KEY_PAGE_UP, KITTY_KEY_PAUSE, KITTY_KEY_PRINT_SCREEN,
+    KITTY_KEY_RIGHT, KITTY_KEY_RIGHT_ALT, KITTY_KEY_RIGHT_CONTROL, KITTY_KEY_RIGHT_HYPER,
+    KITTY_KEY_RIGHT_META, KITTY_KEY_RIGHT_SHIFT, KITTY_KEY_RIGHT_SUPER, KITTY_KEY_SCROLL_LOCK,
+    KITTY_KEY_TAB, KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT, KITTY_MOD_SUPER,
 };
 use darky_term::{
-    ClipboardRequest, CursorShape, Image, KeyEventType, KeyInput, Line,
-    MimeClipboardRequest, MouseEncoding, MouseMode, NotificationAction, NotificationEvent,
-    NotificationOccasion, PointerShape, Rgb, ShellMark, Terminal, WindowOp,
+    ClipboardRequest, CursorShape, Image, KeyEventType, KeyInput, Line, MimeClipboardRequest,
+    MouseEncoding, MouseMode, NotificationAction, NotificationEvent, NotificationOccasion,
+    PointerShape, Rgb, ShellMark, Terminal, WindowOp,
 };
 use i18n::{detect_lang, fmt_arg, fmt_args, fmt_num, messages, Lang};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -106,10 +101,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
     compute_layout, FrameBuilder, FrameOverlays, GridGeom, HintBadge, HintsOverlay, HitAction,
-    HitBox, Insets, Layout, ListOverlay, ListOverlayItem, MeasureCache, MobileKey, PaletteOverlay,
-    PaneView, Rect, SearchMatch, SearchOverlay, SelectionHandle, SelectionOverlay, SliderKind,
-    ZmodemConfirmOverlay,
-    SplitHandleUi, UiState,
+    HitBox, Insets, Layout, ListOverlay, ListOverlayItem, MeasureCache, PaletteOverlay, PaneView,
+    Rect, SearchMatch, SearchOverlay, SelectionHandle, SelectionOverlay, SliderKind, SplitHandleUi,
+    UiState, ZmodemConfirmOverlay,
 };
 use winit::application::ApplicationHandler;
 #[cfg(not(target_os = "android"))]
@@ -230,9 +224,6 @@ const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(150);
 #[cfg(target_os = "android")]
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
 
-
-
-
 struct Tab {
     id: usize,
     /// Tab strip group this pane belongs to (split panes share a group).
@@ -265,6 +256,9 @@ struct Tab {
     seen_shell_marks: usize,
     /// Held-back PTY tail that may begin a split ZModem marker.
     zmodem_tail: Vec<u8>,
+    /// Ignore late ZModem initiation headers until this instant after a
+    /// cancelled or failed transfer so a stale remote side cannot re-prompt.
+    zmodem_suppress_until: Option<Instant>,
 }
 
 #[cfg(test)]
@@ -309,13 +303,9 @@ pub(crate) fn test_tab(id: usize, group: usize) -> Tab {
         flow_paused: false,
         seen_shell_marks: 0,
         zmodem_tail: Vec::new(),
+        zmodem_suppress_until: None,
     }
 }
-
-
-
-
-
 
 #[derive(Clone, Copy)]
 struct PaletteCmd {
@@ -341,19 +331,6 @@ struct BackgroundImage {
     height: u32,
     pixels: Option<Vec<u8>>,
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 struct App {
     proxy: EventLoopProxy,
@@ -467,10 +444,6 @@ struct App {
     touches: Vec<TouchContact>,
     /// Active two-finger pinch-to-zoom state.
     pinch: Option<PinchState>,
-    /// Editable mobile keybar layout loaded from keybar.properties.
-    keybar: KeybarLayout,
-    /// Hold-to-repeat key and the instant its next repeat fires.
-    keybar_repeat: Option<(MobileKey, Instant)>,
     background: Option<BackgroundImage>,
     /// Last `backgroundImage` path we attempted to load (empty means none),
     /// so `apply_config` does not re-read the PNG on every slider tick.
@@ -491,9 +464,10 @@ struct App {
     list_query: String,
     list_selected: usize,
     list_entries: Vec<ListEntry>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     last_ctrl_tap: Option<Instant>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     last_alt_tap: Option<Instant>,
-    last_shift_tap: Option<Instant>,
     /// Active ZModem relay, if any.
     zmodem: Option<zmodem::ZmodemBridge>,
     /// A ZModem transfer waiting for explicit user confirmation.
@@ -554,10 +528,6 @@ struct TouchGesture {
     panel: bool,
     /// Drag started inside an open dropdown menu, so it scrolls the menu rows.
     dropdown: bool,
-    /// Touch started inside the mobile keybar.
-    keybar: bool,
-    /// A horizontal keybar swipe already changed the page.
-    keybar_swiped: bool,
     /// Fractional pixels accumulated while drag-scrolling an overlay.
     scroll_accum: f32,
 }
@@ -615,14 +585,6 @@ impl DropState {
     }
 }
 
-
-
-
-
-
-
-
-
 pub(crate) fn decode_background_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let (width, height, pixels) = decode_png_rgba(bytes)?;
     if width == 0
@@ -635,7 +597,6 @@ pub(crate) fn decode_background_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)>
     }
     Some((width, height, pixels))
 }
-
 
 pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
@@ -664,8 +625,6 @@ pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((info.width, info.height, rgba))
 }
 
-
-
 impl App {
     fn new(proxy: EventLoopProxy) -> Self {
         let presets = presets();
@@ -677,7 +636,6 @@ impl App {
         let system_light = appearance::detect_system_light();
         let appearance = appearance::SystemAppearance::start(Duration::from_millis(1500));
         let lang = detect_lang();
-        let keybar = load_keybar_layout();
         let window_icon_sources = icons::WindowIconSources::load();
         let mut logos = Vec::new();
         if let Some(img) = logo_image(
@@ -701,7 +659,6 @@ impl App {
             system_light,
             appearance,
             lang,
-            keybar,
             window_icon_sources,
             window_icon_palette,
             logos,
@@ -717,7 +674,6 @@ impl App {
         system_light: Option<bool>,
         appearance: appearance::SystemAppearance,
         lang: Lang,
-        keybar: KeybarLayout,
         window_icon_sources: icons::WindowIconSources,
         window_icon_palette: Option<([u8; 3], [u8; 3])>,
         logos: Vec<Image>,
@@ -830,8 +786,6 @@ impl App {
             touch: None,
             touches: Vec::new(),
             pinch: None,
-            keybar,
-            keybar_repeat: None,
             background: None,
             background_path: String::new(),
             background_generation: 0,
@@ -851,7 +805,6 @@ impl App {
             list_entries: Vec::new(),
             last_ctrl_tap: None,
             last_alt_tap: None,
-            last_shift_tap: None,
             zmodem: None,
             pending_zmodem: None,
             zmodem_pick: None,
@@ -863,9 +816,8 @@ impl App {
     pub(crate) fn new_for_test() -> Self {
         let presets = presets();
         let config = Config::defaults(&presets);
-        let window_icon_palette =
-            resolve_theme(&presets, &config.theme, &config.mode, Some(false))
-                .map(|theme| (theme_rgb(&theme.foreground), theme_rgb(&theme.background)));
+        let window_icon_palette = resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+            .map(|theme| (theme_rgb(&theme.foreground), theme_rgb(&theme.background)));
         Self::assemble(
             test_event_proxy(),
             presets,
@@ -873,88 +825,12 @@ impl App {
             Some(false),
             appearance::SystemAppearance::inert(),
             Lang::En,
-            KeybarLayout::default_layout(),
             icons::WindowIconSources::default(),
             window_icon_palette,
             Vec::new(),
             Vec::new(),
         )
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     const PALETTE_COMMANDS: [PaletteCmd; 49] = [
         PaletteCmd {
@@ -1154,113 +1030,7 @@ impl App {
             label: "Unicode / emoji picker",
         },
     ];
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipboardReadSource {
@@ -1268,21 +1038,6 @@ enum ClipboardReadSource {
     Primary,
     Cut(usize),
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 impl ExportStyle {
     fn for_cell(term: &Terminal, cell: &darky_term::Cell) -> Self {
@@ -1396,30 +1151,6 @@ impl ExportStyle {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 #[cfg(not(target_os = "android"))]
 pub(crate) fn wake_event_loop() {}
 
@@ -1427,8 +1158,6 @@ pub(crate) fn wake_event_loop() {}
 pub(crate) fn wake_event_loop() {
     crate::android::wake_event_loop();
 }
-
-
 
 /// URL schemes allowed for helper/Android `ACTION_VIEW` intents. Content
 /// URIs are never opened here: they can grant external apps access to private
@@ -1439,9 +1168,7 @@ pub(crate) fn url_allowed(url: &str) -> bool {
         return false;
     }
     let lower = url.to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
 }
 
 /// Stricter allowlist for links originating from terminal output (OSC 8,
@@ -1451,9 +1178,7 @@ pub(crate) fn terminal_url_allowed(url: &str) -> bool {
         return false;
     }
     let lower = url.to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
 }
 
 fn open_terminal_url(url: &str) {
@@ -1546,8 +1271,7 @@ mod tests {
 
     #[test]
     fn url_allowlists_reject_content_and_non_terminal_schemes() {
-        let documents =
-            "content://dev.darky.darky.documents/document/root%2F.ssh%2Fid_ed25519";
+        let documents = "content://dev.darky.darky.documents/document/root%2F.ssh%2Fid_ed25519";
         assert!(!url_allowed(documents));
         assert!(!terminal_url_allowed(documents));
         assert!(!url_allowed(
@@ -1573,20 +1297,22 @@ mod tests {
         assert!(manifest.contains("android:usesCleartextTraffic=\"false\""));
         assert!(!manifest.contains("android:usesCleartextTraffic=\"true\""));
 
-        let notifications = include_str!(
-            "../../../packaging/android/src/dev/darky/darky/DarkyNotifications.java"
-        );
+        let notifications =
+            include_str!("../../../packaging/android/src/dev/darky/darky/DarkyNotifications.java");
         assert!(notifications.contains("SecureRandom"));
         assert!(notifications.contains("new byte[16]"));
         assert!(notifications.contains("EXTRA_INTERNAL_NONCE"));
+        assert!(notifications.contains("ensureInternalNonce"));
+        assert!(notifications.contains("cancelSession"));
         assert!(notifications.contains("ACTION_EXIT"));
         assert!(notifications.contains("ACTION_NOTIFICATION_CLICK"));
 
-        let activity = include_str!(
-            "../../../packaging/android/src/dev/darky/darky/DarkyActivity.java"
-        );
+        let activity =
+            include_str!("../../../packaging/android/src/dev/darky/darky/DarkyActivity.java");
         assert!(activity.contains("hasValidInternalNonce(intent)"));
         assert!(activity.matches("hasValidInternalNonce(intent)").count() >= 4);
+        assert!(activity.contains("requestExitSession"));
+        assert!(activity.contains("scheduleProcessKillAfterTeardown"));
         assert!(activity.contains("cleaned.startsWith(\".\") || cleaned.startsWith(\"-\")"));
     }
 
@@ -1841,7 +1567,13 @@ mod tests {
         // absent tab must not flip any axis.
         let mut axes_before = Vec::new();
         fn collect_axes(node: &SplitNode, out: &mut Vec<SplitAxis>) {
-            if let SplitNode::Split { axis, first, second, .. } = node {
+            if let SplitNode::Split {
+                axis,
+                first,
+                second,
+                ..
+            } = node
+            {
                 out.push(*axis);
                 collect_axes(first, out);
                 collect_axes(second, out);
@@ -1859,10 +1591,9 @@ mod tests {
             _ => panic!("expected split"),
         }
         let pruned = tree.remove_tab(99).expect("tree survives missing tab");
-        assert!(pruned.contains(1)
-            && pruned.contains(2)
-            && pruned.contains(3)
-            && pruned.contains(4));
+        assert!(
+            pruned.contains(1) && pruned.contains(2) && pruned.contains(3) && pruned.contains(4)
+        );
 
         // Malformed snapshots are rejected cleanly.
         for bad in [
@@ -1960,8 +1691,8 @@ mod tests {
         let full = Some(Selection {
             anchor: (0, 0),
             head: (5, 9),
-                mode: SelectionMode::Linear,
-            });
+            mode: SelectionMode::Linear,
+        });
         // Even scrolled away from the start, the full buffer text is copied.
         term.scroll_offset = 2;
         assert_eq!(
@@ -1979,8 +1710,8 @@ mod tests {
                 Some(Selection {
                     anchor: (0, 0),
                     head: (0, 4),
-                mode: SelectionMode::Linear,
-            })
+                    mode: SelectionMode::Linear,
+                })
             ),
             None
         );
@@ -1990,8 +1721,8 @@ mod tests {
                 Some(Selection {
                     anchor: (5, 0),
                     head: (5, 4),
-                mode: SelectionMode::Linear,
-            })
+                    mode: SelectionMode::Linear,
+                })
             ),
             None
         );
@@ -2083,8 +1814,8 @@ mod tests {
         let mut term = Terminal::new(20, 3, 100);
         term.feed("中文 test".as_bytes());
         for col in [0, 1, 2] {
-            let word = word_selection_at_with(&term, 0, col, "")
-                .expect("word selection on wide text");
+            let word =
+                word_selection_at_with(&term, 0, col, "").expect("word selection on wide text");
             assert_eq!(word.anchor, (0, 0));
             assert_eq!(word.head, (0, 3));
             assert_eq!(
@@ -2099,8 +1830,8 @@ mod tests {
         let word = Selection {
             anchor: (5, 4),
             head: (5, 9),
-                mode: SelectionMode::Linear,
-            };
+            mode: SelectionMode::Linear,
+        };
         // A small drag inside the word keeps the whole word selected.
         assert_eq!(
             touch_selection_update(Some(word), Some(word.anchor), (5, 7)),
@@ -2221,14 +1952,8 @@ mod tests {
             clipboard_write_destinations("cp03"),
             (true, true, vec![0, 3])
         );
-        assert_eq!(
-            clipboard_write_destinations(""),
-            (true, false, Vec::new())
-        );
-        assert_eq!(
-            clipboard_write_destinations("s7"),
-            (false, true, vec![7])
-        );
+        assert_eq!(clipboard_write_destinations(""), (true, false, Vec::new()));
+        assert_eq!(clipboard_write_destinations("s7"), (false, true, vec![7]));
         assert_eq!(clipboard_read_source("p"), ClipboardReadSource::Primary);
         assert_eq!(clipboard_read_source("s"), ClipboardReadSource::Primary);
         assert_eq!(clipboard_read_source("c"), ClipboardReadSource::System);
@@ -2479,12 +2204,7 @@ mod tests {
     #[test]
     fn silence_monitor_fires_once_after_deadline() {
         let now = Instant::now();
-        assert!(!silence_due(
-            now - Duration::from_secs(10),
-            30,
-            false,
-            now
-        ));
+        assert!(!silence_due(now - Duration::from_secs(10), 30, false, now));
         let last = now - Duration::from_secs(30);
         assert!(silence_due(last, 30, false, now));
         // Once notified it never fires again until output resets the flag.
@@ -2512,10 +2232,7 @@ mod tests {
         assert!(!activity_alert_due(1, 0, false, false));
         assert!(!activity_alert_due(1, 0, true, true));
 
-        let marks = vec![
-            test_mark('D', 3, Some(1)),
-            test_mark('D', 7, Some(127)),
-        ];
+        let marks = vec![test_mark('D', 3, Some(1)), test_mark('D', 7, Some(127))];
         assert_eq!(new_finish_mark(&marks, 0), Some(Some(127)));
         assert_eq!(new_finish_mark(&marks, 1), Some(Some(127)));
         assert_eq!(new_finish_mark(&marks, 2), None);
@@ -2556,7 +2273,10 @@ mod tests {
             "hints",
             "monitor_silence",
         ] {
-            assert!(ids.contains(&expected), "missing palette command {expected}");
+            assert!(
+                ids.contains(&expected),
+                "missing palette command {expected}"
+            );
         }
         // Page 1's More key toggles the palette, which hosts those commands.
         let msg = messages(Lang::En);
@@ -2626,7 +2346,10 @@ mod tests {
         tree.equalize();
         match &tree {
             SplitNode::Split {
-                ratio, second, axis, ..
+                ratio,
+                second,
+                axis,
+                ..
             } => {
                 assert_eq!(*axis, SplitAxis::Columns);
                 assert!((ratio - 0.5).abs() < 1e-6);
@@ -2754,10 +2477,7 @@ mod tests {
             head: (4, 2),
             mode: SelectionMode::Linear,
         };
-        assert_eq!(
-            selection_handle_visibility(&term, partial),
-            (true, false)
-        );
+        assert_eq!(selection_handle_visibility(&term, partial), (true, false));
         assert!(terminal_row_in_viewport(&term, 3));
         assert!(!terminal_row_in_viewport(&term, 4));
     }
@@ -2875,9 +2595,7 @@ mod tests {
     #[test]
     fn html_export_swaps_colors_for_reverse_video() {
         let mut term = Terminal::new(40, 4, 100);
-        term.feed(
-            b"\x1b[7mrev\x1b[0m \x1b[7;38;2;200;100;50;48;2;10;20;30mswap\x1b[0m",
-        );
+        term.feed(b"\x1b[7mrev\x1b[0m \x1b[7;38;2;200;100;50;48;2;10;20;30mswap\x1b[0m");
         let html = export_scrollback(&term, ExportFormat::Html);
         assert!(!html.contains("filter:invert"), "{html:?}");
         let fg = term.theme_default_fg();
@@ -2887,8 +2605,7 @@ mod tests {
             bg[0], bg[1], bg[2], fg[0], fg[1], fg[2]
         );
         assert!(html.contains(&default_reverse), "{html:?}");
-        let explicit_reverse =
-            "color:#0a141e;background-color:#c86432;";
+        let explicit_reverse = "color:#0a141e;background-color:#c86432;";
         assert!(html.contains(explicit_reverse), "{html:?}");
     }
 
@@ -2900,10 +2617,7 @@ mod tests {
             vec![0x01, 0x02, 0x03]
         );
         assert_eq!(encode_ime_commit(&term, "ab", KITTY_MOD_SHIFT), b"AB");
-        assert_eq!(
-            encode_ime_commit(&term, "ab", KITTY_MOD_ALT),
-            b"\x1ba\x1bb"
-        );
+        assert_eq!(encode_ime_commit(&term, "ab", KITTY_MOD_ALT), b"\x1ba\x1bb");
         assert_eq!(encode_ime_commit(&term, "hi", 0), b"hi");
     }
 
@@ -2986,7 +2700,10 @@ mod tests {
             list_action(ListMode::Unicode, check, true),
             ListAction::CopyGlyph("\u{2713}".into())
         );
-        assert_eq!(unicode_picker::glyph_bytes(&check.value), vec![0xe2, 0x9c, 0x93]);
+        assert_eq!(
+            unicode_picker::glyph_bytes(&check.value),
+            vec![0xe2, 0x9c, 0x93]
+        );
 
         assert_eq!(list_selection_step(0, 3, -1), 2);
         assert_eq!(list_selection_step(2, 3, 1), 0);
@@ -3026,7 +2743,12 @@ mod tests {
         assert_eq!(PointerShape::Hidden.android_icon(), 9);
         assert!(pointer_hidden(PointerShape::Hidden, false, None, false));
         assert!(!pointer_hidden(PointerShape::Hidden, true, None, false));
-        assert!(!pointer_hidden(PointerShape::Hidden, false, Some(true), false));
+        assert!(!pointer_hidden(
+            PointerShape::Hidden,
+            false,
+            Some(true),
+            false
+        ));
         assert!(!pointer_hidden(PointerShape::Hidden, false, None, true));
         assert!(!pointer_hidden(PointerShape::Text, false, None, false));
         assert_eq!(
@@ -3044,12 +2766,7 @@ mod tests {
     }
 
     #[test]
-    fn keybar_swipes_between_three_pages_and_emits_key_release() {
-        assert_eq!(keybar_swipe_page(0, 1, 3), 1);
-        assert_eq!(keybar_swipe_page(2, 1, 3), 0);
-        assert_eq!(keybar_swipe_page(0, -1, 3), 2);
-        assert_eq!(keybar_swipe_page(1, -1, 3), 0);
-
+    fn mobile_key_bytes_encode_special_keys_and_kitty_release_events() {
         let plain = Terminal::new(20, 2, 10);
         let press = encode_mobile_key_bytes(&plain, KITTY_KEY_ESCAPE, Some("\x1b".into()), 0);
         assert_eq!(press, b"\x1b");
@@ -3063,17 +2780,18 @@ mod tests {
         assert_ne!(events.kitty_keyboard_flags() & KITTY_KB_REPORT_EVENTS, 0);
         let bytes = encode_mobile_key_bytes(&events, KITTY_KEY_ESCAPE, Some("\x1b".into()), 0);
         let text = String::from_utf8_lossy(&bytes);
-        assert_eq!(bytes.windows(2).filter(|w| *w == b"\x1b[").count(), 2, "{text:?}");
+        assert_eq!(
+            bytes.windows(2).filter(|w| *w == b"\x1b[").count(),
+            2,
+            "{text:?}"
+        );
         assert!(text.contains("27;"), "{text:?}");
     }
 
     #[test]
     fn android_ime_keys_map_to_kitty_codes_and_mods() {
         assert_eq!(ime_meta_mods(0), 0);
-        assert_eq!(
-            ime_meta_mods(0x1 | 0x40),
-            KITTY_MOD_SHIFT
-        );
+        assert_eq!(ime_meta_mods(0x1 | 0x40), KITTY_MOD_SHIFT);
         assert_eq!(ime_meta_mods(0x2 | 0x20), KITTY_MOD_ALT);
         assert_eq!(ime_meta_mods(0x1000 | 0x4000), KITTY_MOD_CTRL);
         assert_eq!(ime_meta_mods(0x10000), KITTY_MOD_SUPER);
@@ -3203,5 +2921,4 @@ mod tests {
             (0.0, 0.0, 0.0, 0.0)
         );
     }
-
 }

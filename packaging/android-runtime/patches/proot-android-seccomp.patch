@@ -1,6 +1,5 @@
-diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symlink/link2symlink.c
---- a/src/extension/link2symlink/link2symlink.c	2023-05-13 10:38:11.000000000 +0330
-+++ b/src/extension/link2symlink/link2symlink.c	2026-12-27 15:23:54.211275884 +0330
+--- a/src/extension/link2symlink/link2symlink.c
++++ b/src/extension/link2symlink/link2symlink.c
 @@ -1,23 +1,36 @@
  #include <stdio.h>     /* rename(2), */
 +#include <stdarg.h>
@@ -98,20 +97,70 @@ diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symli
  	}
  
  	status = set_sysarg_path(tracee, intermediate, sysarg);
-@@ -220,28 +233,308 @@
+@@ -160,6 +173,20 @@
+ }
+ 
+ 
++static int parse_link_count(const char *final)
++{
++	size_t len = strlen(final);
++	size_t i;
++
++	if (len < 5 || final[len - 5] != '.')
++		return -1;
++	for (i = len - 4; i < len; i++) {
++		if (final[i] < '0' || final[i] > '9')
++			return -1;
++	}
++	return atoi(final + len - 4);
++}
++
+ /* If path points a file that is a symlink to a file that begins
+  *   with PREFIX, let the file be deleted, but also delete the
+  *   symlink that was created and decremnt the count that is tacked
+@@ -207,10 +234,17 @@
+ 		return 0;
+ 
+ 	size = my_readlink(intermediate, final);
+-	if (size < 0)
++	if (size < 0) {
++		/* A stale/broken l2s link: let the kernel operate on the
++		 * caller's link name itself. */
++		if (size == -ENOENT)
++			return 0;
+ 		return size;
++	}
+ 
+-	link_count = atoi(final + strlen(final) - 4);
++	link_count = parse_link_count(final);
++	if (link_count < 0)
++		return 0;
+ 	link_count--;
+ 
+ 	/* Check if it is or is not the last link to delete */
+@@ -219,29 +253,315 @@
+ 		sprintf(new_final + strlen(final) - 4, "%04d", link_count);
  
  		status = rename(final, new_final);
- 		if (status < 0)
+-		if (status < 0)
 -			return status;
++		if (status < 0) {
++			if (errno == ENOENT)
++				return 0;
 +			return -errno;
++		}
  
  		strcpy(final, new_final);
  
  		/* Symlink the intermediate to the final file.  */
  		status = unlink(intermediate);
- 		if (status < 0)
+-		if (status < 0)
 -			return status;
++		if (status < 0) {
++			if (errno == ENOENT)
++				return 0;
 +			return -errno;
++		}
  
  		status = symlink(final, intermediate);
  		if (status < 0)
@@ -120,12 +169,12 @@ diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symli
  	} else {
  		/* If it is the last, delete the intermediate and final */
  		status = unlink(intermediate);
- 		if (status < 0)
+-		if (status < 0)
 -			return status;
++		if (status < 0 && errno != ENOENT)
 +			return -errno;
  		status = unlink(final);
- 		if (status < 0)
--			return status;
++		if (status < 0 && errno != ENOENT)
 +			return -errno;
 +	}
 +
@@ -393,26 +442,27 @@ diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symli
 +						  peek_reg(tracee, ORIGINAL, SYSARG_2),
 +						  peek_reg(tracee, ORIGINAL, SYSARG_3),
 +						  0, 0, 0);
-+		if (status < 0)
+ 		if (status < 0)
+-			return status;
 +			VERBOSE(tracee, 1, "link2symlink: can't list the directory further, status=%d", status);
 +		return 0;
-+	}
-+
+ 	}
+ 
 +	if (kept > first_modified) {
 +		status = write_data(tracee, address + first_modified,
 +				    buffer + first_modified,
 +				    kept - first_modified);
 +		if (status < 0)
 +			return 0;
- 	}
- 
++	}
++
 +	if (kept != length)
 +		poke_reg(tracee, SYSARG_RESULT, kept);
 +
  	return 0;
  }
  
-@@ -255,6 +548,9 @@
+@@ -255,6 +575,9 @@
  
  	sysnum = get_sysnum(tracee, ORIGINAL);
  
@@ -422,16 +472,53 @@ diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symli
  	switch (sysnum) {
  
  	case PR_fstatat64:                 //int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags);
-@@ -342,7 +638,7 @@
+@@ -285,10 +608,10 @@
+ 
+ 		if (sysnum == PR_fstat64 || sysnum == PR_fstat) {
+ 			status = readlink_proc_pid_fd(tracee->pid, peek_reg(tracee, MODIFIED, SYSARG_1), original);
++			if (status < 0)
++				return 0;
+ 			if (strcmp(original + strlen(original) - strlen(DELETED_SUFFIX), DELETED_SUFFIX) == 0)
+ 				original[strlen(original) - strlen(DELETED_SUFFIX)] = '\0';
+-			if (status < 0)
+-				return status;
+ 		} else {
+ 			if (sysnum == PR_fstatat64 || sysnum == PR_newfstatat || sysnum == PR_statx)
+ 				sysarg_path = SYSARG_2;
+@@ -309,6 +632,8 @@
+ 
+ 		/* Check if it is a link */
+ 		status = lstat(original, &statl);
++		if (status < 0)
++			return 0;
+ 
+ 		if (strncmp(name, PREFIX, strlen(PREFIX)) == 0) {
+ 			if (S_ISLNK(statl.st_mode)) {
+@@ -337,14 +662,20 @@
+ 			return 0;
+ 
+ 		intermediate_proc: size = my_readlink(intermediate, final);
+-		if (size < 0)
++		if (size < 0) {
++			if (size == -ENOENT)
++				return 0;
+ 			return size;
++		}
  
  		final_proc: status = lstat(final,&finalStat);
  		if (status < 0)
 -			return status;
-+			return -errno;
++			return 0;
  
- 		finalStat.st_nlink = atoi(final + strlen(final) - 4);
+-		finalStat.st_nlink = atoi(final + strlen(final) - 4);
++		status = parse_link_count(final);
++		if (status < 0)
++			return 0;
++		finalStat.st_nlink = status;
  
-@@ -354,7 +650,36 @@
+ 		/* Get the address of the 'stat' structure.  */
+ 		if (sysnum == PR_fstatat64 || sysnum == PR_newfstatat)
+@@ -354,7 +685,36 @@
  		else
  			sysarg_stat = SYSARG_2;
  
@@ -469,7 +556,7 @@ diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symli
  		if (status < 0)
  			return status;
  
-@@ -370,13 +695,27 @@
+@@ -370,13 +730,27 @@
   * When @translated_path is a faked hard-link, replace it with the
   * point it (internally) points to.
   */
@@ -498,7 +585,19 @@ diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symli
  	status = my_readlink(translated_path, path);
  	if (status < 0)
  		return;
-@@ -411,6 +750,30 @@
+@@ -392,6 +766,11 @@
+ 	status = my_readlink(path, path2);
+ 	if (status < 0)
+ 		return;
++	{
++		struct stat statl;
++		if (lstat(path2, &statl) < 0)
++			return;
++	}
+ 
+ #if 0 /* Sanity check. */
+ 	component = strrchr(path, '/');
+@@ -411,6 +790,30 @@
   * Handler for this @extension.  It is triggered each time an @event
   * occurred.  See ExtensionEvent for the meaning of @data1 and @data2.
   */
@@ -529,7 +628,7 @@ diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symli
  int link2symlink_callback(Extension *extension, ExtensionEvent event,
  			intptr_t data1, intptr_t data2 UNUSED)
  {
-@@ -435,6 +798,9 @@
+@@ -435,6 +838,9 @@
  			{ PR_stat64,		FILTER_SYSEXIT },
  			{ PR_rename,		FILTER_SYSEXIT },
  			{ PR_renameat,		FILTER_SYSEXIT },
@@ -539,7 +638,7 @@ diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symli
  			FILTERED_SYSNUM_END,
  		};
  		extension->filtered_sysnums = filtered_sysnums;
-@@ -456,6 +822,27 @@
+@@ -456,6 +862,27 @@
  
  			break;
  
@@ -567,7 +666,28 @@ diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symli
  		case PR_renameat:
  			/*int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
  			 *If newpath is a psuedo hard link decrement the link count.
-@@ -507,7 +894,7 @@
+@@ -484,12 +911,14 @@
+ 			/* If path points a file that is a symlink to a file that begins
+ 			 *   with PREFIX, let the file be deleted, but also delete the
+ 			 *   symlink that was created and decremnt the count that is tacked
+-			 *   to end of original file.
+-			 */
+-
+-			status = decrement_link_count(tracee, SYSARG_2);
+-			if (status < 0)
+-				return status;
++			 *   to end of original file.  rmdir() is unlinkat(AT_REMOVEDIR)
++			 *   on arm64 and must not consume the fake hard link when the
++			 *   kernel is going to reject a non-directory. */
++			if ((peek_reg(tracee, CURRENT, SYSARG_3) & AT_REMOVEDIR) == 0) {
++				status = decrement_link_count(tracee, SYSARG_2);
++				if (status < 0)
++					return status;
++			}
+ 
+ 			break;
+ 
+@@ -507,7 +936,7 @@
  			if (status < 0)
  				return status;
  
@@ -576,7 +696,7 @@ diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symli
  			break;
  
  		case PR_linkat:
-@@ -531,10 +918,7 @@
+@@ -531,10 +960,7 @@
  			if (status < 0)
  				return status;
  
@@ -588,7 +708,7 @@ diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symli
  			break;
  
  		default:
-@@ -548,7 +932,7 @@
+@@ -548,7 +974,7 @@
  	}
  
  	case TRANSLATED_PATH:

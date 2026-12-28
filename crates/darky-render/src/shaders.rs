@@ -835,8 +835,9 @@ mod tests {
             ("background", BACKGROUND_WGSL),
             ("kawase", KAWASE_WGSL),
         ] {
-            let module = wgpu::naga::front::wgsl::parse_str(source)
-                .unwrap_or_else(|err| panic!("{name} parse failed: {}", err.emit_to_string(source)));
+            let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
+                panic!("{name} parse failed: {}", err.emit_to_string(source))
+            });
             let mut validator = wgpu::naga::valid::Validator::new(
                 wgpu::naga::valid::ValidationFlags::all(),
                 wgpu::naga::valid::Capabilities::all(),

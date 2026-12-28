@@ -124,6 +124,15 @@ pub(crate) fn is_volatile_rootfs_path(relative: &Path) -> bool {
     false
 }
 
+/// Live rootfs changes (vanished files) and empty Android mount-point
+/// skeletons (mode 000 `/data` bind dirs) must not abort the usage walk.
+fn skippable_fs_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+    )
+}
+
 /// Sum regular file lengths under `rootfs` without following symlinks.
 ///
 /// Installs and caches mutate the live rootfs while this runs, so entries that
@@ -132,19 +141,19 @@ pub(crate) fn rootfs_disk_usage(rootfs: &Path) -> Result<u64, String> {
     fn walk(dir: &Path, total: &mut u64) -> Result<(), String> {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if skippable_fs_error(&err) => return Ok(()),
             Err(err) => return Err(format!("could not read {}: {err}", dir.display())),
         };
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) if skippable_fs_error(&err) => continue,
                 Err(err) => return Err(format!("could not read directory entry: {err}")),
             };
             let path = entry.path();
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) if skippable_fs_error(&err) => continue,
                 Err(err) => return Err(format!("could not inspect {}: {err}", path.display())),
             };
             if metadata.file_type().is_symlink() {
@@ -175,36 +184,74 @@ fn path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
 }
 
+/// Android exposes the same app data directory as both `/data/user/<uid>/<pkg>`
+/// and `/data/data/<pkg>`. PROOT paths and Java/NDK paths can use either alias,
+/// so canonicalize the prefix while preserving the remaining raw bytes (which
+/// may include non-UTF-8 filenames).
+fn canonical_android_data_bytes(path: &[u8]) -> Vec<u8> {
+    const USER_PREFIX: &[u8] = b"/data/user/";
+    let Some(after_user) = path.strip_prefix(USER_PREFIX) else {
+        return path.to_vec();
+    };
+    let Some(slash) = after_user.iter().position(|byte| *byte == b'/') else {
+        return path.to_vec();
+    };
+    let uid = &after_user[..slash];
+    if uid.is_empty() || !uid.iter().all(u8::is_ascii_digit) {
+        return path.to_vec();
+    }
+    let rest = &after_user[slash..];
+    // Require a package/component after the user id so bare `/data/user/0`
+    // keeps its original form.
+    if rest.len() <= 1 {
+        return path.to_vec();
+    }
+    let mut out = Vec::with_capacity(b"/data/data".len() + rest.len());
+    out.extend_from_slice(b"/data/data");
+    out.extend_from_slice(rest);
+    out
+}
+
+/// Strip a root prefix from `target` matching either the same host path or
+/// Android's `/data/user/<uid>` ↔ `/data/data` alias. Returns the suffix after
+/// the separating slash.
+fn strip_aliased_prefix<'a>(target: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
+    if let Some(rest) = target.strip_prefix(root) {
+        if let Some(rest) = rest.strip_prefix(b"/") {
+            return Some(rest);
+        }
+    }
+    let canonical_target = canonical_android_data_bytes(target);
+    let canonical_root = canonical_android_data_bytes(root);
+    let rest = canonical_target.strip_prefix(canonical_root.as_slice())?;
+    let rest = rest.strip_prefix(b"/")?;
+    // Canonicalization only rewrites the prefix, so the suffix has the same
+    // length and bytes at the end of the original target.
+    target.get(target.len() - rest.len()..)
+}
+
 /// PROOT's link2symlink extension fakes hard links with symlinks whose targets
 /// are absolute host paths inside the rootfs or the bind-mounted home. Store
 /// them as guest paths in backups so the archive is portable and cannot point
 /// outside the restored tree. Other symlinks (including non-UTF-8 targets) are
 /// preserved as raw bytes.
-pub(crate) fn rewrite_backup_symlink_target(
-    target: &[u8],
-    rootfs: &Path,
-    home: &Path,
-) -> Vec<u8> {
+pub(crate) fn rewrite_backup_symlink_target(target: &[u8], rootfs: &Path, home: &Path) -> Vec<u8> {
     if !target.starts_with(b"/") || !has_l2s_component(target) {
         return target.to_vec();
     }
     let rootfs_bytes = path_bytes(rootfs);
-    if let Some(rest) = target.strip_prefix(rootfs_bytes) {
-        if let Some(rest) = rest.strip_prefix(b"/") {
-            let mut out = Vec::with_capacity(rest.len() + 1);
-            out.push(b'/');
-            out.extend_from_slice(rest);
-            return out;
-        }
+    if let Some(rest) = strip_aliased_prefix(target, rootfs_bytes) {
+        let mut out = Vec::with_capacity(rest.len() + 1);
+        out.push(b'/');
+        out.extend_from_slice(rest);
+        return out;
     }
     let home_bytes = path_bytes(home);
-    if let Some(rest) = target.strip_prefix(home_bytes) {
-        if let Some(rest) = rest.strip_prefix(b"/") {
-            let mut out = Vec::with_capacity(rest.len() + 6);
-            out.extend_from_slice(b"/root/");
-            out.extend_from_slice(rest);
-            return out;
-        }
+    if let Some(rest) = strip_aliased_prefix(target, home_bytes) {
+        let mut out = Vec::with_capacity(rest.len() + 6);
+        out.extend_from_slice(b"/root/");
+        out.extend_from_slice(rest);
+        return out;
     }
     target.to_vec()
 }
@@ -223,13 +270,10 @@ pub(crate) fn rewrite_restored_symlink_target(
     let home_bytes = path_bytes(home);
     // Older backups stored absolute host paths. Keep them unchanged when they
     // already point at this installation's rootfs/home instead of prefixing
-    // them a second time.
-    if target
-        .strip_prefix(rootfs_bytes)
-        .is_some_and(|rest| rest.starts_with(b"/"))
-        || target
-            .strip_prefix(home_bytes)
-            .is_some_and(|rest| rest.starts_with(b"/"))
+    // them a second time. Match Android's `/data/data` and `/data/user/<uid>`
+    // aliases in both directions.
+    if strip_aliased_prefix(target, rootfs_bytes).is_some()
+        || strip_aliased_prefix(target, home_bytes).is_some()
     {
         return target.to_vec();
     }
@@ -352,10 +396,7 @@ mod tests {
         );
 
         let normal = b"/etc/alternatives/awk";
-        assert_eq!(
-            rewrite_backup_symlink_target(normal, rootfs, home),
-            normal
-        );
+        assert_eq!(rewrite_backup_symlink_target(normal, rootfs, home), normal);
         assert_eq!(
             rewrite_restored_symlink_target(normal, rootfs, home),
             normal
@@ -380,15 +421,84 @@ mod tests {
         fs::write(root.join("var/cache/a"), vec![0u8; 7]).unwrap();
         fs::write(root.join("var/cache/b"), vec![0u8; 5]).unwrap();
         // A dangling symlink and a vanished subtree are both skipped.
-        std::os::unix::fs::symlink(
-            root.join("does-not-exist"),
-            root.join("var/cache/dangling"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(root.join("does-not-exist"), root.join("var/cache/dangling"))
+            .unwrap();
         assert_eq!(rootfs_disk_usage(&root).unwrap(), 12);
         fs::remove_dir_all(root.join("var/cache")).unwrap();
         assert_eq!(rootfs_disk_usage(&root).unwrap(), 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn l2s_symlink_targets_normalize_android_data_aliases() {
+        let user_rootfs = Path::new("/data/user/0/dev.darky.darky/files/rootfs");
+        let user_home = Path::new("/data/user/0/dev.darky.darky/files/home");
+        let data_link = b"/data/data/dev.darky.darky/files/rootfs/usr/bin/.l2s.tool0001";
+        assert_eq!(
+            rewrite_backup_symlink_target(data_link, user_rootfs, user_home),
+            b"/usr/bin/.l2s.tool0001"
+        );
+        let data_home_link = b"/data/data/dev.darky.darky/files/home/.l2s.cache0001";
+        assert_eq!(
+            rewrite_backup_symlink_target(data_home_link, user_rootfs, user_home),
+            b"/root/.l2s.cache0001"
+        );
+        // Restored links use the configured install root; legacy absolute
+        // host links under either alias are left untouched.
+        assert_eq!(
+            rewrite_restored_symlink_target(b"/usr/bin/.l2s.tool0001", user_rootfs, user_home),
+            b"/data/user/0/dev.darky.darky/files/rootfs/usr/bin/.l2s.tool0001"
+        );
+        assert_eq!(
+            rewrite_restored_symlink_target(data_link, user_rootfs, user_home),
+            data_link
+        );
+        let data_rootfs = Path::new("/data/data/dev.darky.darky/files/rootfs");
+        let user_link = b"/data/user/0/dev.darky.darky/files/rootfs/usr/bin/.l2s.tool0001";
+        assert_eq!(
+            rewrite_backup_symlink_target(
+                user_link,
+                data_rootfs,
+                Path::new("/data/data/dev.darky.darky/files/home")
+            ),
+            b"/usr/bin/.l2s.tool0001"
+        );
+        assert_eq!(
+            rewrite_restored_symlink_target(
+                user_link,
+                data_rootfs,
+                Path::new("/data/data/dev.darky.darky/files/home")
+            ),
+            user_link
+        );
+        // Non-UTF-8 tails survive both directions byte-for-byte.
+        let mut raw_link = b"/data/data/dev.darky.darky/files/home/".to_vec();
+        raw_link.extend_from_slice(b".l2s.n\xff0001");
+        let stored = rewrite_backup_symlink_target(&raw_link, user_rootfs, user_home);
+        assert_eq!(stored, b"/root/.l2s.n\xff0001");
+        let restored = rewrite_restored_symlink_target(&stored, user_rootfs, user_home);
+        let mut expected = b"/data/user/0/dev.darky.darky/files/home/".to_vec();
+        expected.extend_from_slice(b".l2s.n\xff0001");
+        assert_eq!(restored, expected);
+    }
+
+    #[test]
+    fn disk_usage_skips_unreadable_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("usage-perm");
+        let locked = root.join("data");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("secret"), vec![1u8; 64]).unwrap();
+        fs::write(root.join("visible"), vec![1u8; 9]).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_as_privileged = fs::read_dir(&locked).is_ok();
+        let result = rootfs_disk_usage(&root);
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(result.unwrap(), if readable_as_privileged { 73 } else { 9 });
+        assert!(skippable_fs_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
     }
 
     #[test]

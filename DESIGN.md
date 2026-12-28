@@ -96,7 +96,7 @@ across backgrounding so tabs and shells survive relaunch.
 ## System bars, IME, touch and selection
 
 The surface is full-screen and the background fills all of it; the toolbar,
-terminal, settings card and bottom keybar are laid out inside `ui::Insets`
+terminal and settings card are laid out inside `ui::Insets`
 derived from `content_rect()`/`content_insets()` each frame, covering display
 cutouts, status/navigation bars and the soft keyboard. The Activity installs a
 tiny focusable `DarkyImeView` (`onCheckIsTextEditor` true) with a
@@ -119,17 +119,9 @@ system Back can hide the keyboard without delivering a key event.
 The desktop title bar and window controls are hidden. The top toolbar keeps
 tab chips, new tab, search, command palette and settings; when tabs do not fit
 at the 56dp floor they collapse behind a `⋯` button that opens a scrollable
-tab list instead of clipping them. The bottom keybar is loaded from
-`keybar.properties` (`extra-keys` syntax similar to `termux.properties`, or
-`DARKY_KEYBAR_CONFIG`) and supports 1–4 rows per page, custom `Char` keys,
-whitespace tokens and mapping of named keys; wide rows scroll horizontally and
-otherwise a horizontal swipe changes pages. Without a config it has one page:
-`Esc`, `Ctrl`, `Alt`, `Shift`, `Tab`, arrows, `Kbd`, and a second row with
-`Home`, `End`, `PgUp`, `PgDn`, `Del`, localized `Copy`/`Paste` and `More`
-(palette); the page switcher is shown only when multiple pages are configured.
-`Ctrl`/`Alt`/`Shift` latch for the next key or IME commit. Repeatable keys
-(arrows, Home/End, PgUp/PgDn, Del) auto-repeat every 65 ms while held. On Android, Volume
-Down toggles Ctrl and Volume Up toggles Alt. Touch gestures distinguish tap
+tab list instead of clipping them. Android has no on-screen extra key bar;
+text entry uses the system soft keyboard. Volume Down toggles Ctrl and Volume
+Up toggles Alt for the next key or IME commit. Touch gestures distinguish tap
 (open keyboard / clear selection), vertical drag (scrollback or settings
 panel), horizontal drag (selection), two-finger pinch (live font-size zoom in
 the 10–22 range), long press (word selection), double tap (word) and triple
@@ -332,6 +324,15 @@ helper commands `darky-rc-intent-enable` (enables and prints the generated
 token) and `darky-rc-intent-disable` (clears the stored token). Notification
 clicks, file-picker results and RC intents are marshalled through the same
 event-loop wakeup path.
+
+**Android 17 cold-start BAL limit:** on Android 17 (API 37), sending
+`RUN_COMMAND` to a cold/stopped Darky process can be rejected by the platform's
+background activity-launch policy (`BAL_BLOCK`, broadcast result code `102`)
+because delivering the command requires bringing up the Activity/foreground
+service from the background. The command is accepted once the process is warm
+(for example after opening Darky or while its foreground session service is
+alive); clients should launch/keep Darky running before relying on cold
+`RUN_COMMAND` delivery.
 
 Additional Android entry points:
 

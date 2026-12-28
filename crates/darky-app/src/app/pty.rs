@@ -10,12 +10,8 @@ impl App {
             .iter()
             .map(|tab| (tab.id, tab.group, tab.pty.is_some(), tab.read_only))
             .collect();
-        let targets =
-            broadcast_target_indices(&table, self.active, &self.broadcast);
-        let active_read_only = self
-            .tabs
-            .get(self.active)
-            .is_some_and(|tab| tab.read_only);
+        let targets = broadcast_target_indices(&table, self.active, &self.broadcast);
+        let active_read_only = self.tabs.get(self.active).is_some_and(|tab| tab.read_only);
         if data.contains(&0x13) || data.contains(&0x11) {
             let ixon = self
                 .tabs
@@ -168,7 +164,11 @@ impl App {
         }
     }
 
-    pub(crate) fn handle_notification_events(&mut self, tab_id: usize, events: Vec<NotificationEvent>) {
+    pub(crate) fn handle_notification_events(
+        &mut self,
+        tab_id: usize,
+        events: Vec<NotificationEvent>,
+    ) {
         for event in events {
             if !notification_allowed(event.occasion, self.focused) {
                 continue;
@@ -234,21 +234,23 @@ impl App {
                         self.apply_clipboard_write(&targets, &data);
                     }
                 }
-                ClipboardRequest::Read { targets } => match self.config.osc52_read_policy.as_str() {
-                    "on" => {
-                        let text = self.read_clipboard_target(&targets);
-                        self.send_osc52_read_reply(pty_id, &targets, &text);
+                ClipboardRequest::Read { targets } => {
+                    match self.config.osc52_read_policy.as_str() {
+                        "on" => {
+                            let text = self.read_clipboard_target(&targets);
+                            self.send_osc52_read_reply(pty_id, &targets, &text);
+                        }
+                        "ask" if self.pending_clipboard_read.is_none() => {
+                            self.pending_clipboard_read = Some(PendingClipboardRead {
+                                tab_id,
+                                kind: ClipboardReadKind::Osc52 { targets },
+                            });
+                            self.set_soft_keyboard(false);
+                            self.request_redraw();
+                        }
+                        _ => {}
                     }
-                    "ask" if self.pending_clipboard_read.is_none() => {
-                        self.pending_clipboard_read = Some(PendingClipboardRead {
-                            tab_id,
-                            kind: ClipboardReadKind::Osc52 { targets },
-                        });
-                        self.set_soft_keyboard(false);
-                        self.request_redraw();
-                    }
-                    _ => {}
-                },
+                }
             }
         }
     }
@@ -338,7 +340,12 @@ impl App {
         self.mime_clipboard.get(mime).cloned().unwrap_or_default()
     }
 
-    pub(crate) fn send_mime_read_reply(&mut self, pty_id: Option<u32>, mime: &str, id: Option<&str>) {
+    pub(crate) fn send_mime_read_reply(
+        &mut self,
+        pty_id: Option<u32>,
+        mime: &str,
+        id: Option<&str>,
+    ) {
         let data = self.mime_clipboard_bytes(mime);
         if let Some(pid) = pty_id {
             let reply = encode_mime_rdata_reply(mime, id, &data);
@@ -400,8 +407,27 @@ impl App {
         }
     }
 
+    /// Strip late ZModem headers on `tab_id` for the short cancellation
+    /// grace window so queued PTY chunks cannot immediately re-open the modal.
+    fn suppress_zmodem_headers(&mut self, tab_id: usize) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.zmodem_tail.clear();
+            tab.zmodem_suppress_until = Some(Instant::now() + Duration::from_secs(2));
+        }
+    }
+
+    /// Send the standard ZModem CAN sequence and suppress leftover headers.
+    fn cancel_zmodem_transfer(&mut self, tab_id: usize, pty_id: Option<u32>) {
+        self.suppress_zmodem_headers(tab_id);
+        if let Some(pty_id) = pty_id {
+            let _ = self.pty.write_bytes(pty_id, zmodem::CANCEL_SEQUENCE);
+        }
+    }
+
     pub(crate) fn finish_zmodem_bridge(&mut self) {
         if let Some(bridge) = self.zmodem.take() {
+            let tab_id = bridge.tab_id;
+            let pty_id = bridge.pty_id;
             let detail = bridge.detail.clone();
             let kind = bridge.kind;
             let status = bridge.finish();
@@ -412,17 +438,16 @@ impl App {
             };
             match status {
                 Some(status) if status.success() => {
-                    self.show_toast(
-                        fmt_args(msg.zmodem_finished, &[label, &detail]),
-                        false,
-                    );
+                    self.show_toast(fmt_args(msg.zmodem_finished, &[label, &detail]), false);
                 }
                 Some(status) => {
+                    // A non-zero bridge exit leaves the remote side retrying;
+                    // cancel it and ignore any headers already in flight.
+                    self.cancel_zmodem_transfer(tab_id, Some(pty_id));
                     let reason = match status.code() {
-                        Some(code) => fmt_arg(
-                            msg.zmodem_exit_code,
-                            &fmt_num(self.lang, &code.to_string()),
-                        ),
+                        Some(code) => {
+                            fmt_arg(msg.zmodem_exit_code, &fmt_num(self.lang, &code.to_string()))
+                        }
                         None => msg.zmodem_terminated.to_string(),
                     };
                     self.show_toast(
@@ -431,11 +456,9 @@ impl App {
                     );
                 }
                 None => {
+                    self.cancel_zmodem_transfer(tab_id, Some(pty_id));
                     self.show_toast(
-                        fmt_args(
-                            msg.zmodem_failed,
-                            &[label, msg.zmodem_terminated, &detail],
-                        ),
+                        fmt_args(msg.zmodem_failed, &[label, msg.zmodem_terminated, &detail]),
                         true,
                     );
                 }
@@ -467,13 +490,7 @@ impl App {
             PickPoll::Empty => {}
             PickPoll::Disconnected => {
                 if let Some(pending) = self.zmodem_pick.take() {
-                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == pending.tab_id) {
-                        tab.zmodem_tail.clear();
-                    }
-                    // Send standard ZModem cancel (5x CAN + 5x BS + CR) so remote rz exits.
-                    let _ = self
-                        .pty
-                        .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
+                    self.cancel_zmodem_transfer(pending.tab_id, Some(pending.pty_id));
                 }
                 self.show_toast(messages(self.lang).zmodem_picker_failed, true);
             }
@@ -485,9 +502,7 @@ impl App {
                     tab.zmodem_tail.clear();
                 }
                 let Some(guest_path) = result else {
-                    let _ = self
-                        .pty
-                        .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
+                    self.cancel_zmodem_transfer(pending.tab_id, Some(pending.pty_id));
                     self.show_toast(messages(self.lang).zmodem_no_file, true);
                     return;
                 };
@@ -506,16 +521,17 @@ impl App {
                             self.show_toast(messages(self.lang).zmodem_upload_started, false);
                         } else {
                             let _ = bridge.finish();
-                            self.show_toast(
-                                messages(self.lang).zmodem_upload_start_failed,
-                                true,
-                            );
+                            self.cancel_zmodem_transfer(pending.tab_id, Some(pending.pty_id));
+                            self.show_toast(messages(self.lang).zmodem_upload_start_failed, true);
                         }
                     }
-                    Err(err) => self.show_toast(
-                        fmt_arg(messages(self.lang).zmodem_error, &err.to_string()),
-                        true,
-                    ),
+                    Err(err) => {
+                        self.cancel_zmodem_transfer(pending.tab_id, Some(pending.pty_id));
+                        self.show_toast(
+                            fmt_arg(messages(self.lang).zmodem_error, &err.to_string()),
+                            true,
+                        );
+                    }
                 }
             }
         }
@@ -544,11 +560,7 @@ impl App {
         let Some(pending) = self.pending_zmodem.take() else {
             return;
         };
-        if let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|tab| tab.id == pending.tab_id)
-        {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == pending.tab_id) {
             tab.zmodem_tail.clear();
         }
         self.request_redraw();
@@ -571,23 +583,16 @@ impl App {
                             let detail = bridge.detail.clone();
                             self.zmodem = Some(bridge);
                             let msg = messages(self.lang);
-                            self.show_toast(
-                                fmt_arg(msg.zmodem_download_started, &detail),
-                                false,
-                            );
+                            self.show_toast(fmt_arg(msg.zmodem_download_started, &detail), false);
                         } else {
                             let _ = bridge.finish();
-                            let _ = self
-                                .pty
-                                .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
+                            self.cancel_zmodem_transfer(pending.tab_id, Some(pending.pty_id));
                             let msg = messages(self.lang);
                             self.show_toast(msg.zmodem_download_start_failed, true);
                         }
                     }
                     Err(err) => {
-                        let _ = self
-                            .pty
-                            .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
+                        self.cancel_zmodem_transfer(pending.tab_id, Some(pending.pty_id));
                         let msg = messages(self.lang);
                         self.show_toast(fmt_arg(msg.zmodem_error, &err.to_string()), true);
                     }
@@ -616,16 +621,12 @@ impl App {
                         self.show_toast(msg.zmodem_choose_file, false);
                         return;
                     }
-                    let _ = self
-                        .pty
-                        .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
+                    self.cancel_zmodem_transfer(pending.tab_id, Some(pending.pty_id));
                     let msg = messages(self.lang);
                     self.show_toast(msg.zmodem_picker_open_failed, true);
                     return;
                 }
-                let _ = self
-                    .pty
-                    .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
+                self.cancel_zmodem_transfer(pending.tab_id, Some(pending.pty_id));
                 let msg = messages(self.lang);
                 self.show_toast(msg.zmodem_upload_needs_file, true);
             }
@@ -636,16 +637,7 @@ impl App {
         let Some(pending) = self.pending_zmodem.take() else {
             return;
         };
-        if let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|tab| tab.id == pending.tab_id)
-        {
-            tab.zmodem_tail.clear();
-        }
-        let _ = self
-            .pty
-            .write_bytes(pending.pty_id, zmodem::CANCEL_SEQUENCE);
+        self.cancel_zmodem_transfer(pending.tab_id, Some(pending.pty_id));
         self.request_redraw();
     }
 
@@ -654,7 +646,11 @@ impl App {
             return data;
         };
         let tab_id = tab.id;
-        if self.zmodem.as_ref().is_some_and(|bridge| bridge.tab_id == tab_id) {
+        if self
+            .zmodem
+            .as_ref()
+            .is_some_and(|bridge| bridge.tab_id == tab_id)
+        {
             if self.zmodem.as_ref().is_some_and(|bridge| bridge.is_done()) {
                 self.finish_zmodem_bridge();
             } else {
@@ -669,6 +665,15 @@ impl App {
                 self.finish_zmodem_bridge();
             }
         }
+        let suppress = self
+            .tabs
+            .get(index)
+            .and_then(|tab| tab.zmodem_suppress_until)
+            .is_some_and(|until| Instant::now() < until);
+        if suppress {
+            let tail = &mut self.tabs[index].zmodem_tail;
+            return zmodem::strip_any_pending_headers(tail, &data);
+        }
         let pending_kind = self
             .pending_zmodem
             .as_ref()
@@ -681,9 +686,8 @@ impl App {
         // Guest `rz`/`sz` repeats initiation headers while the confirmation
         // modal or file picker is open. Strip them so they never leak.
         let strip = pending_kind.or_else(|| upload_pick.then_some(zmodem::ZmodemKind::Upload));
-        let blocked = self.zmodem.is_some()
-            || self.pending_zmodem.is_some()
-            || self.zmodem_pick.is_some();
+        let blocked =
+            self.zmodem.is_some() || self.pending_zmodem.is_some() || self.zmodem_pick.is_some();
         let action = {
             let tail = &mut self.tabs[index].zmodem_tail;
             zmodem::scan_chunk(tail, &data, strip, blocked)

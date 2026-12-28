@@ -49,9 +49,12 @@ fn frame_quota_exceeded(current_total: usize, evicted: usize, frame_len: usize) 
         || projected_total_with_frame(current_total, evicted, frame_len) > MAX_TOTAL_BYTES
 }
 
-fn frame_quota_error(current_total: usize, evicted: usize, frame_len: usize) -> Option<&'static str> {
-    frame_quota_exceeded(current_total, evicted, frame_len)
-        .then_some("ENOSPC:frame quota exceeded")
+fn frame_quota_error(
+    current_total: usize,
+    evicted: usize,
+    frame_len: usize,
+) -> Option<&'static str> {
+    frame_quota_exceeded(current_total, evicted, frame_len).then_some("ENOSPC:frame quota exceeded")
 }
 
 #[derive(Clone, Debug)]
@@ -599,18 +602,15 @@ impl KittyGraphics {
                 }
             }
             "t" | "T" => {
-                let decoded = match decode_payload(
-                    &control,
-                    &payload,
-                    self.path_resolver.as_deref(),
-                ) {
-                    Ok(decoded) => decoded,
-                    Err(err) => {
-                        let id = if image_id == 0 { None } else { Some(image_id) };
-                        self.reply(id, quiet, false, err);
-                        return None;
-                    }
-                };
+                let decoded =
+                    match decode_payload(&control, &payload, self.path_resolver.as_deref()) {
+                        Ok(decoded) => decoded,
+                        Err(err) => {
+                            let id = if image_id == 0 { None } else { Some(image_id) };
+                            self.reply(id, quiet, false, err);
+                            return None;
+                        }
+                    };
                 let (width, height, pixels) = decoded;
                 let id = if explicit_image_id != 0 {
                     explicit_image_id
@@ -643,12 +643,7 @@ impl KittyGraphics {
                     created = Some((size, params.cursor_moved));
                 }
                 if image_number != 0 {
-                    self.reply(
-                        None,
-                        quiet,
-                        true,
-                        &format!("i={id},I={image_number};OK"),
-                    );
+                    self.reply(None, quiet, true, &format!("i={id},I={image_number};OK"));
                 } else {
                     self.reply(Some(id), quiet, true, "OK");
                 }
@@ -699,17 +694,14 @@ impl KittyGraphics {
                     );
                     return None;
                 }
-                let decoded = match decode_payload(
-                    &control,
-                    &payload,
-                    self.path_resolver.as_deref(),
-                ) {
-                    Ok(decoded) => decoded,
-                    Err(err) => {
-                        self.reply(Some(image_id), quiet, false, err);
-                        return None;
-                    }
-                };
+                let decoded =
+                    match decode_payload(&control, &payload, self.path_resolver.as_deref()) {
+                        Ok(decoded) => decoded,
+                        Err(err) => {
+                            self.reply(Some(image_id), quiet, false, err);
+                            return None;
+                        }
+                    };
                 let (w, h, src_pixels) = decoded;
                 let x_off = get_u32("x").unwrap_or(0);
                 let y_off = get_u32("y").unwrap_or(0);
@@ -838,8 +830,7 @@ impl KittyGraphics {
                         && image.loading_next_tick.is_none()
                     {
                         let gap = image.frame_gap(image.displayed_frame);
-                        image.loading_next_tick =
-                            Some(Instant::now() + animation_delay_ms(gap));
+                        image.loading_next_tick = Some(Instant::now() + animation_delay_ms(gap));
                     }
                 }
                 self.reply(Some(image_id), quiet, true, "OK");
@@ -925,8 +916,7 @@ impl KittyGraphics {
                                 }
                                 let gap = image.frame_gap(idx);
                                 image.anim_state = AnimState::Loading;
-                                image.loading_next_tick =
-                                    Some(now + animation_delay_ms(gap));
+                                image.loading_next_tick = Some(now + animation_delay_ms(gap));
                             }
                             Some(3) => {
                                 let idx = c_idx
@@ -1142,12 +1132,10 @@ impl KittyGraphics {
         image_id: u32,
         image_number: u32,
     ) {
-        let parse_usize = |key: &str| -> Option<usize> {
-            get(key).and_then(|v| v.parse::<usize>().ok())
-        };
-        let parse_u32_key = |key: &str| -> Option<u32> {
-            get(key).and_then(|v| v.parse::<u32>().ok())
-        };
+        let parse_usize =
+            |key: &str| -> Option<usize> { get(key).and_then(|v| v.parse::<usize>().ok()) };
+        let parse_u32_key =
+            |key: &str| -> Option<u32> { get(key).and_then(|v| v.parse::<u32>().ok()) };
         let base_abs = abs_row.saturating_sub(cursor.1 as u64);
         match what {
             "a" | "A" => {
@@ -1180,9 +1168,8 @@ impl KittyGraphics {
             "n" | "N" => {
                 if let Some(&id) = self.number_to_id.get(&image_number) {
                     let pid = parse_u32_key("p").unwrap_or(0);
-                    self.placements.retain(|p| {
-                        !(p.image_id == id && (pid == 0 || p.placement_id == pid))
-                    });
+                    self.placements
+                        .retain(|p| !(p.image_id == id && (pid == 0 || p.placement_id == pid)));
                     if what == "N"
                         && (pid == 0 || !self.placements.iter().any(|p| p.image_id == id))
                     {
@@ -1203,9 +1190,7 @@ impl KittyGraphics {
                 };
                 if let Some(id) = target_id.filter(|_| x_key.is_none() && y_key.is_none()) {
                     self.placements.retain(|p| {
-                        if p.image_id == id
-                            && !p.virtual_placeholder
-                            && p.alt_screen == alt_screen
+                        if p.image_id == id && !p.virtual_placeholder && p.alt_screen == alt_screen
                         {
                             affected.push(p.image_id);
                             false
@@ -1269,8 +1254,7 @@ impl KittyGraphics {
                     }
                 });
                 if what == "R" {
-                    self.images
-                        .retain(|id, _| !(*id >= lo && *id <= hi));
+                    self.images.retain(|id, _| !(*id >= lo && *id <= hi));
                     self.prune_number_map();
                 }
             }
@@ -1295,8 +1279,7 @@ impl KittyGraphics {
                 }
             }
             "y" | "Y" => {
-                let target_abs =
-                    base_abs + parse_usize("y").unwrap_or(1).saturating_sub(1) as u64;
+                let target_abs = base_abs + parse_usize("y").unwrap_or(1).saturating_sub(1) as u64;
                 let mut affected = Vec::new();
                 let images = &self.images;
                 self.placements.retain(|p| {
@@ -1304,8 +1287,7 @@ impl KittyGraphics {
                         return true;
                     }
                     let (_, _, _, rows) = placement_grid_rect(p, images, cell_px);
-                    if target_abs >= p.abs_row
-                        && target_abs < p.abs_row.saturating_add(rows as u64)
+                    if target_abs >= p.abs_row && target_abs < p.abs_row.saturating_add(rows as u64)
                     {
                         affected.push(p.image_id);
                         false
@@ -1321,10 +1303,7 @@ impl KittyGraphics {
                 let z = get("z").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
                 let mut affected = Vec::new();
                 self.placements.retain(|p| {
-                    if !p.virtual_placeholder
-                        && p.alt_screen == alt_screen
-                        && p.z_index == z
-                    {
+                    if !p.virtual_placeholder && p.alt_screen == alt_screen && p.z_index == z {
                         affected.push(p.image_id);
                         false
                     } else {
@@ -1644,8 +1623,7 @@ fn composite_rect(
             }
             let denom = 255 * out_a;
             for c in 0..3 {
-                let num = src[si + c] as u32 * sa * 255
-                    + dst[di + c] as u32 * da * inv_sa;
+                let num = src[si + c] as u32 * sa * 255 + dst[di + c] as u32 * da * inv_sa;
                 dst[di + c] = ((num + denom / 2) / denom).min(255) as u8;
             }
             dst[di + 3] = out_a.min(255) as u8;
@@ -1674,9 +1652,7 @@ fn decode_payload(
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     };
-    let format = get("f")
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(32);
+    let format = get("f").and_then(|v| v.parse::<u32>().ok()).unwrap_or(32);
     let transmit = get("t").unwrap_or("d");
     let compressed = get("o").is_some_and(|v| v == "z");
     let bytes = if transmit == "d" {
@@ -1702,8 +1678,9 @@ fn decode_payload(
         bytes
     };
     match format {
-        24 | 32 => decode_raw(&bytes, format, get("s"), get("v"))
-            .ok_or("EDECODE:could not decode image"),
+        24 | 32 => {
+            decode_raw(&bytes, format, get("s"), get("v")).ok_or("EDECODE:could not decode image")
+        }
         100 => decode_png(&bytes).ok_or("EDECODE:could not decode image"),
         _ => Err("EDECODE:could not decode image"),
     }
@@ -1780,9 +1757,7 @@ fn path_allowed_by_roots(path: &Path, roots: &[PathBuf], reject_hidden: bool) ->
             };
             if reject_hidden
                 && relative.components().any(|component| match component {
-                    std::path::Component::Normal(part) => {
-                        part.to_string_lossy().starts_with('.')
-                    }
+                    std::path::Component::Normal(part) => part.to_string_lossy().starts_with('.'),
                     _ => false,
                 })
             {
@@ -1850,9 +1825,7 @@ fn load_external_payload(
         .unwrap_or_else(|| PathBuf::from(&guest_path));
     if matches!(transmit, "t" | "s") {
         if transmit == "t" {
-            let host_filename = host_path
-                .file_name()
-                .and_then(|name| name.to_str());
+            let host_filename = host_path.file_name().and_then(|name| name.to_str());
             if !host_filename.is_some_and(|name| name.contains("tty-graphics-protocol")) {
                 return Err("EPERM:temp file must contain tty-graphics-protocol");
             }
@@ -2067,13 +2040,16 @@ mod tests {
     #[test]
     fn placement_reply_with_id_and_placement_does_not_duplicate_image_id() {
         let mut graphics = KittyGraphics::new();
-        graphics.handle_apc(b"Ga=t,f=24,s=2,v=1,i=1;/wAAAP8A", (0, 0), 0, (10, 10), false);
+        graphics.handle_apc(
+            b"Ga=t,f=24,s=2,v=1,i=1;/wAAAP8A",
+            (0, 0),
+            0,
+            (10, 10),
+            false,
+        );
         graphics.responses.clear();
         graphics.handle_apc(b"Ga=p,i=1,p=2;", (0, 0), 0, (10, 10), false);
-        assert_eq!(
-            graphics.responses.concat(),
-            b"\x1b_Gi=1,p=2;OK\x1b\\"
-        );
+        assert_eq!(graphics.responses.concat(), b"\x1b_Gi=1,p=2;OK\x1b\\");
     }
 
     #[test]

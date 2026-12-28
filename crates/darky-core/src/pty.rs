@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -17,6 +17,7 @@ pub const GUEST_RUN: &str = "/run/darky";
 pub const GUEST_CACHE: &str = "/var/cache/darky";
 
 static ANDROID_STORAGE_ACCESS: AtomicBool = AtomicBool::new(false);
+static NEXT_MANAGER_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 /// Record whether Android shared storage (`/sdcard`) is currently accessible.
 /// Stored in an atomic rather than `std::env::set_var` so Android lifecycle
@@ -654,9 +655,7 @@ pub fn android_guest_launch_parts_env(
 }
 
 /// Spawn a non-interactive command inside the Android guest with piped output.
-pub fn spawn_android_guest_command(
-    guest_argv: &[String],
-) -> Result<std::process::Child, String> {
+pub fn spawn_android_guest_command(guest_argv: &[String]) -> Result<std::process::Child, String> {
     if !android_guest_active() {
         return Err("Android guest mode is not active".to_string());
     }
@@ -704,10 +703,14 @@ struct PtySession {
     pid: Option<u32>,
     reaped: bool,
     last_cwd: PathBuf,
+    /// Unique environment marker inherited by every process spawned in this
+    /// session, including detached `setsid` jobs that leave the process tree.
+    tag: String,
 }
 
 /// Owns every live PTY session in the app.
 pub struct PtyManager {
+    instance: u64,
     next_id: AtomicU32,
     sessions: Mutex<HashMap<u32, PtySession>>,
 }
@@ -721,6 +724,7 @@ impl Default for PtyManager {
 impl PtyManager {
     pub fn new() -> Self {
         Self {
+            instance: NEXT_MANAGER_INSTANCE.fetch_add(1, Ordering::Relaxed) + 1,
             next_id: AtomicU32::new(0),
             sessions: Mutex::new(HashMap::new()),
         }
@@ -819,12 +823,32 @@ impl PtyManager {
             })
             .map_err(|err| format!("could not open PTY: {err}"))?;
 
+        // Make the line discipline treat input as UTF-8 so erase (`^?`)
+        // removes a whole code point instead of one byte (for example Persian
+        // or emoji input through the IME).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(fd) = pair.master.as_raw_fd() {
+            unsafe {
+                let mut termios: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(fd, &mut termios) == 0 {
+                    termios.c_iflag |= libc::IUTF8 as libc::tcflag_t;
+                    let _ = libc::tcsetattr(fd, libc::TCSANOW, &termios);
+                }
+            }
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let tag = format!("{}-{}-{id}", std::process::id(), self.instance);
         let shell_option = shell.clone();
         let shell = Self::resolve_shell(shell.as_deref());
         let colorfgbg = if light_theme { "0;15" } else { "15;0" };
         let resolved_cwd = Self::resolve_cwd(cwd.as_deref());
         let profile_command: Option<Vec<String>> = command
-            .map(|cmd| cmd.into_iter().filter(|a| !a.contains('\0')).collect::<Vec<_>>())
+            .map(|cmd| {
+                cmd.into_iter()
+                    .filter(|a| !a.contains('\0'))
+                    .collect::<Vec<_>>()
+            })
             .filter(|cmd| !cmd.is_empty());
         let extra_env = env
             .into_iter()
@@ -854,6 +878,7 @@ impl PtyManager {
             for (key, value) in env {
                 builder.env(key, value);
             }
+            builder.env("DARKY_PTY_TAG", &tag);
             builder.cwd(host_cwd);
             builder
         } else {
@@ -875,6 +900,7 @@ impl PtyManager {
             for (key, value) in &extra_env {
                 cmd.env(key, value);
             }
+            cmd.env("DARKY_PTY_TAG", &tag);
             cmd.cwd(&resolved_cwd);
             cmd
         };
@@ -904,7 +930,6 @@ impl PtyManager {
         let pid = child.process_id();
         let child = Arc::new(Mutex::new(child));
 
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         // Unbounded queue: the writer thread applies backpressure all the way
         // to the PTY without the UI thread dropping input when the channel
         // would otherwise be full (e.g. large bracketed pastes).
@@ -995,6 +1020,7 @@ impl PtyManager {
                 pid,
                 reaped: false,
                 last_cwd: resolved_cwd,
+                tag,
             },
         );
         Ok(id)
@@ -1036,6 +1062,32 @@ impl PtyManager {
     #[cfg(not(unix))]
     pub fn flow_control_enabled(&self, _id: u32) -> bool {
         false
+    }
+
+    /// Whether the PTY line discipline has `IUTF8` enabled.
+    #[cfg(unix)]
+    pub fn utf8_input_enabled(&self, id: u32) -> bool {
+        let Ok(sessions) = self.sessions.lock() else {
+            return false;
+        };
+        let Some(session) = sessions.get(&id) else {
+            return false;
+        };
+        let Some(fd) = session.master.as_raw_fd() else {
+            return false;
+        };
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            (termios.c_iflag & libc::IUTF8 as libc::tcflag_t) != 0
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
     }
 
     pub fn write(&self, id: u32, data: &str) -> Result<(), String> {
@@ -1090,18 +1142,28 @@ impl PtyManager {
             .map_err(|err| format!("could not resize terminal: {err}"))
     }
 
-    /// Close a session without stalling the UI: send SIGHUP to the shell's
-    /// process group (so jobs can save state), then reap and escalate to
-    /// SIGKILL on a background thread if it does not exit.
+    /// Close a session without stalling the UI: drop the PTY master and send
+    /// SIGHUP immediately, then reap and escalate to SIGKILL on a background
+    /// thread if the shell or any descendant job does not exit.
     pub fn close(&self, id: u32) -> Result<(), String> {
         let session = {
             let mut sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
             sessions.remove(&id)
         };
         if let Some(session) = session {
+            let targets = collect_close_targets(&session);
+            // Close our ends first so the child sees EOF/HUP immediately.
+            drop(session.writer);
+            drop(session.master);
+            send_close_signal(&targets, libc_sighup());
+            let child = session.child;
+            let pid = session.pid;
+            let reaped = session.reaped;
             let _ = thread::Builder::new()
                 .name("darky-pty-reap".into())
-                .spawn(move || reap_session(session, Duration::from_millis(1500)));
+                .spawn(move || {
+                    reap_session(child, pid, reaped, targets, Duration::from_millis(500))
+                });
         }
         Ok(())
     }
@@ -1129,43 +1191,39 @@ impl PtyManager {
         };
         let mut live_children = Vec::with_capacity(drained.len());
         for session in drained {
+            let targets = collect_close_targets(&session);
             drop(session.writer);
             drop(session.master);
             if session.reaped {
+                send_close_signal(&targets, libc_sigkill());
                 continue;
             }
-            // Send SIGHUP by pid before touching the child mutex to reap it.
-            #[cfg(unix)]
-            if let Some(pid) = session.pid {
-                if pid > 1 && pid <= i32::MAX as u32 {
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGHUP);
-                    }
-                }
-            }
-            live_children.push((session.child, session.pid));
+            send_close_signal(&targets, libc_sighup());
+            live_children.push((session.child, session.pid, session.reaped, targets));
         }
         let deadline = Instant::now() + Duration::from_millis(500);
         while !live_children.is_empty() && Instant::now() < deadline {
-            live_children.retain(|(child, _)| match child.lock() {
-                Ok(mut child) => matches!(child.try_wait(), Ok(None)),
-                Err(_) => false,
+            live_children.retain(|(child, pid, _, targets)| {
+                let child_alive = match child.lock() {
+                    Ok(mut child) => matches!(child.try_wait(), Ok(None)),
+                    Err(_) => false,
+                };
+                child_alive || close_targets_any_alive(targets, *pid)
             });
             if !live_children.is_empty() {
                 thread::sleep(Duration::from_millis(15));
             }
         }
-        for (child_handle, pid) in live_children {
+        for (child_handle, pid, reaped, targets) in live_children {
             // `portable_pty`'s kill() sends SIGHUP and then sleeps for up to
             // 200 ms before escalating, so use SIGKILL directly here to keep
             // the shared deadline for every session. Signal by pid before
             // acquiring the child mutex to reap it.
-            #[cfg(unix)]
-            if let Some(pid) = pid {
-                if pid > 1 && pid <= i32::MAX as u32 {
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGKILL);
-                        libc::kill(pid as i32, libc::SIGKILL);
+            send_close_signal(&targets, libc_sigkill());
+            if !reaped {
+                if let Some(pid) = pid {
+                    if pid > 1 && pid <= i32::MAX as u32 {
+                        signal_pid_and_group(pid, libc_sigkill());
                     }
                 }
             }
@@ -1198,53 +1256,245 @@ impl PtyManager {
     }
 }
 
-/// Ask the child's process group to hang up, wait briefly for a clean exit,
-/// then kill it.
-fn reap_session(session: PtySession, grace: Duration) {
-    // Close our ends first so the child sees EOF/HUP immediately instead of
-    // staying blocked for the full grace period.
-    drop(session.writer);
-    drop(session.master);
-    if session.reaped {
-        return;
-    }
-    // Signal by pid before acquiring the child mutex to reap it.
-    #[cfg(unix)]
-    if let Some(pid) = session.pid {
-        if pid > 1 && pid <= i32::MAX as u32 {
-            // The shell is a session leader, so its pid is its process group id.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGHUP);
+/// Signal one process and its process group.
+#[cfg(unix)]
+fn signal_pid_and_group(pid: u32, signal: i32) {
+    if pid > 1 && pid <= i32::MAX as u32 {
+        let pid = pid as i32;
+        let own_pid = std::process::id() as i32;
+        let own_pgrp = unsafe { libc::getpgrp() };
+        unsafe {
+            if pid != own_pid && pid != own_pgrp {
+                libc::kill(-pid, signal);
+            }
+            if pid != own_pid {
+                libc::kill(pid, signal);
             }
         }
     }
+}
+
+#[cfg(not(unix))]
+fn signal_pid_and_group(_pid: u32, _signal: i32) {}
+
+#[cfg(unix)]
+fn libc_sighup() -> i32 {
+    libc::SIGHUP
+}
+
+#[cfg(unix)]
+fn libc_sigkill() -> i32 {
+    libc::SIGKILL
+}
+
+#[cfg(not(unix))]
+fn libc_sighup() -> i32 {
+    1
+}
+
+#[cfg(not(unix))]
+fn libc_sigkill() -> i32 {
+    9
+}
+
+/// Process ids and process groups that belong to a PTY session at close time.
+#[derive(Debug, Default)]
+struct CloseTargets {
+    pids: Vec<u32>,
+    pgids: Vec<i32>,
+}
+
+impl CloseTargets {
+    fn add_pid(&mut self, pid: u32) {
+        if pid > 1 && !self.pids.contains(&pid) {
+            self.pids.push(pid);
+        }
+    }
+
+    fn add_pgid(&mut self, pgid: i32) {
+        if pgid > 1 && !self.pgids.contains(&pgid) {
+            self.pgids.push(pgid);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_group_id(pid: u32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 5 (pgrp) follows `pid (comm) state ppid`; `comm` may contain
+    // spaces or parentheses, so parse after the final ')'.
+    let tail = stat.rsplit_once(')')?.1;
+    let mut fields = tail.split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    fields.next()?.parse::<i32>().ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn process_group_id(_pid: u32) -> Option<i32> {
+    None
+}
+
+/// Snapshot every process and process group controlled by a PTY session
+/// before the shell can exit and orphan foreground/background jobs.
+fn collect_close_targets(session: &PtySession) -> CloseTargets {
+    let mut targets = CloseTargets::default();
+    let own_pgrp = {
+        #[cfg(unix)]
+        {
+            unsafe { libc::getpgrp() }
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    };
+    #[cfg(unix)]
+    if let Some(fd) = session.master.as_raw_fd() {
+        let foreground = unsafe { libc::tcgetpgrp(fd) };
+        if foreground > 1 && foreground != own_pgrp {
+            targets.add_pgid(foreground);
+        }
+    }
+    let Some(pid) = session.pid else {
+        return targets;
+    };
+    let own_pid = std::process::id();
+    if pid <= 1 || pid == own_pid {
+        return targets;
+    }
+    targets.add_pid(pid);
+    for tagged in tagged_process_pids(&session.tag) {
+        if tagged != own_pid {
+            targets.add_pid(tagged);
+            if let Some(pgid) = process_group_id(tagged) {
+                if pgid != own_pgrp {
+                    targets.add_pgid(pgid);
+                }
+            }
+        }
+    }
+    if let Some(pgid) = process_group_id(pid) {
+        if pgid != own_pgrp {
+            targets.add_pgid(pgid);
+        }
+    } else if (pid as i32) != own_pgrp {
+        targets.add_pgid(pid as i32);
+    }
+    let mut stack = vec![pid];
+    let mut seen = 0usize;
+    while let Some(current) = stack.pop() {
+        if seen > 512 {
+            break;
+        }
+        seen += 1;
+        for child in direct_child_pids(current) {
+            if child <= 1 || child == own_pid {
+                continue;
+            }
+            targets.add_pid(child);
+            if let Some(pgid) = process_group_id(child) {
+                if pgid != own_pgrp {
+                    targets.add_pgid(pgid);
+                }
+            }
+            if (child as i32) != own_pgrp {
+                targets.add_pgid(child as i32);
+            }
+            stack.push(child);
+        }
+    }
+    targets
+}
+
+fn send_close_signal(targets: &CloseTargets, signal: i32) {
+    #[cfg(unix)]
+    {
+        let own_pgrp = unsafe { libc::getpgrp() };
+        for &pgid in &targets.pgids {
+            if pgid > 1 && pgid != own_pgrp {
+                unsafe {
+                    libc::kill(-pgid, signal);
+                }
+            }
+        }
+        for &pid in &targets.pids {
+            if pid > 1 && pid <= i32::MAX as u32 {
+                unsafe {
+                    libc::kill(pid as i32, signal);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (targets, signal);
+    }
+}
+
+fn close_targets_any_alive(targets: &CloseTargets, direct_pid: Option<u32>) -> bool {
+    #[cfg(unix)]
+    {
+        for &pid in &targets.pids {
+            if Some(pid) == direct_pid {
+                continue;
+            }
+            if pid > 1 && pid <= i32::MAX as u32 {
+                if unsafe { libc::kill(pid as i32, 0) } == 0 {
+                    return true;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EPERM) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (targets, direct_pid);
+        false
+    }
+}
+
+/// Ask the shell and every descendant job to hang up, wait briefly for a
+/// clean exit, then escalate to SIGKILL if anything remains.
+fn reap_session(
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    direct_pid: Option<u32>,
+    already_reaped: bool,
+    targets: CloseTargets,
+    grace: Duration,
+) {
     let deadline = Instant::now() + grace;
+    let mut direct_done = already_reaped;
     loop {
-        let state = match session.child.lock() {
-            Ok(mut child) => match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => 0,
-                Err(_) => 1,
-            },
-            Err(_) => 1,
-        };
-        if state != 0 || Instant::now() >= deadline {
+        if !direct_done {
+            direct_done = match child.lock() {
+                Ok(mut child) => match child.try_wait() {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    Err(_) => true,
+                },
+                Err(_) => true,
+            };
+        }
+        if direct_done && !close_targets_any_alive(&targets, direct_pid) {
+            return;
+        }
+        if Instant::now() >= deadline {
             break;
         }
         thread::sleep(Duration::from_millis(20));
     }
-    #[cfg(unix)]
-    if let Some(pid) = session.pid {
-        if pid > 1 && pid <= i32::MAX as u32 {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
-        }
+    send_close_signal(&targets, libc_sigkill());
+    if let Some(pid) = direct_pid {
+        signal_pid_and_group(pid, libc_sigkill());
     }
     let kill_deadline = Instant::now() + Duration::from_millis(500);
     loop {
-        let done = match session.child.lock() {
+        let done = match child.lock() {
             Ok(mut child) => match child.try_wait() {
                 Ok(Some(_)) => true,
                 Ok(None) => false,
@@ -1258,17 +1508,16 @@ fn reap_session(session: PtySession, grace: Duration) {
         thread::sleep(Duration::from_millis(10));
     }
     #[cfg(not(unix))]
-    if let Ok(mut child) = session.child.lock() {
+    if let Ok(mut child) = child.lock() {
         let _ = child.kill();
     }
     #[cfg(unix)]
-    if session.pid.is_none() {
-        if let Ok(mut child) = session.child.lock() {
+    if direct_pid.is_none() {
+        if let Ok(mut child) = child.lock() {
             let _ = child.kill();
         }
     }
 }
-
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_process_cwd(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
@@ -1277,6 +1526,41 @@ fn read_process_cwd(pid: u32) -> Option<PathBuf> {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn read_process_cwd(_pid: u32) -> Option<PathBuf> {
     None
+}
+
+/// Find processes that inherited this PTY session's marker environment
+/// variable. This catches detached `setsid` jobs that were reparented away
+/// from the shell and therefore no longer appear in its `/proc` descendant
+/// tree or process group.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn tagged_process_pids(tag: &str) -> Vec<u32> {
+    let needle = format!("DARKY_PTY_TAG={tag}");
+    let needle = needle.as_bytes();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
+            continue;
+        };
+        if environ.split(|byte| *byte == 0).any(|item| item == needle) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn tagged_process_pids(_tag: &str) -> Vec<u32> {
+    Vec::new()
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1641,7 +1925,10 @@ mod tests {
             Some("<-0500>+05:00")
         );
         assert_eq!(normalize_timezone_id("UTC").as_deref(), Some("UTC"));
-        assert_eq!(normalize_timezone_id("UTC+0330").as_deref(), Some("<+0330>-03:30"));
+        assert_eq!(
+            normalize_timezone_id("UTC+0330").as_deref(),
+            Some("<+0330>-03:30")
+        );
         assert_eq!(normalize_timezone_id("../etc/passwd"), None);
         assert_eq!(normalize_timezone_id(""), None);
         assert_eq!(normalize_timezone_id("GMT+bad"), None);
@@ -1698,8 +1985,7 @@ mod tests {
                 Some(vec![
                     "/bin/sh".to_string(),
                     "-c".to_string(),
-                    "stty raw -echo; printf 'READY\\n'; sleep 1; head -c 4000 | wc -c"
-                        .to_string(),
+                    "stty raw -echo; printf 'READY\\n'; sleep 1; head -c 4000 | wc -c".to_string(),
                 ]),
                 Vec::new(),
                 80,
@@ -1792,4 +2078,112 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pty_enables_utf8_input_discipline() {
+        let manager = PtyManager::new();
+        let id = manager
+            .spawn(
+                Some("/bin/sh".to_string()),
+                None,
+                None,
+                Vec::new(),
+                80,
+                24,
+                0,
+                0,
+                false,
+                |_| {},
+            )
+            .expect("spawn shell");
+        assert!(
+            manager.utf8_input_enabled(id),
+            "PTY c_iflag must include IUTF8"
+        );
+        manager.close(id).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pid_is_running(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, tail)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let state = tail.split_whitespace().next().unwrap_or("Z");
+        state != "Z"
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pty_close_kills_hup_ignoring_foreground_job_without_blocking() {
+        let manager = PtyManager::new();
+        let pid_file = std::env::temp_dir().join(format!(
+            "darky-pty-job-{}-{}.pid",
+            std::process::id(),
+            manager.next_id.load(Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        let (tx, rx) = mpsc::channel();
+        let id = manager
+            .spawn(
+                Some("/bin/sh".to_string()),
+                None,
+                None,
+                Vec::new(),
+                80,
+                24,
+                0,
+                0,
+                false,
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .expect("spawn shell");
+        let command = format!(
+            "trap '' HUP; setsid sh -c 'trap \"\" HUP; printf \"%s\\n\" $$ > {}; while :; do :; done' >/dev/null 2>&1 & printf 'DARKY_HUP_READY\\n'; while :; do :; done\n",
+            pid_file.display()
+        );
+        manager.write(id, &command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut ready = false;
+        let mut child_pid = None;
+        while Instant::now() < deadline && (!ready || child_pid.is_none()) {
+            if let Ok(PtyEvent::Data { data }) = rx.recv_timeout(Duration::from_millis(100)) {
+                if String::from_utf8_lossy(&data).contains("DARKY_HUP_READY") {
+                    ready = true;
+                }
+            }
+            if child_pid.is_none() {
+                child_pid = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<u32>().ok());
+            }
+        }
+        assert!(ready, "shell did not become ready");
+        let child_pid = child_pid.expect("setsid child pid file not written");
+        assert!(
+            pid_is_running(child_pid),
+            "detached HUP-ignoring child should be running"
+        );
+
+        let started = Instant::now();
+        manager.close(id).unwrap();
+        let close_elapsed = started.elapsed();
+        assert!(
+            close_elapsed < Duration::from_millis(250),
+            "close() blocked for {close_elapsed:?}"
+        );
+
+        let exit_deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < exit_deadline && pid_is_running(child_pid) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !pid_is_running(child_pid),
+            "detached HUP-ignoring job {child_pid} survived close()"
+        );
+        let _ = std::fs::remove_file(&pid_file);
+    }
 }

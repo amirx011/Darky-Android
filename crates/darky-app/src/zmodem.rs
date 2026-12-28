@@ -127,6 +127,7 @@ pub(crate) fn scan_chunk(
 
 pub struct ZmodemBridge {
     pub tab_id: usize,
+    pub pty_id: u32,
     pub kind: ZmodemKind,
     pub detail: String,
     stdin: Option<ChildStdin>,
@@ -206,33 +207,26 @@ fn spawn_tool(
     }
 }
 
-/// Strip repeated ZModem initiation headers while a confirmation modal or the
-/// Android file picker is pending so they never leak into terminal output.
-/// Incomplete marker/frame prefixes are held in `tail` for the next chunk.
-pub fn strip_pending_headers(
-    tail: &mut Vec<u8>,
-    incoming: &[u8],
-    kind: ZmodemKind,
-) -> Vec<u8> {
-    let marker = match kind {
-        ZmodemKind::Download => DOWNLOAD_MARKER,
-        ZmodemKind::Upload => UPLOAD_MARKER,
-    };
+fn strip_pending_markers(tail: &mut Vec<u8>, incoming: &[u8], markers: &[&[u8]]) -> Vec<u8> {
     let mut combined = std::mem::take(tail);
     combined.extend_from_slice(incoming);
     let mut visible = Vec::with_capacity(combined.len());
     let mut i = 0;
     while i < combined.len() {
         let rest = &combined[i..];
-        if rest.starts_with(marker) {
+        if let Some(marker) = markers.iter().find(|marker| rest.starts_with(marker)) {
             if rest.len() < HEADER_FRAME_LEN {
                 tail.extend_from_slice(rest);
                 break;
             }
+            let _ = marker;
             i += HEADER_FRAME_LEN;
             continue;
         }
-        if rest.len() < marker.len() && marker.starts_with(rest) {
+        let marker_prefix = markers
+            .iter()
+            .any(|marker| rest.len() < marker.len() && marker.starts_with(rest));
+        if marker_prefix {
             tail.extend_from_slice(rest);
             break;
         }
@@ -240,6 +234,24 @@ pub fn strip_pending_headers(
         i += 1;
     }
     visible
+}
+
+/// Strip repeated ZModem initiation headers while a confirmation modal or the
+/// Android file picker is pending so they never leak into terminal output.
+/// Incomplete marker/frame prefixes are held in `tail` for the next chunk.
+pub fn strip_pending_headers(tail: &mut Vec<u8>, incoming: &[u8], kind: ZmodemKind) -> Vec<u8> {
+    let marker = match kind {
+        ZmodemKind::Download => DOWNLOAD_MARKER,
+        ZmodemKind::Upload => UPLOAD_MARKER,
+    };
+    strip_pending_markers(tail, incoming, &[marker])
+}
+
+/// Strip queued ZModem initiation headers of either direction during the
+/// short post-cancel/post-failure grace window. Any split marker or frame
+/// prefix stays in `tail` for the next chunk.
+pub(crate) fn strip_any_pending_headers(tail: &mut Vec<u8>, incoming: &[u8]) -> Vec<u8> {
+    strip_pending_markers(tail, incoming, &[DOWNLOAD_MARKER, UPLOAD_MARKER])
 }
 
 impl ZmodemBridge {
@@ -293,6 +305,7 @@ impl ZmodemBridge {
             })?;
         Ok(Self {
             tab_id,
+            pty_id,
             kind: if download {
                 ZmodemKind::Download
             } else {
@@ -316,16 +329,7 @@ impl ZmodemBridge {
         let detail = guest_cwd
             .map(str::to_string)
             .unwrap_or_else(|| host_dir.display().to_string());
-        Self::spawn(
-            true,
-            tab_id,
-            pty_id,
-            pty,
-            host_dir,
-            guest_cwd,
-            None,
-            detail,
-        )
+        Self::spawn(true, tab_id, pty_id, pty, host_dir, guest_cwd, None, detail)
     }
 
     /// Send `host_file` to the guest receiver. `guest_file` is the path the
@@ -341,14 +345,7 @@ impl ZmodemBridge {
             .map(str::to_string)
             .unwrap_or_else(|| host_file.display().to_string());
         Self::spawn(
-            false,
-            tab_id,
-            pty_id,
-            pty,
-            host_file,
-            None,
-            guest_file,
-            detail,
+            false, tab_id, pty_id, pty, host_file, None, guest_file, detail,
         )
     }
 
@@ -367,12 +364,32 @@ impl ZmodemBridge {
         self.done.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_stub(tab_id: usize, pty_id: u32, exit_code: i32) -> Self {
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("exit {exit_code}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn test bridge");
+        Self {
+            tab_id,
+            pty_id,
+            kind: ZmodemKind::Upload,
+            detail: "test".to_string(),
+            stdin: None,
+            child,
+            done: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
     pub fn finish(mut self) -> Option<std::process::ExitStatus> {
         self.stdin.take();
         // The relay reader sees stdout EOF as the tool exits; give the child
         // a short grace period so its real exit status can be observed.
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => return Some(status),
@@ -477,13 +494,7 @@ mod tests {
         assert_eq!(download.get_current_dir(), Some(host));
 
         let upload_file = "/tmp/-dangerous; rm -rf /";
-        let upload = spawn_tool(
-            false,
-            Path::new(upload_file),
-            None,
-            Some(upload_file),
-        )
-        .unwrap();
+        let upload = spawn_tool(false, Path::new(upload_file), None, Some(upload_file)).unwrap();
         assert_eq!(upload.get_program(), "sz");
         let args: Vec<_> = upload
             .get_args()
@@ -536,5 +547,27 @@ mod tests {
             CANCEL_SEQUENCE,
             b"\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r"
         );
+    }
+    #[test]
+    fn strips_either_pending_header_across_split_chunks() {
+        let mut tail = Vec::new();
+        let mut chunk = b"before ".to_vec();
+        // Split an upload header across two reads.
+        chunk.extend_from_slice(&UPLOAD_MARKER[..5]);
+        let mut visible = strip_any_pending_headers(&mut tail, &chunk);
+        assert_eq!(visible, b"before ");
+        let mut second = UPLOAD_MARKER[5..].to_vec();
+        second.extend_from_slice(&[b'0'; 14]);
+        second.extend_from_slice(b"middle ");
+        second.extend_from_slice(DOWNLOAD_MARKER);
+        second.extend_from_slice(&[b'0'; 14]);
+        second.extend_from_slice(b"after");
+        visible.extend_from_slice(&strip_any_pending_headers(&mut tail, &second));
+        let text = String::from_utf8_lossy(&visible);
+        assert!(!text.contains("**\x18"), "markers survived: {text:?}");
+        assert!(text.contains("before "));
+        assert!(text.contains("middle "));
+        assert!(text.contains("after"));
+        assert!(tail.is_empty());
     }
 }

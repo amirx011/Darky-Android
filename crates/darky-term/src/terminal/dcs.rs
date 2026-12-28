@@ -5,13 +5,9 @@ impl Terminal {
         if bytes.first() == Some(&b'G') {
             let cursor = self.cursor_position();
             let absolute = self.scrolled_lines + cursor.1 as u64;
-            let advance = self.graphics.handle_apc(
-                bytes,
-                cursor,
-                absolute,
-                self.cell_px,
-                self.alt_active,
-            );
+            let advance =
+                self.graphics
+                    .handle_apc(bytes, cursor, absolute, self.cell_px, self.alt_active);
             if let Some((cols, rows, true)) = advance {
                 let cols_n = self.cols.max(1) as u64;
                 let rows_n = self.rows.max(1) as u64;
@@ -121,9 +117,7 @@ impl Terminal {
         }
         if let Some(q_pos) = bytes.iter().position(|&b| b == b'q') {
             let header = &bytes[..q_pos];
-            let valid_header = header
-                .iter()
-                .all(|b| b.is_ascii_digit() || *b == b';');
+            let valid_header = header.iter().all(|b| b.is_ascii_digit() || *b == b';');
             if valid_header {
                 self.handle_sixel(bytes);
             }
@@ -169,4 +163,3 @@ impl Terminal {
         self.mark_all_dirty();
     }
 }
-

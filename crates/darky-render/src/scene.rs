@@ -258,10 +258,8 @@ mod tests {
 
     #[test]
     fn quad_procedural_builder_sets_kind_and_pattern() {
-        let quad = Quad::rect(0.0, 0.0, 8.0, 16.0, [1.0; 4]).procedural(
-            ProceduralKind::Braille,
-            [0.0, 1.0, 0x2801 as f32, 0.0],
-        );
+        let quad = Quad::rect(0.0, 0.0, 8.0, 16.0, [1.0; 4])
+            .procedural(ProceduralKind::Braille, [0.0, 1.0, 0x2801 as f32, 0.0]);
         assert_eq!(quad.procedural, ProceduralKind::Braille);
         assert_eq!(quad.pattern[2], 0x2801 as f32);
     }

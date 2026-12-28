@@ -439,12 +439,7 @@ impl<'a> FrameBuilder<'a> {
                 let natural_pw = natural_tw + 16.0 * s;
                 let pw = natural_pw.min(usable);
                 let shown = if natural_pw > pw {
-                    self.elide(
-                        &label,
-                        FontFamily::Ui,
-                        pill_font,
-                        (pw - 16.0 * s).max(1.0),
-                    )
+                    self.elide(&label, FontFamily::Ui, pill_font, (pw - 16.0 * s).max(1.0))
                 } else {
                     label.clone()
                 };
@@ -453,7 +448,12 @@ impl<'a> FrameBuilder<'a> {
                 } else {
                     tabs_left.min((tabs_right - pw).max(tabs_left))
                 };
-                let pill_clip = (tabs_left, pill_y, tabs_right.max(tabs_left), pill_y + pill_h);
+                let pill_clip = (
+                    tabs_left,
+                    pill_y,
+                    tabs_right.max(tabs_left),
+                    pill_y + pill_h,
+                );
                 self.bordered(
                     px,
                     pill_y,
@@ -478,7 +478,8 @@ impl<'a> FrameBuilder<'a> {
                 if rtl {
                     tabs_right = (tabs_right - pw - pill_gap).max(tabs_left + min_tabs_w);
                 } else {
-                    tabs_left = (tabs_left + pw + pill_gap).min((tabs_right - min_tabs_w).max(tabs_left));
+                    tabs_left =
+                        (tabs_left + pw + pill_gap).min((tabs_right - min_tabs_w).max(tabs_left));
                 }
             }
         }
@@ -520,14 +521,7 @@ impl<'a> FrameBuilder<'a> {
             if tab.read_only {
                 status_w += 13.0 * s;
             }
-            let w = (pad_l
-                + icon_w
-                + icon_gap
-                + tw
-                + status_w
-                + 4.0 * s
-                + close_w
-                + pad_r)
+            let w = (pad_l + icon_w + icon_gap + tw + status_w + 4.0 * s + close_w + pad_r)
                 .clamp(84.0 * s, max_w);
             natural.push(w);
         }
@@ -671,12 +665,7 @@ impl<'a> FrameBuilder<'a> {
                 let right = rect.right() - close_w - pad_r - 2.0 * s - status_w;
                 (left, (right - left).max(0.0), Align::Start)
             };
-            let clip = Rect::new(
-                title_left,
-                rect.y,
-                title_avail,
-                rect.h,
-            );
+            let clip = Rect::new(title_left, rect.y, title_avail, rect.h);
             let fallback = self.msg().default_tab;
             let title = if self.tabs[i].title.is_empty() {
                 fallback
@@ -909,11 +898,7 @@ impl<'a> FrameBuilder<'a> {
         let s = self.s();
         let rtl = self.layout.rtl;
         let align = if rtl { Align::End } else { Align::Start };
-        let backdrop_h = if self.layout.mobile && self.layout.keybar.h > 0.0 {
-            self.layout.keybar.y.max(0.0)
-        } else {
-            self.layout.height
-        };
+        let backdrop_h = (self.layout.height - self.layout.insets.bottom).max(0.0);
         let area = Rect::new(0.0, 0.0, self.layout.width, backdrop_h);
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.38]);
         self.register(area, HitAction::TabListDismiss, None);
@@ -923,15 +908,14 @@ impl<'a> FrameBuilder<'a> {
         let header_h = 46.0 * s;
         let footer_h = 36.0 * s;
         let pad = 10.0 * s;
-        let max_rows = (((avail.h - header_h - footer_h - pad) / row_h).floor() as i32)
-            .clamp(1, 16) as usize;
+        let max_rows =
+            (((avail.h - header_h - footer_h - pad) / row_h).floor() as i32).clamp(1, 16) as usize;
         let visible = n.min(max_rows);
         let scroll = self.ui.tab_list_scroll.min(n.saturating_sub(visible));
         self.ui.tab_list_scroll = scroll;
         self.ui.tab_list_visible = visible;
         let h = header_h + visible as f32 * row_h + footer_h;
-        let x = ((self.layout.width - w) * 0.5)
-            .clamp(avail.x, (avail.right() - w).max(avail.x));
+        let x = ((self.layout.width - w) * 0.5).clamp(avail.x, (avail.right() - w).max(avail.x));
         let preferred_y = (self.layout.height * 0.16).max(24.0 * s);
         let y = preferred_y.clamp(avail.y, (avail.bottom() - h).max(avail.y));
         self.bordered(
@@ -968,7 +952,12 @@ impl<'a> FrameBuilder<'a> {
             close_btn.x - 8.0 * s
         };
         self.text_aligned(
-            Rect::new(title_left, y + 12.0 * s, (title_right - title_left).max(1.0), 15.0 * s * 1.35),
+            Rect::new(
+                title_left,
+                y + 12.0 * s,
+                (title_right - title_left).max(1.0),
+                15.0 * s * 1.35,
+            ),
             title,
             15.0 * s,
             col(self.colors.fg, 0.98),
@@ -1074,11 +1063,7 @@ impl<'a> FrameBuilder<'a> {
                 Some((rect.x, rect.y, rect.right(), rect.bottom())),
             );
             let row_close = Rect::new(
-                if rtl {
-                    rect.x
-                } else {
-                    rect.right() - close_w
-                },
+                if rtl { rect.x } else { rect.right() - close_w },
                 rect.center_y() - close_w * 0.5,
                 close_w,
                 close_w,
@@ -1260,236 +1245,6 @@ impl<'a> FrameBuilder<'a> {
             &label,
             false,
             Some(clip.tuple()),
-        );
-    }
-
-    /// Android bottom accessory bar: configurable rows of keys, sticky
-    /// modifiers, clipboard and horizontal scrolling for wide rows.
-    pub(crate) fn draw_keybar(&mut self) {
-        let s = self.s();
-        let bar = self.layout.keybar;
-        if bar.h <= 0.0 {
-            return;
-        }
-        let c = self.colors;
-        let tool_bg = if c.light {
-            mix_rgb(c.bg, [255, 255, 255], 0.35)
-        } else {
-            mix_rgb(c.bg, [255, 255, 255], 0.06)
-        };
-        self.quad(bar.x, bar.y, bar.w, bar.h, col(tool_bg, 1.0));
-        self.quad(bar.x, bar.y, bar.w, 1.0 * s, c.control_border);
-
-        let msg = self.msg();
-        let pages = self.keybar.page_count() as u8;
-        let page = self.keybar.page_index(self.ui.mobile_keybar_page) as u8;
-        self.ui.mobile_keybar_page = page;
-        let rows: Vec<Vec<MobileKey>> = self.keybar.rows_for_page(page).to_vec();
-        if rows.is_empty() {
-            return;
-        }
-        let margin = 5.0 * s;
-        let gap = 3.0 * s;
-        let row_h = 34.0 * s;
-        let row_gap = 3.0 * s;
-        let rows_h = rows.len() as f32 * row_h
-            + rows.len().saturating_sub(1) as f32 * row_gap;
-        let top = bar.y + ((bar.h - rows_h) * 0.5).max(0.0);
-        let font = 11.0 * s;
-        let show_page_switcher = pages > 1;
-        let page_w = if show_page_switcher { 46.0 * s } else { 0.0 };
-        let page_gap = if show_page_switcher { gap } else { 0.0 };
-        let avail_x = if self.layout.rtl {
-            bar.x + margin + page_w + page_gap
-        } else {
-            bar.x + margin
-        };
-        let avail_w = (bar.w - margin * 2.0 - page_w - page_gap).max(1.0);
-
-        struct RowSpec {
-            key: MobileKey,
-            label: String,
-            family: FontFamily,
-            width: f32,
-        }
-        let mut specs: Vec<Vec<RowSpec>> = Vec::with_capacity(rows.len());
-        let mut max_scroll = 0.0_f32;
-        for row in &rows {
-            let mut out = Vec::with_capacity(row.len());
-            let mut content = gap * row.len().saturating_sub(1) as f32;
-            for &key in row {
-                let label = match key {
-                    MobileKey::Copy => msg.copy_action.to_string(),
-                    MobileKey::Paste => msg.paste_action.to_string(),
-                    MobileKey::Hints => msg.key_hints.to_string(),
-                    MobileKey::Zoom => msg.key_zoom.to_string(),
-                    MobileKey::Broadcast => msg.key_broadcast.to_string(),
-                    MobileKey::ReadOnly => msg.key_read_only.to_string(),
-                    _ => crate::mobile_key_label(key),
-                };
-                let family = match key {
-                    MobileKey::Left
-                    | MobileKey::Up
-                    | MobileKey::Down
-                    | MobileKey::Right
-                    | MobileKey::Pipe
-                    | MobileKey::Slash
-                    | MobileKey::Tilde
-                    | MobileKey::Minus
-                    | MobileKey::Backslash
-                    | MobileKey::BraceOpen
-                    | MobileKey::BraceClose
-                    | MobileKey::Colon
-                    | MobileKey::Char(_) => FontFamily::Mono,
-                    _ => FontFamily::Ui,
-                };
-                let natural =
-                    (self.measure_w(&label, family, font) + 14.0 * s).clamp(30.0 * s, 112.0 * s);
-                content += natural;
-                out.push(RowSpec {
-                    key,
-                    label,
-                    family,
-                    width: natural,
-                });
-            }
-            let overflow = (content - avail_w).max(0.0);
-            max_scroll = max_scroll.max(overflow);
-            if overflow <= 0.0 && !out.is_empty() {
-                let extra = (avail_w - content) / out.len() as f32;
-                for spec in &mut out {
-                    spec.width += extra;
-                }
-            }
-            specs.push(out);
-        }
-        self.ui.keybar_max_scroll = max_scroll;
-        self.ui.keybar_scroll = self.ui.keybar_scroll.clamp(0.0, max_scroll);
-        if max_scroll <= 0.0 {
-            self.ui.keybar_scroll = 0.0;
-        }
-        let scroll = self.ui.keybar_scroll;
-        let rtl = self.layout.rtl;
-
-        for (row_index, row) in specs.into_iter().enumerate() {
-            let row_y = top + row_index as f32 * (row_h + row_gap);
-            let clip = Rect::new(avail_x, row_y, avail_w, row_h);
-            let mut x = avail_x - scroll;
-            for spec in row {
-                let rect = Rect::new(x, row_y, spec.width, row_h);
-                x += spec.width + gap;
-                if rect.right() <= clip.x || rect.x >= clip.right() {
-                    continue;
-                }
-                let active = match spec.key {
-                    MobileKey::Ctrl => self.ui.mobile_ctrl,
-                    MobileKey::Alt => self.ui.mobile_alt,
-                    MobileKey::Shift => self.ui.mobile_shift,
-                    MobileKey::Super => self.ui.mobile_super,
-                    MobileKey::Keyboard => self.ui.mobile_keyboard,
-                    MobileKey::Zoom => self.overlays.zoomed,
-                    MobileKey::Broadcast => self.overlays.broadcast,
-                    MobileKey::ReadOnly => self
-                        .tabs
-                        .get(self.active)
-                        .is_some_and(|tab| tab.read_only),
-                    MobileKey::Hints => self.overlays.hints.is_some(),
-                    _ => false,
-                };
-                let sticky = match spec.key {
-                    MobileKey::Ctrl => self.ui.mobile_ctrl_sticky,
-                    MobileKey::Alt => self.ui.mobile_alt_sticky,
-                    MobileKey::Shift => self.ui.mobile_shift_sticky,
-                    _ => false,
-                };
-                let hovered = self
-                    .ui
-                    .hover
-                    .is_some_and(|(hx, hy)| rect.contains(hx, hy) && clip.contains(hx, hy));
-                let fill = if active {
-                    self.colors.accent_bg
-                } else if hovered {
-                    self.colors.control_bg_hover
-                } else {
-                    self.colors.control_bg
-                };
-                self.rounded(rect.x, rect.y, rect.w, rect.h, 7.0 * s, fill);
-                if sticky {
-                    self.quad(
-                        rect.x + 4.0 * s,
-                        rect.bottom() - 3.0 * s,
-                        rect.w - 8.0 * s,
-                        1.5 * s,
-                        col(c.accent, 1.0),
-                    );
-                }
-                let text_color = if active {
-                    col(c.accent, 1.0)
-                } else {
-                    col(c.fg, 0.92)
-                };
-                let max_text_w = (rect.w - 4.0 * s).max(1.0);
-                let mut label_font = font;
-                let mut tw = self.measure_w(&spec.label, spec.family, label_font);
-                while tw > max_text_w && label_font > 7.0 * s {
-                    label_font = (label_font - 0.5 * s).max(7.0 * s);
-                    tw = self.measure_w(&spec.label, spec.family, label_font);
-                }
-                let line_h = label_font * 1.35;
-                self.text(
-                    rect.x + (rect.w - tw) * 0.5,
-                    rect.y + (rect.h - line_h) * 0.5,
-                    label_font,
-                    text_color,
-                    spec.family,
-                    &spec.label,
-                    active,
-                    Some(clip.tuple()),
-                );
-                self.register(rect, HitAction::MobileKey(spec.key), Some(clip));
-            }
-        }
-
-        if !show_page_switcher {
-            return;
-        }
-        // Page switcher stays fixed while rows scroll horizontally.
-        let page_x = if rtl {
-            bar.x + margin
-        } else {
-            bar.right() - margin - page_w
-        };
-        let page_rect = Rect::new(page_x, top, page_w, rows_h);
-        let hovered = self.hovered(&page_rect);
-        self.rounded(
-            page_rect.x,
-            page_rect.y,
-            page_rect.w,
-            page_rect.h,
-            7.0 * s,
-            if hovered {
-                self.colors.control_bg_hover
-            } else {
-                self.colors.control_bg
-            },
-        );
-        let page_label = format!("{}/{}", page + 1, pages);
-        let tw = self.measure_w(&page_label, FontFamily::Ui, font);
-        let line_h = font * 1.35;
-        self.text(
-            page_rect.x + (page_rect.w - tw) * 0.5,
-            page_rect.y + (page_rect.h - line_h) * 0.5,
-            font,
-            col(c.fg, 0.78),
-            FontFamily::Ui,
-            &page_label,
-            false,
-            Some(page_rect.tuple()),
-        );
-        self.register(
-            page_rect,
-            HitAction::KeybarPage((page + 1) % pages.max(1)),
-            None,
         );
     }
 

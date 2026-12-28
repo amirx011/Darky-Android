@@ -38,11 +38,8 @@ impl Terminal {
 
         let alt = input.mods & KITTY_MOD_ALT != 0;
         let ctrl = input.mods & KITTY_MOD_CTRL != 0;
-        let meta = input.mods
-            & (KITTY_MOD_SUPER | KITTY_MOD_META | KITTY_MOD_HYPER)
-            != 0;
-        let meta_escape = (alt && self.alt_sends_escape)
-            || (meta && self.meta_sends_escape);
+        let meta = input.mods & (KITTY_MOD_SUPER | KITTY_MOD_META | KITTY_MOD_HYPER) != 0;
+        let meta_escape = (alt && self.alt_sends_escape) || (meta && self.meta_sends_escape);
 
         // Legacy encoding.
         let code = input.code;
@@ -100,7 +97,11 @@ impl Terminal {
     }
 
     fn backspace_byte(&self) -> u8 {
-        if self.backarrow_bs { 0x08 } else { 0x7f }
+        if self.backarrow_bs {
+            0x08
+        } else {
+            0x7f
+        }
     }
 
     /// Encode a numpad key in legacy/DEC keypad mode. Returns `None` when the
@@ -129,7 +130,8 @@ impl Terminal {
                 KeypadKey::Comma => b'l',
                 KeypadKey::Digit(_) => unreachable!(),
             };
-            if input.mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT | KITTY_MOD_SUPER | KITTY_MOD_META) == 0 {
+            if input.mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT | KITTY_MOD_SUPER | KITTY_MOD_META) == 0
+            {
                 return Some(vec![0x1b, b'O', final_byte]);
             }
         }
@@ -160,9 +162,7 @@ impl Terminal {
         let bytes = text?;
         let mut out = Vec::new();
         let alt = input.mods & KITTY_MOD_ALT != 0;
-        let meta = input.mods
-            & (KITTY_MOD_SUPER | KITTY_MOD_META | KITTY_MOD_HYPER)
-            != 0;
+        let meta = input.mods & (KITTY_MOD_SUPER | KITTY_MOD_META | KITTY_MOD_HYPER) != 0;
         if (alt && self.alt_sends_escape) || (meta && self.meta_sends_escape) {
             out.push(0x1b);
         }
@@ -223,10 +223,7 @@ fn keypad_key(input: &KeyInput) -> Option<KeypadKey> {
     if from_code.is_some() {
         return from_code;
     }
-    let ch = input
-        .text
-        .as_ref()
-        .and_then(|text| text.chars().next())?;
+    let ch = input.text.as_ref().and_then(|text| text.chars().next())?;
     match ch {
         '0'..='9' => Some(KeypadKey::Digit((ch as u32 - '0' as u32) as u8)),
         '.' => Some(KeypadKey::Decimal),
@@ -398,7 +395,9 @@ pub(crate) fn encode_modify_other_keys(input: &KeyInput) -> Option<Vec<u8>> {
         KITTY_KEY_ESCAPE | KITTY_KEY_ENTER | KITTY_KEY_TAB | KITTY_KEY_BACKSPACE
     );
     let text_char = input.text.as_ref().and_then(|t| t.chars().next());
-    let non_plain_mod = mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT | KITTY_MOD_SUPER | KITTY_MOD_META | KITTY_MOD_HYPER) != 0;
+    let non_plain_mod = mods
+        & (KITTY_MOD_CTRL | KITTY_MOD_ALT | KITTY_MOD_SUPER | KITTY_MOD_META | KITTY_MOD_HYPER)
+        != 0;
     let ambiguous_printable = text_char.is_some_and(|c| !c.is_control()) && non_plain_mod;
     if !basic_special && !ambiguous_printable {
         return None;

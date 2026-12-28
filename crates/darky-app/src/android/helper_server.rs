@@ -444,7 +444,9 @@ fn run_guest_package_command_interruptible(
         if HELPER_SHUTDOWN.load(Ordering::SeqCst) || client_disconnected(stream) {
             interrupted = true;
             let _ = child.kill();
-            break child.wait().map_err(|err| format!("could not reap install command: {err}"));
+            break child
+                .wait()
+                .map_err(|err| format!("could not reap install command: {err}"));
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -460,9 +462,7 @@ fn run_guest_package_command_interruptible(
     let stdout = stdout_thread.join().unwrap_or_default();
     let mut stderr = stderr_thread.join().unwrap_or_default();
     let status = status?;
-    if interrupted
-        && !String::from_utf8_lossy(&stderr).contains("interrupted")
-    {
+    if interrupted && !String::from_utf8_lossy(&stderr).contains("interrupted") {
         if !stderr.is_empty() && !stderr.ends_with(b"\n") {
             stderr.push(b'\n');
         }
@@ -540,7 +540,9 @@ fn dispatch_install_pack(
     })
 }
 
-pub(crate) fn read_helper_command(stream: &mut UnixStream) -> Result<(String, bool), (bool, String)> {
+pub(crate) fn read_helper_command(
+    stream: &mut UnixStream,
+) -> Result<(String, bool), (bool, String)> {
     let mut prefix = [0u8; 4];
     let mut filled = 0;
     while filled < prefix.len() {
@@ -551,20 +553,14 @@ pub(crate) fn read_helper_command(stream: &mut UnixStream) -> Result<(String, bo
                     .iter()
                     .position(|byte| *byte == 0)
                     .unwrap_or(filled);
-                return Ok((
-                    String::from_utf8_lossy(&prefix[..end]).into_owned(),
-                    false,
-                ));
+                return Ok((String::from_utf8_lossy(&prefix[..end]).into_owned(), false));
             }
             Ok(n) => {
                 filled += n;
                 // A legacy short command ending in NUL (e.g. "ls\0") fits
                 // inside the prefix; don't block waiting for more bytes.
                 if let Some(end) = prefix[..filled].iter().position(|byte| *byte == 0) {
-                    return Ok((
-                        String::from_utf8_lossy(&prefix[..end]).into_owned(),
-                        false,
-                    ));
+                    return Ok((String::from_utf8_lossy(&prefix[..end]).into_owned(), false));
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -735,16 +731,14 @@ pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
                     break;
                 }
                 match incoming {
-                    Ok(stream) => {
-                        match tx.try_send(stream) {
-                            Ok(()) => {}
-                            Err(TrySendError::Full(stream)) => {
-                                log::warn!("Darky helper queue is full; dropping connection");
-                                drop(stream);
-                            }
-                            Err(TrySendError::Disconnected(_)) => break,
+                    Ok(stream) => match tx.try_send(stream) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(stream)) => {
+                            log::warn!("Darky helper queue is full; dropping connection");
+                            drop(stream);
                         }
-                    }
+                        Err(TrySendError::Disconnected(_)) => break,
+                    },
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(err) => {
                         if HELPER_SHUTDOWN.load(Ordering::SeqCst) {
@@ -775,7 +769,9 @@ pub(crate) fn start_android_helper_server(paths: &AndroidGuestPaths) {
 /// Stop the helper listener and workers. Called when the native loop ends so
 /// an Activity recreation does not leak threads or hold the old socket.
 pub(crate) fn stop_android_helper_server() {
-    if !HELPER_RUNNING.load(Ordering::SeqCst) && HELPER_THREADS.lock().map(|h| h.is_empty()).unwrap_or(true) {
+    if !HELPER_RUNNING.load(Ordering::SeqCst)
+        && HELPER_THREADS.lock().map(|h| h.is_empty()).unwrap_or(true)
+    {
         return;
     }
     HELPER_SHUTDOWN.store(true, Ordering::SeqCst);

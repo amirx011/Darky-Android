@@ -33,6 +33,10 @@ pub const MAX_FONT_FILES: usize = 16;
 /// Keep the fallback budget spread across categories instead of filling it
 /// with dozens of CJK/symbol variants.
 pub const MAX_FILES_PER_PRIORITY: usize = 2;
+/// Emoji needs a little more room than other categories: platforms often ship
+/// several faces (full CBDT/sbix bitmap, a flags-only bitmap, and a COLR face).
+/// Keeping up to four lets a full bitmap face win without starving CJK.
+pub const MAX_EMOJI_FILES: usize = 4;
 
 pub fn is_supported_font_path(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -42,6 +46,86 @@ pub fn is_supported_font_path(path: &Path) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "ttf" | "otf" | "ttc" | "otc"
     )
+}
+
+/// Lightweight SFNT table-presence probe. Only the header and table directory
+/// are read, so classifying a 20 MB emoji face costs a few hundred bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SfntTables {
+    cbdt: bool,
+    cblc: bool,
+    sbix: bool,
+    colr: bool,
+}
+
+fn read_sfnt_tables(path: &Path) -> SfntTables {
+    use std::io::Read;
+
+    const MAX_HEADER_BYTES: u64 = 16 * 1024;
+    let Ok(file) = fs::File::open(path) else {
+        return SfntTables::default();
+    };
+    let mut data = Vec::new();
+    if file.take(MAX_HEADER_BYTES).read_to_end(&mut data).is_err() || data.len() < 12 {
+        return SfntTables::default();
+    }
+    let mut base = 0usize;
+    if &data[0..4] == b"ttcf" {
+        if data.len() < 16 {
+            return SfntTables::default();
+        }
+        let num_fonts = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+        if num_fonts == 0 {
+            return SfntTables::default();
+        }
+        base = u32::from_be_bytes([data[12], data[13], data[14], data[15]]) as usize;
+    }
+    if base + 12 > data.len() {
+        return SfntTables::default();
+    }
+    let num_tables = u16::from_be_bytes([data[base + 4], data[base + 5]]) as usize;
+    let mut tables = SfntTables::default();
+    for index in 0..num_tables {
+        let record = base + 12 + index * 16;
+        if record + 4 > data.len() {
+            break;
+        }
+        match &data[record..record + 4] {
+            b"CBDT" => tables.cbdt = true,
+            b"CBLC" => tables.cblc = true,
+            b"sbix" => tables.sbix = true,
+            b"COLR" => tables.colr = true,
+            _ => {}
+        }
+    }
+    tables
+}
+
+/// Sort rank within the emoji category. Full bitmap emoji faces (CBDT/CBLC or
+/// sbix) render reliably in the bitmap/SDF-atlas pipeline, while COLR/CPAL
+/// vector faces can draw blank here. Flags-only bitmap faces render their
+/// subset and are preferred over a COLR-only face.
+fn emoji_rank(path: &Path) -> u8 {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let tables = read_sfnt_tables(path);
+    let bitmap = tables.cbdt || tables.cblc || tables.sbix;
+    let flags_only = name.contains("flag");
+    if flags_only {
+        1
+    } else if bitmap {
+        0
+    } else if tables.colr {
+        2
+    } else if name.contains("legacy") || name.contains("samsung") {
+        // Truncated/synthetic probe fallback: known full-coverage faces.
+        0
+    } else {
+        2
+    }
 }
 
 /// Lower priority values load first so emoji, CJK and symbol fallback fonts
@@ -54,17 +138,11 @@ pub fn font_priority(path: &Path) -> u8 {
         .to_ascii_lowercase();
     if name.contains("emoji") {
         0
-    } else if name.contains("cjk")
-        || name.contains("fallback")
-        || name.contains("sourcehan")
-    {
+    } else if name.contains("cjk") || name.contains("fallback") || name.contains("sourcehan") {
         1
     } else if name.starts_with("droid") {
         2
-    } else if name.contains("nerd")
-        || name.contains("symbol")
-        || name.contains("powerline")
-    {
+    } else if name.contains("nerd") || name.contains("symbol") || name.contains("powerline") {
         3
     } else if name.contains("arabic") || name.contains("naskh") || name.contains("vazir") {
         4
@@ -82,7 +160,7 @@ pub fn collect_font_files(
     max_total: u64,
     max_files: usize,
 ) -> Vec<(PathBuf, u64)> {
-    let mut candidates: Vec<(u8, String, PathBuf, PathBuf, u64)> = Vec::new();
+    let mut candidates: Vec<(u8, u8, String, PathBuf, PathBuf, u64)> = Vec::new();
     for dir in dirs {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
@@ -110,21 +188,28 @@ pub fn collect_font_files(
                 .and_then(|n| n.to_str())
                 .unwrap_or_default()
                 .to_string();
-            candidates.push((font_priority(&path), name, path, canonical, size));
+            let priority = font_priority(&path);
+            let rank = if priority == 0 { emoji_rank(&path) } else { 0 };
+            candidates.push((priority, rank, name, path, canonical, size));
         }
     }
-    candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
     let mut seen = HashSet::new();
     let mut files = Vec::new();
     let mut total = 0u64;
     let mut per_priority = [0usize; 6];
-    for (priority, _, path, canonical, size) in candidates {
+    for (priority, _, _, path, canonical, size) in candidates {
         if !seen.insert(canonical) {
             continue;
         }
         let slot = usize::from(priority.min(5));
+        let cap = if priority == 0 {
+            MAX_EMOJI_FILES
+        } else {
+            MAX_FILES_PER_PRIORITY
+        };
         if files.len() >= max_files
-            || per_priority[slot] >= MAX_FILES_PER_PRIORITY
+            || per_priority[slot] >= cap
             || total.saturating_add(size) > max_total
         {
             continue;
@@ -183,10 +268,7 @@ fn family_priority(name: &str) -> u8 {
         2
     } else if lower.starts_with("droid") {
         3
-    } else if lower.contains("nerd")
-        || lower.contains("symbol")
-        || lower.contains("powerline")
-    {
+    } else if lower.contains("nerd") || lower.contains("symbol") || lower.contains("powerline") {
         4
     } else if lower.contains("arabic") || lower.contains("naskh") {
         5
@@ -288,8 +370,7 @@ fn read_android_system_font_data() -> Vec<Vec<u8>> {
     let mut loaded = Vec::with_capacity(files.len());
     let mut total = 0u64;
     for (path, expected) in files {
-        if expected > MAX_SINGLE_FONT_BYTES
-            || total.saturating_add(expected) > MAX_TOTAL_FONT_BYTES
+        if expected > MAX_SINGLE_FONT_BYTES || total.saturating_add(expected) > MAX_TOTAL_FONT_BYTES
         {
             continue;
         }
@@ -315,8 +396,7 @@ type SharedFontBytes = Arc<Vec<u8>>;
 static ANDROID_SYSTEM_FONT_BYTES: OnceLock<Vec<SharedFontBytes>> = OnceLock::new();
 
 #[cfg(target_os = "android")]
-static ANDROID_EMBEDDED_FONT_DB: OnceLock<(fontdb::Database, OrderedFallback)> =
-    OnceLock::new();
+static ANDROID_EMBEDDED_FONT_DB: OnceLock<(fontdb::Database, OrderedFallback)> = OnceLock::new();
 
 #[cfg(target_os = "android")]
 static ANDROID_FULL_FONT_DB: OnceLock<(fontdb::Database, OrderedFallback)> = OnceLock::new();
@@ -370,7 +450,9 @@ impl AsRef<[u8]> for SharedFontSource {
 }
 
 #[cfg(target_os = "android")]
-fn build_android_font_database(system_fonts: &[SharedFontBytes]) -> (fontdb::Database, OrderedFallback) {
+fn build_android_font_database(
+    system_fonts: &[SharedFontBytes],
+) -> (fontdb::Database, OrderedFallback) {
     const EMBEDDED_FONTS: &[&[u8]] = &[
         include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.otf"),
         include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.otf"),
@@ -409,9 +491,8 @@ fn android_font_system_from_cached(
 
 #[cfg(target_os = "android")]
 fn full_android_font_database() -> &'static (fontdb::Database, OrderedFallback) {
-    ANDROID_FULL_FONT_DB.get_or_init(|| {
-        build_android_font_database(cached_android_system_font_bytes())
-    })
+    ANDROID_FULL_FONT_DB
+        .get_or_init(|| build_android_font_database(cached_android_system_font_bytes()))
 }
 
 /// Derive a font system from the cached database and fallback names. The
@@ -499,10 +580,7 @@ mod tests {
 
         let limited = collect_font_files(std::slice::from_ref(&dir), 100, 1);
         assert_eq!(limited.len(), 1);
-        assert_eq!(
-            limited[0].0.file_name().unwrap(),
-            "NotoColorEmoji.ttf"
-        );
+        assert_eq!(limited[0].0.file_name().unwrap(), "NotoColorEmoji.ttf");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -534,9 +612,10 @@ mod tests {
         assert_eq!(db.faces().count(), 0);
         let loaded = load_fallback_font_dirs(&mut db, std::slice::from_ref(&dir));
         assert_eq!(loaded, 1);
-        assert!(db
-            .faces()
-            .any(|face| face.families.iter().any(|(name, _)| name == "JetBrains Mono")));
+        assert!(db.faces().any(|face| face
+            .families
+            .iter()
+            .any(|(name, _)| name == "JetBrains Mono")));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -581,7 +660,7 @@ mod tests {
             fs::write(dir.join(name), vec![0u8; 8]).expect("write font");
         }
         let collected = collect_font_files(std::slice::from_ref(&dir), 1024, 16);
-        assert_eq!(collected.len(), MAX_FILES_PER_PRIORITY);
+        assert_eq!(collected.len(), MAX_EMOJI_FILES);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -602,12 +681,102 @@ mod tests {
 
         let collected = collect_font_files(std::slice::from_ref(&fonts_dir), 1024, 16);
         assert_eq!(collected.len(), 1);
-        assert_eq!(
-            collected[0].0.file_name().unwrap(),
-            "NotoColorEmoji.ttf"
-        );
+        assert_eq!(collected[0].0.file_name().unwrap(), "NotoColorEmoji.ttf");
         let _ = fs::remove_dir_all(fonts_dir);
         let _ = fs::remove_dir_all(target_dir);
+    }
+
+    fn sfnt_with_tables(tags: &[&[u8; 4]]) -> Vec<u8> {
+        let mut out = vec![0u8; 12];
+        out[4..6].copy_from_slice(&(tags.len() as u16).to_be_bytes());
+        for tag in tags {
+            let mut record = [0u8; 16];
+            record[..4].copy_from_slice(*tag);
+            out.extend_from_slice(&record);
+        }
+        out
+    }
+
+    #[test]
+    fn sfnt_table_probe_classifies_bitmap_and_colr_faces() {
+        let dir = temp_dir("sfnt");
+        fs::write(
+            dir.join("FullBitmap.ttf"),
+            sfnt_with_tables(&[b"CBDT", b"CBLC"]),
+        )
+        .unwrap();
+        fs::write(dir.join("SbixBitmap.ttf"), sfnt_with_tables(&[b"sbix"])).unwrap();
+        fs::write(
+            dir.join("Vector.ttf"),
+            sfnt_with_tables(&[b"COLR", b"CPAL"]),
+        )
+        .unwrap();
+        fs::write(dir.join("Empty.ttf"), vec![0u8; 12]).unwrap();
+        assert_eq!(
+            read_sfnt_tables(&dir.join("FullBitmap.ttf")),
+            SfntTables {
+                cbdt: true,
+                cblc: true,
+                sbix: false,
+                colr: false
+            }
+        );
+        assert!(read_sfnt_tables(&dir.join("SbixBitmap.ttf")).sbix);
+        assert!(read_sfnt_tables(&dir.join("Vector.ttf")).colr);
+        assert_eq!(
+            read_sfnt_tables(&dir.join("Empty.ttf")),
+            SfntTables::default()
+        );
+        // A TTC header points at its first face's table directory.
+        let mut ttc = vec![0u8; 16];
+        ttc[..4].copy_from_slice(b"ttcf");
+        ttc[8..12].copy_from_slice(&1u32.to_be_bytes());
+        ttc[12..16].copy_from_slice(&16u32.to_be_bytes());
+        let face = sfnt_with_tables(&[b"CBDT", b"CBLC"]);
+        ttc.extend_from_slice(&face);
+        fs::write(dir.join("Collection.ttc"), ttc).unwrap();
+        assert!(read_sfnt_tables(&dir.join("Collection.ttc")).cbdt);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn full_bitmap_emoji_outranks_flags_and_colr_faces() {
+        let dir = temp_dir("emoji-rank");
+        fs::write(
+            dir.join("SamsungColorEmoji.ttf"),
+            sfnt_with_tables(&[b"CBDT", b"CBLC"]),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("NotoColorEmojiLegacy.ttf"),
+            sfnt_with_tables(&[b"CBDT", b"CBLC"]),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("NotoColorEmojiFlags.ttf"),
+            sfnt_with_tables(&[b"CBDT", b"CBLC"]),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("NotoColorEmoji.ttf"),
+            sfnt_with_tables(&[b"COLR", b"CPAL"]),
+        )
+        .unwrap();
+        let collected = collect_font_files(std::slice::from_ref(&dir), 1024, 16);
+        let names: Vec<String> = collected
+            .iter()
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "NotoColorEmojiLegacy.ttf",
+                "SamsungColorEmoji.ttf",
+                "NotoColorEmojiFlags.ttf",
+                "NotoColorEmoji.ttf",
+            ]
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

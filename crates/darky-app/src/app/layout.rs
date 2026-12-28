@@ -24,7 +24,12 @@ pub(crate) fn settings_scroll_by_pixels(current: f32, delta_y: f32, max: f32) ->
 /// Map a winit wheel/touchpad event to a settings scroll offset. Line
 /// deltas keep the DPI-aware notch step; pixel deltas track the content 1:1
 /// instead of being amplified through the wheel-line conversion.
-pub(crate) fn settings_scroll_from_delta(current: f32, delta: MouseScrollDelta, scale: f32, max: f32) -> f32 {
+pub(crate) fn settings_scroll_from_delta(
+    current: f32,
+    delta: MouseScrollDelta,
+    scale: f32,
+    max: f32,
+) -> f32 {
     match delta {
         MouseScrollDelta::LineDelta(_, y) => settings_scroll_target(current, y, scale, max),
         MouseScrollDelta::PixelDelta(pos) => settings_scroll_by_pixels(current, pos.y as f32, max),
@@ -205,11 +210,7 @@ pub(crate) fn hint_target_for(
     }
 }
 
-pub(crate) fn keybar_swipe_page(page: u8, delta: i32, pages: usize) -> u8 {
-    let pages = pages.max(1) as i32;
-    (page as i32 + delta).rem_euclid(pages) as u8
-}
-
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(crate) fn encode_mobile_key_bytes(
     terminal: &Terminal,
     code: u32,

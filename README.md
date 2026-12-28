@@ -5,8 +5,8 @@
 <p align="center">Native Rust + GPU-accelerated Android terminal with bundled Debian 13 (trixie) Linux — no root required.</p>
 
 <p align="center">
-  <a href="https://github.com/amirx011/Darky-Android/releases/latest"><img src="https://img.shields.io/github/v/release/amirx011/Darky-Android?label=download"></a>
-  <a href="https://amirx011.github.io/Root-Store/#apps"><img src="https://img.shields.io/badge/Root%20Store-download%20apps-c8f24e?style=flat&amp;labelColor=0b0d0c" alt="Root Store: download apps"></a>
+  <a href="https://github.com/amirx011/Darky-Android/releases/latest"><img src="https://img.shields.io/github/v/release/amirx011/Darky-Android?label=release"></a>
+  <a href="https://github.com/amirx011/Darky-Android/releases"><img src="https://img.shields.io/badge/GitHub-Releases-181717?logo=github" alt="GitHub Releases"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-3ddc84.svg">
   <img src="https://img.shields.io/badge/ABIs-arm64--v8a%20%7C%20x86__64-555.svg">
@@ -35,7 +35,7 @@
 
 ### Workspace & Android
 - Tabs, split panes + zoom, command palette, regex search, link hints, SSH/SFTP.
-- `keybar.properties`, background session + wake lock, SAF `/root`, Share to
+- Background session + wake lock, SAF `/root`, Share to
   `/root/Downloads`, opt-in token-auth `RUN_COMMAND`.
 
 ## Install
@@ -67,14 +67,14 @@ Guest `darky <cmd>` calls Android; each has a `darky-<cmd>` symlink
 
 ## Controls
 
-### Touch and keybar
+### Touch and keyboard
 - **Tap:** keyboard/selection; **double/triple tap:** word/line.
 - **Long-press + handles:** Copy, Paste, Select all, Block, Open URL, Select
   Output, Share.
 - **Drag:** vertical scroll, horizontal select; **pinch:** zoom 10–22 px.
 - **Volume Down/Up:** Ctrl/Alt; **Back:** dismiss overlay/search/settings →
   selection → keyboard, else background.
-- `keybar.properties` (`extra-keys`, Termux-style, 1–4 rows/page) customizes keys.
+- The terminal uses the system soft keyboard; there is no on-screen extra key bar.
 
 ### Settings
 - **Appearance:** Light/Dark/System; six color families (12 palettes); reset.
@@ -97,6 +97,8 @@ Host `darky` binary (not guest helper): `darky ssh` / `darky sftp`
 - ZModem confirms transfers; `rz -R` restricted mode.
 - `RUN_COMMAND` is off until enabled with a random 128-bit token; `darky share`
   only shares regular files from allowed paths.
+- On Android 17+, cold-process `RUN_COMMAND` broadcasts may be blocked by
+  background activity-launch rules (`BAL_BLOCK`); keep Darky running first.
 
 ## Build from Source
 ```bash

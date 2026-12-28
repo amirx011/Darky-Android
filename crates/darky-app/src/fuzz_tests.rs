@@ -1,6 +1,5 @@
 //! Deterministic fuzz tests for app-side parsers and protocol framing.
 
-use crate::app::keybar::parse_keybar_properties;
 use crate::helper_proto::{
     decode_request, decode_response, encode_request, encode_response, parse_shell_words,
     HELPER_MAX_FRAME,
@@ -34,9 +33,7 @@ impl Rng {
 
 #[test]
 fn parse_shell_words_fuzz_handles_quotes_escapes_and_nul() {
-    let alphabet: Vec<char> = "abc  '\"\\$`\n\r\t\x00\x1b\u{7f}سلام中😀"
-        .chars()
-        .collect();
+    let alphabet: Vec<char> = "abc  '\"\\$`\n\r\t\x00\x1b\u{7f}سلام中😀".chars().collect();
     let mut rng = Rng::new(0x1234_ABCD_5678_EF01);
     for _ in 0..500 {
         let len = rng.below(80);
@@ -64,7 +61,10 @@ fn parse_shell_words_fuzz_handles_quotes_escapes_and_nul() {
     assert!(parse_shell_words("\"unterminated").is_err());
     assert!(parse_shell_words("trailing\\").is_err());
     assert!(parse_shell_words("$'\\xff'").is_err());
-    assert_eq!(parse_shell_words("$'\\uD800'").unwrap(), vec!["\u{FFFD}".to_string()]);
+    assert_eq!(
+        parse_shell_words("$'\\uD800'").unwrap(),
+        vec!["\u{FFFD}".to_string()]
+    );
     assert_eq!(
         parse_shell_words("rc send-text --tab 2 'literal $HOME' \"a b\"\n").unwrap(),
         vec!["rc", "send-text", "--tab", "2", "literal $HOME", "a b"]
@@ -114,7 +114,10 @@ fn helper_request_and_response_framing_fuzz() {
 
     // Response round-trip including non-UTF-8 payload bytes through lossy decode.
     let response = encode_response(7, "out", "err");
-    assert_eq!(decode_response(&response).unwrap(), (7, "out".to_string(), "err".to_string()));
+    assert_eq!(
+        decode_response(&response).unwrap(),
+        (7, "out".to_string(), "err".to_string())
+    );
     let mut bad_code = b"DKY1".to_vec();
     bad_code.extend_from_slice(&u32::MAX.to_be_bytes());
     bad_code.extend_from_slice(&0u32.to_be_bytes());
@@ -123,39 +126,31 @@ fn helper_request_and_response_framing_fuzz() {
 }
 
 #[test]
-fn keybar_properties_fuzz_and_valid_entry_survival() {
-    let alphabet: Vec<char> = "extra-keys []{}(),'\"=;\\#\n\r\tESCCTRL\x00سلام😀"
-        .chars()
-        .collect();
-    let mut rng = Rng::new(0x0F0F_1234_5678_9ABC);
-    for _ in 0..400 {
-        let len = rng.below(120);
-        let mut input = String::new();
-        for _ in 0..len {
-            input.push(alphabet[rng.below(alphabet.len())]);
-        }
-        let _ = parse_keybar_properties(&input);
-    }
-
-    // Invalid property lines alongside a valid extra-keys value do not wipe it.
-    let text = "# comment\r\nunknown = [broken\r\n\
-                broken-without-equals\r\n\
-                extra-keys = [['ESC','CTRL'],['HOME','END']]\r\n\
-                another = value\r\n";
-    let layout = parse_keybar_properties(text).expect("valid layout must survive noise");
-    assert_eq!(layout.pages.len(), 1);
-    assert_eq!(layout.pages[0].len(), 2);
-}
-
-#[test]
 fn config_from_json_fuzz_clamps_values_and_survives_bad_fields() {
     let presets = presets();
     let defaults = Config::defaults(&presets);
     let mut rng = Rng::new(0xABCD_0000_1111_2222);
     let fragments = [
-        "{", "}", "[", "]", "\"theme\":", "\"fontSize\":", "\"opacity\":", "1e309",
-        "-1e309", "999999999999999999999999999999", "null", "true", "false",
-        "\"blue\"", "\"system\"", "\"custom\"", ",", ":", "\"padding\":", "NaN",
+        "{",
+        "}",
+        "[",
+        "]",
+        "\"theme\":",
+        "\"fontSize\":",
+        "\"opacity\":",
+        "1e309",
+        "-1e309",
+        "999999999999999999999999999999",
+        "null",
+        "true",
+        "false",
+        "\"blue\"",
+        "\"system\"",
+        "\"custom\"",
+        ",",
+        ":",
+        "\"padding\":",
+        "NaN",
     ];
     for _ in 0..300 {
         let count = rng.below(16);
@@ -194,7 +189,10 @@ fn config_from_json_fuzz_clamps_values_and_survives_bad_fields() {
     assert_eq!(cfg.osc52_read_policy, defaults.osc52_read_policy);
     assert_eq!(cfg.preset, defaults.preset);
     assert!((0.0..=1.0).contains(&cfg.background_blur));
-    assert!(!cfg.word_chars.chars().any(|c| c.is_control() || c.is_whitespace()));
+    assert!(!cfg
+        .word_chars
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace()));
     assert_eq!(cfg.scrollback_lines, 1_000_000);
 
     // One bad field (wrong type/out of range) must not discard valid siblings.

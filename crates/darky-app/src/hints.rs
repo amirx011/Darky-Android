@@ -85,7 +85,7 @@ fn url_regex() -> &'static Regex {
 fn path_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?:^|[\s(\[{'\"`])((?:~|\./|\.\./|/)[A-Za-z0-9._~+@%-]+(?:/[A-Za-z0-9._~+@%-]+)*)"#)
+        Regex::new(r#"(?:^|[\s(\[{'\"`])((?:~/|~|\./|\.\./|/)[A-Za-z0-9._~+@%-]+(?:/[A-Za-z0-9._~+@%-]+)*)"#)
             .unwrap()
     })
 }
@@ -116,7 +116,11 @@ fn find_ipv6_spans(text: &str) -> Vec<(usize, usize)> {
         let mut after = text[end..].chars();
         match after.next() {
             Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == ':' => return false,
-            Some('.') if after.next().is_some_and(|n| n.is_ascii_alphanumeric() || n == '_' || n == ':') => {
+            Some('.')
+                if after
+                    .next()
+                    .is_some_and(|n| n.is_ascii_alphanumeric() || n == '_' || n == ':') =>
+            {
                 return false
             }
             _ => {}
@@ -350,12 +354,7 @@ pub fn scan_viewport(term: &Terminal) -> Vec<HintMatch> {
                 .iter()
                 .any(|(s, e, kind, _)| *kind == HintKind::Url && m.start() < *e && m.end() > *s);
             if !overlaps {
-                special.push((
-                    m.start(),
-                    m.end(),
-                    HintKind::Path,
-                    m.as_str().to_string(),
-                ));
+                special.push((m.start(), m.end(), HintKind::Path, m.as_str().to_string()));
             }
         }
         // De-duplicate overlapping spans, preferring earlier/actionable kinds.
@@ -384,9 +383,14 @@ pub fn scan_viewport(term: &Terminal) -> Vec<HintMatch> {
             if !trimmed.is_empty() {
                 let start = text.len() - text.trim_start().len();
                 let end = start + trimmed.len();
-                if let Some(hint) =
-                    span_to_hint(term, logical, start, end, HintKind::Line, trimmed.to_string())
-                {
+                if let Some(hint) = span_to_hint(
+                    term,
+                    logical,
+                    start,
+                    end,
+                    HintKind::Line,
+                    trimmed.to_string(),
+                ) {
                     found.push(hint);
                 }
             }
@@ -463,8 +467,12 @@ mod tests {
         assert_eq!(path.value, "/usr/local/bin/tool");
         let hashes: Vec<_> = hints.iter().filter(|h| h.kind == HintKind::Hash).collect();
         assert_eq!(hashes.len(), 2);
-        assert!(hints.iter().any(|h| h.kind == HintKind::Ipv4 && h.value == "127.0.0.1"));
-        assert!(hints.iter().any(|h| h.kind == HintKind::Ipv6 && h.value == "2001:db8::1"));
+        assert!(hints
+            .iter()
+            .any(|h| h.kind == HintKind::Ipv4 && h.value == "127.0.0.1"));
+        assert!(hints
+            .iter()
+            .any(|h| h.kind == HintKind::Ipv6 && h.value == "2001:db8::1"));
         assert!(hints.iter().all(|h| h.label != "\0"));
     }
 
@@ -480,15 +488,21 @@ mod tests {
         let mut term2 = Terminal::new(40, 3, 100);
         term2.feed(b"\x1b]8;;https://kitty.dev\x1b\\click here\x1b]8;;\x1b\\\r\n");
         let hints = scan_viewport(&term2);
-        let link = hints.iter().find(|h| h.kind == HintKind::Hyperlink).unwrap();
+        let link = hints
+            .iter()
+            .find(|h| h.kind == HintKind::Hyperlink)
+            .unwrap();
         assert_eq!(link.value, "https://kitty.dev");
         assert_eq!(link.start_col, 0);
         assert_eq!(link.end_col, 10);
-        assert_eq!(link.selection(), crate::Selection {
-            anchor: (link.abs_start, 0),
-            head: (link.abs_end, 9),
-            mode: crate::SelectionMode::Linear,
-        });
+        assert_eq!(
+            link.selection(),
+            crate::Selection {
+                anchor: (link.abs_start, 0),
+                head: (link.abs_end, 9),
+                mode: crate::SelectionMode::Linear,
+            }
+        );
     }
 
     #[test]
@@ -535,12 +549,45 @@ mod tests {
     }
 
     #[test]
+    fn scans_tilde_paths_with_nested_segments() {
+        let mut term = Terminal::new(80, 4, 100);
+        term.feed(b"PATH /etc/hosts and ~/notes.txt and ~/a/b/c.rs\r\n");
+        let hints = scan_viewport(&term);
+        let paths: Vec<_> = hints
+            .iter()
+            .filter(|h| h.kind == HintKind::Path)
+            .map(|h| h.value.as_str())
+            .collect();
+        assert_eq!(paths, vec!["/etc/hosts", "~/notes.txt", "~/a/b/c.rs"]);
+    }
+
+    #[test]
+    fn thirty_six_urls_get_prefix_free_two_char_labels() {
+        let mut term = Terminal::new(48, 40, 100);
+        for index in 1..=36 {
+            term.feed(format!("https://example.com/link{index:02}\r\n").as_bytes());
+        }
+        let hints = scan_viewport(&term);
+        let urls: Vec<_> = hints.iter().filter(|h| h.kind == HintKind::Url).collect();
+        assert_eq!(urls.len(), 36);
+        assert_eq!(urls[0].label, "aa");
+        assert_eq!(urls[29].label, "a/");
+        assert_eq!(urls[30].label, "sa");
+        assert!(urls.iter().all(|hint| hint.label.chars().count() == 2));
+        for (i, label) in urls.iter().enumerate() {
+            assert!(
+                urls.iter()
+                    .enumerate()
+                    .all(|(j, other)| i == j || !other.label.starts_with(label.label.as_str())),
+                "label {label:?} prefixes another"
+            );
+        }
+    }
+
+    #[test]
     fn osc8_hyperlink_with_wide_cells_scans_without_stalling() {
         let mut term = Terminal::new(20, 3, 100);
-        term.feed(
-            "\x1b]8;;https://kitty.dev\x1b\\📁中文\x1b]8;;\x1b\\"
-                .as_bytes(),
-        );
+        term.feed("\x1b]8;;https://kitty.dev\x1b\\📁中文\x1b]8;;\x1b\\".as_bytes());
         let hints = scan_viewport(&term);
         let link = hints
             .iter()

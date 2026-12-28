@@ -433,10 +433,7 @@ impl Terminal {
             b't' => {
                 // Window manipulation and title stack (XTerm).
                 let arg = p(0, 0);
-                let ps = params
-                    .get(1)
-                    .and_then(|g| g.first().copied())
-                    .unwrap_or(0);
+                let ps = params.get(1).and_then(|g| g.first().copied()).unwrap_or(0);
                 match arg {
                     10 => {
                         let op = match ps {
@@ -583,13 +580,7 @@ impl Terminal {
                 let mut changed = Vec::new();
                 {
                     let s = self.active_screen_mut();
-                    for (y, line) in s
-                        .lines
-                        .iter_mut()
-                        .enumerate()
-                        .take(y2 + 1)
-                        .skip(y1)
-                    {
+                    for (y, line) in s.lines.iter_mut().enumerate().take(y2 + 1).skip(y1) {
                         for cell in &mut line.cells[x1..=x2] {
                             *cell = Cell::blank(&pen);
                         }
@@ -642,7 +633,12 @@ impl Terminal {
                 let ops: Vec<(u16, u16)> = params
                     .iter()
                     .skip(4)
-                    .map(|g| (g.first().copied().unwrap_or(0), g.get(1).copied().unwrap_or(0)))
+                    .map(|g| {
+                        (
+                            g.first().copied().unwrap_or(0),
+                            g.get(1).copied().unwrap_or(0),
+                        )
+                    })
                     .collect();
                 if ops.is_empty() {
                     return;
@@ -650,13 +646,7 @@ impl Terminal {
                 let mut changed = Vec::new();
                 {
                     let s = self.active_screen_mut();
-                    for (y, line) in s
-                        .lines
-                        .iter_mut()
-                        .enumerate()
-                        .take(y2 + 1)
-                        .skip(y1)
-                    {
+                    for (y, line) in s.lines.iter_mut().enumerate().take(y2 + 1).skip(y1) {
                         for cell in &mut line.cells[x1..=x2] {
                             for &(code, sub) in &ops {
                                 apply_dec_attr(&mut cell.attrs, code, sub, toggle);
@@ -1239,9 +1229,7 @@ pub(crate) fn apply_dec_attr(attrs: &mut crate::color::Attrs, code: u16, sub: u1
 pub(crate) fn push_sgr_color(parts: &mut Vec<String>, color: Color, fg_base: u16, ext: u16) {
     match color {
         Color::Default => {}
-        Color::Indexed(n) if ext != 58 && n < 8 => {
-            parts.push((fg_base + n as u16).to_string())
-        }
+        Color::Indexed(n) if ext != 58 && n < 8 => parts.push((fg_base + n as u16).to_string()),
         Color::Indexed(n) if ext != 58 && n < 16 => {
             parts.push((fg_base + 52 + (n - 8) as u16).to_string())
         }
@@ -1324,7 +1312,11 @@ pub(crate) fn parse_params(raw: &[u8]) -> Vec<Vec<u16>> {
     out
 }
 
-pub(crate) fn parse_extended_color(groups: &[Vec<u16>], index: usize, _fg: bool) -> Option<(Color, usize)> {
+pub(crate) fn parse_extended_color(
+    groups: &[Vec<u16>],
+    index: usize,
+    _fg: bool,
+) -> Option<(Color, usize)> {
     let group = groups.get(index)?;
     let mode = group.get(1).copied();
     if let Some(mode) = mode {

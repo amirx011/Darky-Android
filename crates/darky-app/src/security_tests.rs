@@ -42,7 +42,11 @@ fn url_allowlists_reject_dangerous_schemes() {
         );
     }
 
-    for url in ["http://example.com", "https://example.com/a?b=c", "mailto:a@b.com"] {
+    for url in [
+        "http://example.com",
+        "https://example.com/a?b=c",
+        "mailto:a@b.com",
+    ] {
         assert!(url_allowed(url), "url_allowed rejected {url:?}");
         assert!(
             terminal_url_allowed(url),
@@ -290,4 +294,116 @@ fn zmodem_chunks_are_queued_for_confirmation_and_never_auto_spawned() {
         zmodem::CANCEL_SEQUENCE,
         b"\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\r"
     );
+}
+
+#[test]
+fn zmodem_cancel_suppresses_queued_headers_for_the_grace_window() {
+    let mut app = App::new_for_test();
+    let mut tab = test_tab(1, 1);
+    tab.pty = Some(7);
+    app.tabs.push(tab);
+
+    let mut upload = crate::zmodem::UPLOAD_MARKER.to_vec();
+    upload.extend_from_slice(&[b'0'; 14]);
+    let out = app.filter_zmodem_data(0, upload.clone());
+    assert!(out.is_empty());
+    assert!(
+        app.pending_zmodem.is_some(),
+        "first header opens confirmation"
+    );
+
+    app.cancel_zmodem();
+    assert!(app.pending_zmodem.is_none());
+    assert!(app.tabs[0].zmodem_suppress_until.is_some());
+
+    // A queued repeat of the header must be stripped and never re-prompt.
+    let mut queued = b"late ".to_vec();
+    queued.extend_from_slice(&upload);
+    queued.extend_from_slice(b" tail");
+    let out = app.filter_zmodem_data(0, queued);
+    let text = String::from_utf8_lossy(&out);
+    assert!(!text.contains("**\x18"), "header leaked: {text:?}");
+    assert!(text.contains("late "));
+    assert!(text.contains(" tail"));
+    assert!(app.pending_zmodem.is_none());
+
+    // Once the grace window expires a new transfer prompts normally again.
+    app.tabs[0].zmodem_suppress_until =
+        Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+    app.filter_zmodem_data(0, upload);
+    assert!(app.pending_zmodem.is_some());
+}
+
+#[test]
+fn zmodem_failed_bridge_sends_cancel_and_suppresses_headers() {
+    use crate::zmodem::{ZmodemBridge, CANCEL_SEQUENCE};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let sandbox = temp_dir("zmodem-cancel");
+    let capture = sandbox.join("cancel.bin");
+    let script = format!(
+        "printf 'DARKY_PTY_READY\\n'; stty raw -echo; dd bs=1 count={} of={} 2>/dev/null",
+        CANCEL_SEQUENCE.len(),
+        capture.display()
+    );
+    let mut app = App::new_for_test();
+    let (tx, rx) = mpsc::channel();
+    let pty_id = app
+        .pty
+        .spawn(
+            Some("/bin/sh".to_string()),
+            None,
+            Some(vec!["/bin/sh".to_string(), "-c".to_string(), script]),
+            Vec::new(),
+            80,
+            24,
+            0,
+            0,
+            false,
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
+        .expect("spawn capture shell");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut ready = false;
+    while Instant::now() < deadline && !ready {
+        if let Ok(PtyEvent::Data { data }) = rx.recv_timeout(Duration::from_millis(100)) {
+            ready = String::from_utf8_lossy(&data).contains("DARKY_PTY_READY");
+        }
+    }
+    assert!(ready, "capture shell did not become ready");
+
+    let mut tab = test_tab(1, 1);
+    tab.pty = Some(pty_id);
+    app.tabs.push(tab);
+    app.zmodem = Some(ZmodemBridge::test_stub(1, pty_id, 127));
+
+    app.finish_zmodem_bridge();
+    assert!(app.zmodem.is_none());
+    assert!(
+        app.ui.toast.as_ref().is_some_and(|(_, error)| *error),
+        "failed bridge must report an error toast"
+    );
+    assert!(
+        app.tabs[0].zmodem_suppress_until.is_some(),
+        "failed bridge must start the header suppression window"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut captured = Vec::new();
+    while Instant::now() < deadline {
+        captured = fs::read(&capture).unwrap_or_default();
+        if captured.len() >= CANCEL_SEQUENCE.len() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        captured, CANCEL_SEQUENCE,
+        "failed bridge did not send CANCEL"
+    );
+    let _ = app.pty.close(pty_id);
+    let _ = fs::remove_dir_all(&sandbox);
 }

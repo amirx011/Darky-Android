@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Build;
 
 import java.security.SecureRandom;
@@ -23,10 +24,48 @@ final class DarkyNotifications {
     private static final int NOTIFICATION_MESSAGE_SPAN = 64;
     private static final int NOTIFICATION_CUSTOM_BASE = 10000;
     private static final AtomicInteger nextMessageId = new AtomicInteger(0);
-    /** Per-process 128-bit secret authenticating internal notification intents. */
-    static final String INTERNAL_NONCE = generateInternalNonce();
+    private static final String PREFS_INTERNAL = "darky_internal";
+    private static final String PREF_INTERNAL_NONCE = "internal_nonce";
+    /**
+     * 128-bit secret authenticating internal notification intents. Persisted
+     * across process restarts so a notification's Exit/Open PendingIntent
+     * remains valid even after the previous process has exited.
+     */
+    static volatile String INTERNAL_NONCE = generateInternalNonce();
 
     private DarkyNotifications() {}
+
+    /**
+     * Load the persisted nonce or persist the freshly generated one. Must be
+     * called before validating internal intents or building notifications.
+     */
+    static synchronized String ensureInternalNonce(Context context) {
+        if (context == null) {
+            return INTERNAL_NONCE;
+        }
+        Context appContext = context.getApplicationContext();
+        Context target = appContext != null ? appContext : context;
+        SharedPreferences prefs = target.getSharedPreferences(
+                PREFS_INTERNAL, Context.MODE_PRIVATE);
+        String stored = prefs.getString(PREF_INTERNAL_NONCE, null);
+        if (stored != null && stored.length() == 32) {
+            INTERNAL_NONCE = stored;
+        } else {
+            prefs.edit().putString(PREF_INTERNAL_NONCE, INTERNAL_NONCE).commit();
+        }
+        return INTERNAL_NONCE;
+    }
+
+    /** Remove the ongoing session notification immediately. */
+    static void cancelSession(Context context) {
+        if (context == null) {
+            return;
+        }
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager != null) {
+            manager.cancel(NOTIFICATION_SESSION);
+        }
+    }
 
     private static String generateInternalNonce() {
         byte[] bytes = new byte[16];
@@ -92,7 +131,7 @@ final class DarkyNotifications {
             open.setAction(DarkyActivity.ACTION_NOTIFICATION_CLICK);
             open.putExtra(DarkyActivity.EXTRA_NOTIFICATION_ID, notificationId);
         }
-        open.putExtra(DarkyActivity.EXTRA_INTERNAL_NONCE, INTERNAL_NONCE);
+        open.putExtra(DarkyActivity.EXTRA_INTERNAL_NONCE, ensureInternalNonce(context));
         return PendingIntent.getActivity(
                 context,
                 requestCode,
@@ -115,7 +154,7 @@ final class DarkyNotifications {
 
         Intent exit = new Intent(context, DarkyActivity.class);
         exit.setAction(DarkyActivity.ACTION_EXIT);
-        exit.putExtra(DarkyActivity.EXTRA_INTERNAL_NONCE, INTERNAL_NONCE);
+        exit.putExtra(DarkyActivity.EXTRA_INTERNAL_NONCE, ensureInternalNonce(context));
         exit.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent exitIntent = PendingIntent.getActivity(
                 context,

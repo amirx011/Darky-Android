@@ -4,7 +4,12 @@ pub(crate) fn is_word_char_in(c: char, word_chars: &str) -> bool {
     c.is_alphanumeric() || word_chars.contains(c)
 }
 
-pub(crate) fn word_selection_in_line(line: &Line, abs: usize, col: usize, word_chars: &str) -> Selection {
+pub(crate) fn word_selection_in_line(
+    line: &Line,
+    abs: usize,
+    col: usize,
+    word_chars: &str,
+) -> Selection {
     let mut col = col.min(line.cells.len().saturating_sub(1));
     if col > 0 && line.cells.get(col).is_some_and(|c| c.is_spacer()) {
         col -= 1;
@@ -42,7 +47,10 @@ pub(crate) fn word_selection_in_line(line: &Line, abs: usize, col: usize, word_c
     }
     let mut end = col;
     if line.cells.get(end).is_some_and(|c| c.width >= 2)
-        && line.cells.get(end + 1).is_some_and(darky_term::Cell::is_spacer)
+        && line
+            .cells
+            .get(end + 1)
+            .is_some_and(darky_term::Cell::is_spacer)
     {
         end += 1;
     }
@@ -53,7 +61,10 @@ pub(crate) fn word_selection_in_line(line: &Line, abs: usize, col: usize, word_c
     {
         end += 1;
         if line.cells.get(end).is_some_and(|c| c.width >= 2)
-            && line.cells.get(end + 1).is_some_and(darky_term::Cell::is_spacer)
+            && line
+                .cells
+                .get(end + 1)
+                .is_some_and(darky_term::Cell::is_spacer)
         {
             end += 1;
         }
@@ -86,8 +97,8 @@ pub(crate) fn line_selection_at(term: &Terminal, row: usize) -> Option<Selection
     Some(Selection {
         anchor: (abs, 0),
         head: (abs, line.cells.len().saturating_sub(1)),
-                mode: SelectionMode::Linear,
-            })
+        mode: SelectionMode::Linear,
+    })
 }
 
 pub(crate) fn line_has_text(line: &Line) -> bool {
@@ -106,8 +117,8 @@ pub(crate) fn select_all_range(term: &Terminal) -> Option<Selection> {
     Some(Selection {
         anchor: (first_row as usize, 0),
         head: (last_row as usize, end_col),
-                mode: SelectionMode::Linear,
-            })
+        mode: SelectionMode::Linear,
+    })
 }
 
 pub(crate) fn touch_selection_update(
@@ -124,7 +135,9 @@ pub(crate) fn touch_selection_update(
                 mode: SelectionMode::Linear,
             })
         } else if head < start {
-            Some(Selection { anchor: end, head,
+            Some(Selection {
+                anchor: end,
+                head,
                 mode: SelectionMode::Linear,
             })
         } else {
@@ -135,9 +148,11 @@ pub(crate) fn touch_selection_update(
             })
         }
     } else {
-        anchor.map(|anchor| Selection { anchor, head,
-                mode: SelectionMode::Linear,
-            })
+        anchor.map(|anchor| Selection {
+            anchor,
+            head,
+            mode: SelectionMode::Linear,
+        })
     }
 }
 
@@ -238,7 +253,11 @@ pub(crate) fn selection_text_for(term: &Terminal, selection: Option<Selection>) 
     }
 }
 
-pub(crate) fn restore_scroll_after_feed(term: &mut Terminal, offset_before: usize, pushed_before: u64) {
+pub(crate) fn restore_scroll_after_feed(
+    term: &mut Terminal,
+    offset_before: usize,
+    pushed_before: u64,
+) {
     if offset_before == 0 {
         return;
     }
@@ -312,10 +331,7 @@ pub(crate) fn update_selection_handle(
     let (anchor, head) = match kind {
         SelectionHandle::Start => {
             if selection.mode == SelectionMode::Block {
-                (
-                    (abs_row.min(end_row), col.min(end_col)),
-                    (end_row, end_col),
-                )
+                ((abs_row.min(end_row), col.min(end_col)), (end_row, end_col))
             } else {
                 ((abs_row, col).min((end_row, end_col)), (end_row, end_col))
             }
@@ -327,7 +343,10 @@ pub(crate) fn update_selection_handle(
                     (abs_row.max(start_row), col.max(start_col)),
                 )
             } else {
-                ((start_row, start_col), (abs_row, col).max((start_row, start_col)))
+                (
+                    (start_row, start_col),
+                    (abs_row, col).max((start_row, start_col)),
+                )
             }
         }
     };
@@ -353,7 +372,14 @@ pub(crate) fn view_selection(term: &Terminal, selection: Option<Selection>) -> O
         return None;
     }
     let (anchor_row, anchor_col) = if start < top {
-        (0, if mode == SelectionMode::Block { sel.0 .1 } else { 0 })
+        (
+            0,
+            if mode == SelectionMode::Block {
+                sel.0 .1
+            } else {
+                0
+            },
+        )
     } else {
         (term.viewport_row(sel.0 .0)?, sel.0 .1)
     };

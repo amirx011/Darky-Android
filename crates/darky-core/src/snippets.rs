@@ -21,7 +21,11 @@ fn default_auto_enter() -> bool {
 }
 
 impl Snippet {
-    pub fn new(name: impl Into<String>, group: impl Into<String>, command: impl Into<String>) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        group: impl Into<String>,
+        command: impl Into<String>,
+    ) -> Self {
         Self {
             name: name.into(),
             group: group.into(),
@@ -160,9 +164,7 @@ pub fn load_snippets_from(path: &Path) -> SnippetsFile {
         .map(|list| {
             list.iter()
                 .filter_map(|item| serde_json::from_value::<Snippet>(item.clone()).ok())
-                .filter(|snippet| {
-                    !snippet.name.trim().is_empty() && !snippet.command.is_empty()
-                })
+                .filter(|snippet| !snippet.name.trim().is_empty() && !snippet.command.is_empty())
                 .collect()
         })
         .unwrap_or_default();
@@ -321,7 +323,10 @@ mod tests {
         let mut stage = Snippet::new("Deploy", "ops", "make deploy");
         stage.auto_enter = false;
         let data = SnippetsFile {
-            snippets: vec![stage.clone(), Snippet::new("Git status", "git", "git status")],
+            snippets: vec![
+                stage.clone(),
+                Snippet::new("Git status", "git", "git status"),
+            ],
             ssh_hosts: vec![SshHost {
                 name: "prod".into(),
                 hostname: Some("prod.example.com".into()),
@@ -336,7 +341,10 @@ mod tests {
         let loaded = load_snippets_from(&path);
         assert_eq!(loaded, data);
         assert!(!loaded.snippets[0].auto_enter);
-        assert_eq!(loaded.ssh_hosts[0].command(), "ssh -p 2222 -i ~/.ssh/prod -- deploy@prod.example.com");
+        assert_eq!(
+            loaded.ssh_hosts[0].command(),
+            "ssh -p 2222 -i ~/.ssh/prod -- deploy@prod.example.com"
+        );
 
         fs::write(
             &path,
@@ -424,7 +432,10 @@ mod tests {
         assert_eq!(hosts[0].user.as_deref(), Some("deploy"));
         assert_eq!(hosts[0].port, Some(2200));
         assert_eq!(hosts[1].command(), "ssh -p 2200 -- deploy@prod.example.com");
-        assert_eq!(hosts[2].command(), "ssh -i ~/.ssh/stage -- stage.example.com");
+        assert_eq!(
+            hosts[2].command(),
+            "ssh -i ~/.ssh/stage -- stage.example.com"
+        );
         assert!(hosts.iter().all(|h| !h.bookmark));
     }
 
@@ -500,6 +511,8 @@ mod tests {
             host.sftp_command(),
             "sftp -P 2222 -i ~/.ssh/files -- ops@files.example.com"
         );
-        assert!(host.argv().starts_with(&["ssh".to_string(), "-p".to_string()]));
+        assert!(host
+            .argv()
+            .starts_with(&["ssh".to_string(), "-p".to_string()]));
     }
 }

@@ -36,14 +36,8 @@ impl App {
             .unwrap_or_else(|| profile.clone());
         let cwd = profile.initial_cwd.clone();
         self.apply_profile_config(&profile);
-        let index = self.add_tab_at_profile(
-            cwd.as_deref(),
-            cols,
-            rows,
-            group,
-            true,
-            Some(&profile),
-        )?;
+        let index =
+            self.add_tab_at_profile(cwd.as_deref(), cols, rows, group, true, Some(&profile))?;
         self.save_session();
         self.request_redraw();
         Some(index)
@@ -98,8 +92,7 @@ impl App {
         }
         if let Some(style) = &profile.cursor_style {
             let style = style.trim();
-            if matches!(style, "block" | "bar" | "underline") && self.config.cursor_style != style
-            {
+            if matches!(style, "block" | "bar" | "underline") && self.config.cursor_style != style {
                 self.config.cursor_style = style.to_string();
                 changed = true;
             }
@@ -261,6 +254,7 @@ impl App {
             flow_paused: false,
             seen_shell_marks: 0,
             zmodem_tail: Vec::new(),
+            zmodem_suppress_until: None,
         };
         self.tabs.push(tab);
         let index = self.tabs.len() - 1;
@@ -305,7 +299,9 @@ impl App {
         let tab_id = tab.id;
         let group = tab.group;
         if let Some(queue) = self.pty_queues.get(&tab_id) {
-            queue.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            queue
+                .closed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         if let Some(id) = tab.pty {
             let _ = self.pty.close(id);
@@ -331,7 +327,6 @@ impl App {
         if self.tabs.is_empty() {
             self.active = 0;
             self.flush_save();
-            #[cfg(not(target_os = "android"))]
             self.save_session();
             return;
         }
@@ -364,25 +359,27 @@ impl App {
         self.request_redraw();
     }
 
-    /// Finish a close action: desktop exits when the last tab closes, while
-    /// Android keeps the session alive with a fresh shell and never exits the
-    /// process from a tab close.
-    pub(crate) fn after_tab_closed(&mut self, _event_loop: &dyn ActiveEventLoop) {
+    /// Finish a close action. Closing the last tab tears down the session and
+    /// exits on every platform, including Android.
+    pub(crate) fn after_tab_closed(&mut self, event_loop: &dyn ActiveEventLoop) {
         if !self.tabs.is_empty() {
             self.save_session();
             return;
         }
+        self.exit_after_last_tab(event_loop);
+    }
+
+    /// Flush state, close PTYs and leave the app when no tabs remain.
+    pub(crate) fn exit_after_last_tab(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.flush_save();
+        self.save_session();
+        self.pty.close_all();
         #[cfg(target_os = "android")]
         {
-            self.add_tab();
-            self.save_session();
-            self.request_redraw();
+            crate::android::stop_session_service();
+            crate::android::request_exit_session();
         }
-        #[cfg(not(target_os = "android"))]
-        {
-            self.save_session();
-            _event_loop.exit();
-        }
+        event_loop.exit();
     }
 
     pub(crate) fn select_tab(&mut self, index: usize) {
@@ -490,11 +487,7 @@ impl App {
             self.request_redraw();
         } else if let Some(name) = change.strip_prefix("profile=") {
             self.reload_profiles();
-            let profile = self
-                .profiles
-                .iter()
-                .find(|p| p.name == name)
-                .cloned();
+            let profile = self.profiles.iter().find(|p| p.name == name).cloned();
             let Some(profile) = profile else {
                 return;
             };

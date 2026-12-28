@@ -16,8 +16,7 @@ pub(crate) fn resolve_placement_origin(
         return None;
     }
     let parent = placements.iter().rev().find(|p| {
-        p.image_id == placement.parent_image_id
-            && p.placement_id == placement.parent_placement_id
+        p.image_id == placement.parent_image_id && p.placement_id == placement.parent_placement_id
     })?;
     let (row, col) = if parent.virtual_placeholder {
         placeholder_origins
@@ -90,16 +89,6 @@ pub const TITLEBAR_BASE_H: f32 = 34.0;
 
 pub const TOOLBAR_BASE_H: f32 = 40.0;
 
-pub const KEYBAR_BASE_H: f32 = 44.0;
-
-/// Height of the Android keybar for `rows` visual rows. One row keeps the
-/// historical 44dp height; extra rows add 37dp each so a two-row Termux-style
-/// bar does not squeeze terminal content.
-pub fn keybar_rows_height(rows: usize, scale: f32) -> f32 {
-    let rows = rows.max(1) as f32;
-    (KEYBAR_BASE_H * scale) + (rows - 1.0) * 37.0 * scale
-}
-
 /// Heights of the two top bars: the window title bar (same colour as the page)
 /// and the slightly lighter toolbar carrying tabs, new-tab and settings.
 /// Android is fullscreen so it keeps only the toolbar row.
@@ -142,7 +131,7 @@ pub(crate) fn panel_and_term_rects(
     rtl: bool,
     insets: Insets,
 ) -> (bool, Option<Rect>, Rect) {
-    panel_and_term_rects_rows(width, height, scale, settings_open, rtl, insets, 1)
+    panel_and_term_rects_rows(width, height, scale, settings_open, rtl, insets)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -153,21 +142,13 @@ pub(crate) fn panel_and_term_rects_rows(
     settings_open: bool,
     rtl: bool,
     insets: Insets,
-    keybar_rows: usize,
 ) -> (bool, Option<Rect>, Rect) {
     let (title_h, tool_h) = topbar_heights(scale);
     let topbar_h = title_h + tool_h;
-    // The shortcut keybar is hidden while settings are open so the panel
-    // owns the full body height and is never cut off by the bar.
-    let keybar_h = if cfg!(target_os = "android") && !settings_open {
-        keybar_rows_height(keybar_rows, scale)
-    } else {
-        0.0
-    };
     let content_x = insets.left;
     let content_w = (width - insets.left - insets.right).max(1.0);
     let top = insets.top + topbar_h;
-    let body_h = (height - top - keybar_h - insets.bottom).max(1.0);
+    let body_h = (height - top - insets.bottom).max(1.0);
     let settings_w = (340.0 * scale).min(content_w * 0.92);
     let settings_overlay = content_w < 760.0 * scale;
     let panel = if settings_open {
@@ -220,7 +201,6 @@ pub fn compute_layout(
     settings_open: bool,
     rtl: bool,
     insets: Insets,
-    keybar_rows: usize,
 ) -> Layout {
     let (titlebar_h, toolbar_h) = topbar_heights(scale);
     let topbar_h = titlebar_h + toolbar_h;
@@ -228,23 +208,9 @@ pub fn compute_layout(
     let probe = renderer.measure_text("M", FontFamily::Mono, font_px);
     let cell_w = snapped_cell_width(probe, font_px);
     let pad = config.padding * scale;
-    let (settings_overlay, panel, term) = panel_and_term_rects_rows(
-        width,
-        height,
-        scale,
-        settings_open,
-        rtl,
-        insets,
-        keybar_rows,
-    );
+    let (settings_overlay, panel, term) =
+        panel_and_term_rects_rows(width, height, scale, settings_open, rtl, insets);
     let mobile = cfg!(target_os = "android");
-    let keybar_h = if mobile && !settings_open {
-        keybar_rows_height(keybar_rows, scale)
-    } else {
-        0.0
-    };
-    let content_x = insets.left;
-    let content_w = (width - insets.left - insets.right).max(1.0);
     Layout {
         scale,
         width,
@@ -264,12 +230,6 @@ pub fn compute_layout(
         corner_radius: 12.0 * scale,
         bg_alpha: 1.0,
         mobile,
-        keybar: Rect::new(
-            content_x,
-            height - insets.bottom - keybar_h,
-            content_w,
-            keybar_h,
-        ),
     }
 }
 
@@ -366,55 +326,6 @@ pub enum SelectionHandle {
     End,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MobileKey {
-    Esc,
-    Ctrl,
-    Alt,
-    Super,
-    Tab,
-    Left,
-    Up,
-    Down,
-    Right,
-    Home,
-    End,
-    PgUp,
-    PgDn,
-    Delete,
-    Insert,
-    Copy,
-    Paste,
-    Keyboard,
-    Pipe,
-    Slash,
-    Tilde,
-    Minus,
-    Backslash,
-    BraceOpen,
-    BraceClose,
-    Colon,
-    Char(char),
-    More,
-    F1,
-    F2,
-    F3,
-    F4,
-    F5,
-    F6,
-    F7,
-    F8,
-    F9,
-    F10,
-    F11,
-    F12,
-    Shift,
-    Hints,
-    Zoom,
-    Broadcast,
-    ReadOnly,
-}
-
 #[derive(Clone, Debug)]
 pub enum HitAction {
     NewTab,
@@ -498,7 +409,6 @@ pub enum HitAction {
     PaletteToggle,
     SelectionHandle(SelectionHandle),
     SelectionBlockToggle,
-    MobileKey(MobileKey),
     BroadcastToggle,
     ZoomToggle,
     FlowResume(usize),
@@ -518,7 +428,6 @@ pub enum HitAction {
     TabListDismiss,
     TabListScrollUp,
     TabListScrollDown,
-    KeybarPage(u8),
     SelectionOpenUrl(String),
     SelectionOutputBlock,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -602,20 +511,11 @@ pub struct UiState {
     pub maximized: bool,
     /// Bitmask of window-control glyphs loaded from the system icon theme.
     pub window_icons: u8,
-    /// Sticky on-screen modifiers for the Android key bar.
+    /// Sticky modifiers toggled by Android volume keys.
     pub mobile_ctrl: bool,
     pub mobile_alt: bool,
     pub mobile_ctrl_sticky: bool,
     pub mobile_alt_sticky: bool,
-    pub mobile_super: bool,
-    pub mobile_shift: bool,
-    pub mobile_shift_sticky: bool,
-    /// Current page (0..pages-1) of the Android key bar.
-    pub mobile_keybar_page: u8,
-    /// Horizontal scroll offset (physical pixels) for wide keybar rows.
-    pub keybar_scroll: f32,
-    /// Maximum horizontal scroll computed by the last keybar draw.
-    pub keybar_max_scroll: f32,
     /// Whether the tab strip is in its overflow list mode.
     pub tab_list_open: bool,
     /// First tab index shown in the overflow tab list.
@@ -630,8 +530,6 @@ pub struct UiState {
     pub list_scroll: usize,
     /// Number of list-overlay rows that fit (set while drawing).
     pub list_visible: usize,
-    /// Last-drawn key bar rect (used for swipe gestures).
-    pub keybar_rect: Option<Rect>,
     /// Whether the Android soft keyboard is currently requested.
     pub mobile_keyboard: bool,
     /// Short grace window after an explicit keyboard request, so asynchronous
@@ -677,8 +575,6 @@ pub struct Layout {
     pub corner_radius: f32,
     pub bg_alpha: f32,
     pub mobile: bool,
-    /// Rect of the Android on-screen key bar (empty on desktop).
-    pub keybar: Rect,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

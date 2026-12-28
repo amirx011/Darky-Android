@@ -29,9 +29,10 @@ fn xorshift(mut state: u64) -> impl FnMut() -> u64 {
 
 #[test]
 fn parse_ssh_config_survives_arbitrary_and_malformed_text() {
-    let alphabet: Vec<char> = "Host hostname user port identityfile =#\"'\\\t\r\n:/@[]{}()~`$!?*۰۱۱中文😀"
-        .chars()
-        .collect();
+    let alphabet: Vec<char> =
+        "Host hostname user port identityfile =#\"'\\\t\r\n:/@[]{}()~`$!?*۰۱۱中文😀"
+            .chars()
+            .collect();
     let mut next = xorshift(0x5EED_1234_ABCD_0001);
     for _ in 0..400 {
         let len = (next() % 160) as usize;
@@ -58,10 +59,16 @@ fn parse_ssh_config_survives_arbitrary_and_malformed_text() {
                  Host = broken\r\nHost\r\n\
                  Host another\r\n  IdentityFile ~/.ssh/id_ed25519\r\n";
     let hosts = parse_ssh_config(mixed);
-    assert!(hosts.iter().any(|h| h.name == "valid-one" && h.port == Some(2222)));
+    assert!(hosts
+        .iter()
+        .any(|h| h.name == "valid-one" && h.port == Some(2222)));
     assert!(hosts.iter().any(|h| h.name == "another"));
-    assert!(hosts.iter().any(|h| h.name == "bad-port" && h.user.as_deref() == Some("survivor")));
-    assert!(!hosts.iter().any(|h| h.name.contains('*') || h.name.contains('!')));
+    assert!(hosts
+        .iter()
+        .any(|h| h.name == "bad-port" && h.user.as_deref() == Some("survivor")));
+    assert!(!hosts
+        .iter()
+        .any(|h| h.name.contains('*') || h.name.contains('!')));
     assert!(!hosts.iter().any(|h| h.name.trim().is_empty()));
 }
 

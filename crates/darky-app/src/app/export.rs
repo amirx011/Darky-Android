@@ -64,7 +64,8 @@ pub(crate) fn export_scrollback(term: &Terminal, format: ExportFormat) -> String
             .iter()
             .rposition(|cell| {
                 !cell.is_spacer()
-                    && (!cell.text().trim().is_empty() || !ExportStyle::for_cell(term, cell).is_default())
+                    && (!cell.text().trim().is_empty()
+                        || !ExportStyle::for_cell(term, cell).is_default())
             })
             .map(|index| index + 1)
             .unwrap_or(0);

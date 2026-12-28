@@ -8,8 +8,8 @@ use crate::icons::{
 };
 use crate::integrations::palette_short;
 use crate::{
-    cell_in_selection, LIST_OVERLAY_ROW_HEIGHT, PALETTE_ROW_HEIGHT, Selection, SelectionMode,
-    TAB_LIST_ROW_HEIGHT, TabInfo,
+    cell_in_selection, Selection, SelectionMode, TabInfo, LIST_OVERLAY_ROW_HEIGHT,
+    PALETTE_ROW_HEIGHT, TAB_LIST_ROW_HEIGHT,
 };
 use darky_render::theme::{theme_for_color, COLOR_THEMES, MODES, STARSHIP_THEMES};
 use darky_render::{
@@ -17,8 +17,8 @@ use darky_render::{
     PresetFile, ProceduralKind, Quad, Renderer, Scene, TextItem, TextSpan, ThemeDef,
 };
 use darky_term::{
-    Color, CursorShape, LineSize, Placement, PlaceholderCell, PlaceholderInfo, ShellMark,
-    Terminal, decode_placeholder_cell_in_run,
+    decode_placeholder_cell_in_run, Color, CursorShape, LineSize, PlaceholderCell, PlaceholderInfo,
+    Placement, ShellMark, Terminal,
 };
 use std::collections::HashMap;
 use unicode_bidi::{BidiClass, BidiInfo};
@@ -45,7 +45,6 @@ pub struct FrameBuilder<'a> {
     pub presets: &'a PresetFile,
     pub theme: &'a ThemeDef,
     pub ui: &'a mut UiState,
-    pub keybar: &'a crate::KeybarLayout,
     pub tabs: &'a [TabInfo<'a>],
     pub active: usize,
     pub panes: &'a [PaneView<'a>],
@@ -72,7 +71,6 @@ impl<'a> FrameBuilder<'a> {
         presets: &'a PresetFile,
         theme: &'a ThemeDef,
         ui: &'a mut UiState,
-        keybar: &'a crate::KeybarLayout,
         tabs: &'a [TabInfo<'a>],
         active: usize,
         panes: &'a [PaneView<'a>],
@@ -89,7 +87,6 @@ impl<'a> FrameBuilder<'a> {
             presets,
             theme,
             ui,
-            keybar,
             tabs,
             active,
             panes,
@@ -111,7 +108,6 @@ impl<'a> FrameBuilder<'a> {
         presets: &'a PresetFile,
         theme: &'a ThemeDef,
         ui: &'a mut UiState,
-        keybar: &'a crate::KeybarLayout,
         tabs: &'a [TabInfo<'a>],
         active: usize,
         panes: &'a [PaneView<'a>],
@@ -119,21 +115,8 @@ impl<'a> FrameBuilder<'a> {
         overlays: FrameOverlays<'a>,
     ) -> Self {
         Self::from_parts(
-            None,
-            scene,
-            measure,
-            layout,
-            lang,
-            config,
-            presets,
-            theme,
-            ui,
-            keybar,
-            tabs,
-            active,
-            panes,
-            blink_on,
-            overlays,
+            None, scene, measure, layout, lang, config, presets, theme, ui, tabs, active, panes,
+            blink_on, overlays,
         )
     }
 
@@ -148,7 +131,6 @@ impl<'a> FrameBuilder<'a> {
         presets: &'a PresetFile,
         theme: &'a ThemeDef,
         ui: &'a mut UiState,
-        keybar: &'a crate::KeybarLayout,
         tabs: &'a [TabInfo<'a>],
         active: usize,
         panes: &'a [PaneView<'a>],
@@ -166,7 +148,6 @@ impl<'a> FrameBuilder<'a> {
             presets,
             theme,
             ui,
-            keybar,
             tabs,
             active,
             panes,
@@ -225,13 +206,7 @@ impl<'a> FrameBuilder<'a> {
         })
     }
 
-    fn wrap_text(
-        &mut self,
-        text: &str,
-        family: FontFamily,
-        size: f32,
-        max_w: f32,
-    ) -> Vec<String> {
+    fn wrap_text(&mut self, text: &str, family: FontFamily, size: f32, max_w: f32) -> Vec<String> {
         let mut lines = Vec::new();
         let mut current = String::new();
         if max_w <= 0.0 {
@@ -456,11 +431,6 @@ impl<'a> FrameBuilder<'a> {
         self.ui.term_rect = None;
         self.ui.tooltip_rect = None;
         self.ui.grid = None;
-        self.ui.keybar_rect = if self.layout.mobile && self.layout.keybar.h > 0.0 {
-            Some(self.layout.keybar)
-        } else {
-            None
-        };
 
         self.ui_layer = false;
         if self.layout.mobile {
@@ -494,9 +464,6 @@ impl<'a> FrameBuilder<'a> {
         self.ui_layer = true;
         self.draw_split_handles();
         self.draw_pane_chromes();
-        if self.layout.mobile {
-            self.draw_keybar();
-        }
         if let Some(selection) = self.overlays.selection {
             self.draw_selection_overlay(selection);
         }
@@ -542,44 +509,7 @@ impl<'a> FrameBuilder<'a> {
         self.ui_layer = false;
         self.ui.hits = std::mem::take(&mut self.new_hits);
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 }
-
 
 /// Clip `text` to `max_w`, appending an ellipsis. The longest fitting prefix
 /// is found by binary search over grapheme cluster boundaries so complex
@@ -716,7 +646,10 @@ mod tests {
     fn cell_line(text: &str, cols: usize) -> Vec<Option<char>> {
         text.chars()
             .map(Some)
-            .chain(std::iter::repeat_n(Some(' '), cols.saturating_sub(text.chars().count())))
+            .chain(std::iter::repeat_n(
+                Some(' '),
+                cols.saturating_sub(text.chars().count()),
+            ))
             .take(cols)
             .collect()
     }
@@ -1100,7 +1033,6 @@ mod tests {
         );
     }
 
-
     fn headless_layout(width: f32, height: f32) -> Layout {
         let topbar_h = 74.0;
         Layout {
@@ -1122,7 +1054,6 @@ mod tests {
             corner_radius: 0.0,
             bg_alpha: 1.0,
             mobile: false,
-            keybar: Rect::new(0.0, height, width, 0.0),
         }
     }
 
@@ -1153,17 +1084,106 @@ mod tests {
     }
 
     #[test]
+    fn overlay_settings_hides_terminal_so_no_clipped_fragments_remain() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
+        let mut term = Terminal::new(40, 5, 10);
+        term.feed(b"UNIQUE_OVERLAY_SENTINEL");
+        let tabs = [TabInfo {
+            title: "tab",
+            cwd: "/tmp",
+            tab_color: None,
+            read_only: false,
+            has_bell_badge: false,
+            has_unread_activity: false,
+            silence_alert: false,
+        }];
+
+        // Overlay settings panel: terminal content must be skipped entirely.
+        let mut layout = headless_layout(400.0, 700.0);
+        layout.settings_overlay = true;
+        layout.panel = Some(Rect::new(0.0, 74.0, 360.0, 626.0));
+        let panes = [PaneView {
+            tab_id: 1,
+            term: &term,
+            rect: layout.term,
+            selection: None,
+            focused: true,
+            broadcast: false,
+            flow_paused: false,
+        }];
+        let mut ui = UiState {
+            settings_open: true,
+            ..Default::default()
+        };
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        let builder = FrameBuilder::new_headless(
+            &mut scene,
+            &mut measure,
+            layout,
+            Lang::Fa,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &tabs,
+            0,
+            &panes,
+            true,
+            empty_overlays(),
+        );
+        builder.build();
+        assert!(
+            !scene_text(&scene.texts, "UNIQUE_OVERLAY_SENTINEL"),
+            "overlay settings must not draw clipped terminal text"
+        );
+
+        // Normal layout still renders the terminal content.
+        let mut layout = headless_layout(900.0, 700.0);
+        layout.panel = None;
+        layout.settings_overlay = false;
+        let panes = [PaneView {
+            tab_id: 1,
+            term: &term,
+            rect: layout.term,
+            selection: None,
+            focused: true,
+            broadcast: false,
+            flow_paused: false,
+        }];
+        let mut ui = UiState::default();
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        let builder = FrameBuilder::new_headless(
+            &mut scene,
+            &mut measure,
+            layout,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &tabs,
+            0,
+            &panes,
+            true,
+            empty_overlays(),
+        );
+        builder.build();
+        assert!(scene_text(&scene.texts, "UNIQUE_OVERLAY_SENTINEL"));
+    }
+
+    #[test]
     fn overlay_modals_toast_and_palette_render_in_overlay_layer() {
         let presets = crate::presets();
         let config = Config::defaults(&presets);
-        let theme = darky_render::theme::resolve_theme(
-            &presets,
-            &config.theme,
-            &config.mode,
-            Some(false),
-        )
-        .expect("default theme");
-        let keybar = crate::KeybarLayout::default_layout();
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
         let mut layout = headless_layout(900.0, 700.0);
         layout.panel = Some(Rect::new(580.0, 74.0, 320.0, 626.0));
         layout.settings_overlay = false;
@@ -1200,7 +1220,6 @@ mod tests {
             &presets,
             theme,
             &mut ui,
-            &keybar,
             &tabs,
             0,
             &[],
@@ -1210,14 +1229,8 @@ mod tests {
         builder.build();
 
         let paste_title = messages(Lang::En).paste_title;
-        assert!(scene_text(
-            &scene.overlay_texts,
-            "toast-visible-unique"
-        ));
-        assert!(scene_text(
-            &scene.overlay_texts,
-            "palette-query-unique"
-        ));
+        assert!(scene_text(&scene.overlay_texts, "toast-visible-unique"));
+        assert!(scene_text(&scene.overlay_texts, "palette-query-unique"));
         assert!(scene_text(&scene.overlay_texts, paste_title));
         assert!(!scene_text(&scene.ui_texts, "toast-visible-unique"));
         assert!(!scene_text(&scene.ui_texts, "palette-query-unique"));
@@ -1237,14 +1250,9 @@ mod tests {
     fn ime_preedit_routes_to_search_overlay_not_terminal() {
         let presets = crate::presets();
         let config = Config::defaults(&presets);
-        let theme = darky_render::theme::resolve_theme(
-            &presets,
-            &config.theme,
-            &config.mode,
-            Some(false),
-        )
-        .expect("default theme");
-        let keybar = crate::KeybarLayout::default_layout();
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
         let layout = headless_layout(400.0, 500.0);
         let term = Terminal::new(20, 5, 10);
         let pane_rect = layout.term;
@@ -1290,7 +1298,6 @@ mod tests {
             &presets,
             theme,
             &mut ui,
-            &keybar,
             &tabs,
             1,
             &panes,
@@ -1309,14 +1316,9 @@ mod tests {
     fn confirm_modal_respects_safe_area_insets() {
         let presets = crate::presets();
         let config = Config::defaults(&presets);
-        let theme = darky_render::theme::resolve_theme(
-            &presets,
-            &config.theme,
-            &config.mode,
-            Some(false),
-        )
-        .expect("default theme");
-        let keybar = crate::KeybarLayout::default_layout();
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
         let mut layout = headless_layout(400.0, 800.0);
         layout.insets.bottom = 400.0;
         let mut ui = UiState::default();
@@ -1333,7 +1335,6 @@ mod tests {
             &presets,
             theme,
             &mut ui,
-            &keybar,
             &[],
             0,
             &[],
@@ -1366,17 +1367,11 @@ mod tests {
     fn selection_toolbar_clears_selection_handle_hit_area_below_selection() {
         let presets = crate::presets();
         let config = Config::defaults(&presets);
-        let theme = darky_render::theme::resolve_theme(
-            &presets,
-            &config.theme,
-            &config.mode,
-            Some(false),
-        )
-        .expect("default theme");
-        let keybar = crate::KeybarLayout::default_layout();
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
         let mut layout = headless_layout(400.0, 800.0);
         layout.mobile = true;
-        layout.keybar = Rect::new(0.0, 720.0, 400.0, 80.0);
         let mut ui = UiState {
             grid: Some(GridGeom {
                 origin_x: 8.0,
@@ -1410,7 +1405,6 @@ mod tests {
             &presets,
             theme,
             &mut ui,
-            &keybar,
             &[],
             0,
             &[],
