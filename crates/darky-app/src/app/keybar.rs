@@ -213,6 +213,11 @@ fn parse_extra_keys(value: &str) -> Option<Vec<Vec<MobileKey>>> {
                                 row.push(key);
                             }
                         }
+                        // Nested row brackets are malformed; consume them so
+                        // the parser always makes progress instead of looping.
+                        Some('[') => {
+                            chars.next();
+                        }
                         Some(_) => {
                             let token = read_bare(&mut chars);
                             if let Some(key) = token_to_key(&token) {
@@ -569,5 +574,19 @@ mod tests {
         assert!(parse_keybar_properties("extra-keys = not-an-array").is_none());
         assert!(parse_keybar_properties("other = value").is_none());
         assert!(parse_keybar_properties("extra-keys = [['ESC'").is_none());
+    }
+
+    #[test]
+    fn nested_brackets_do_not_loop() {
+        assert!(parse_keybar_properties("extra-keys = [[foo[bar]]]").is_none());
+        // Regression input from cargo-fuzz config_parsers (unterminated quote
+        // with nested `[` previously spun forever inside a row).
+        let raw: &[u8] = &[
+            101, 120, 116, 114, 97, 45, 107, 101, 121, 115, 32, 61, 32, 91, 91, 61, 39, 91, 61,
+            39, 69, 83, 67, 39, 44, 32, 0, 0, 0, 0, 0, 0, 0, 44, 67, 160, 82, 108, 255, 255,
+            93, 93, 10,
+        ];
+        let input = String::from_utf8_lossy(raw);
+        let _ = parse_keybar_properties(&input);
     }
 }
