@@ -5,7 +5,7 @@
 <p align="center">Native Rust + GPU-accelerated Android terminal with bundled Debian 13 (trixie) Linux — no root required.</p>
 
 <p align="center">
-  <a href="https://amirx011.github.io/Root-Store/#app-darky-android"><img src="https://amirx011.github.io/Root-Store/badge.svg" alt="Download on Root Store"></a>
+  <a href="https://amirx011.github.io/root-hub/#app-darky-android"><img src="https://amirx011.github.io/root-hub/badge.svg" alt="Download on roothub"></a>
 </p>
 
 <p align="center">
