@@ -179,7 +179,7 @@ jobs:
           sudo apt-get install -y build-essential make curl file patch podman
 
       - name: Cache Debian guest assets and upstream sources
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/darky/android
           key: darky-android-emulator-${{ runner.os }}-${{ hashFiles('scripts/android-rootfs.py', 'scripts/build-android-runtime.sh', 'scripts/build-android-helper.sh', 'scripts/ci-emulator-e2e.py', 'packaging/android-runtime/**', 'packaging/android-helper/**', '.github/workflows/ci.yml') }}
