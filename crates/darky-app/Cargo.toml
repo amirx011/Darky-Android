@@ -23,7 +23,7 @@ path = "src/main.rs"
 darky-core = { path = "../darky-core", version = "1.0.1" }
 darky-term = { path = "../darky-term", version = "1.0.1" }
 darky-render = { path = "../darky-render", version = "1.0.1" }
-base64 = "0.22"
+base64 = "0.23"
 winit = { version = "=0.31.0-beta.5", features = ["android-native-activity"] }
 wgpu = "30"
 pollster = "0.4"

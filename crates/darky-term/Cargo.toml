@@ -7,10 +7,10 @@ description = "Native VT and Kitty-protocol terminal emulator core for Darky"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 png = "0.17"
 unicode-width = "0.2"
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = "0.23"
