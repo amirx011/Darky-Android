@@ -660,7 +660,7 @@ fn rasterize_svg(
         resources_dir: resources_dir.map(Path::to_path_buf),
         ..Default::default()
     };
-    let tree = resvg::usvg::Tree::from_str(svg, &options).ok()?;
+    let tree = resvg::usvg::Tree::from_str(svg, &options, &resvg::usvg::Resolvers::default()).ok()?;
     let original = tree.size();
     let w = original.width();
     let h = original.height();
