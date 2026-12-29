@@ -239,8 +239,28 @@ criteria = "safe-to-deploy"
 version = "0.3.7"
 criteria = "safe-to-deploy"
 
+[[exemptions.fearless_simd]]
+version = "1.4.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.filedescriptor]]
 version = "0.8.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.filtra]]
+version = "0.1.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.filtra_core]]
+version = "0.1.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.filtra_kernels]]
+version = "0.1.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.filtra_types]]
+version = "0.1.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.find-msvc-tools]]
@@ -728,7 +748,7 @@ version = "1.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.resvg]]
-version = "0.50.0"
+version = "0.51.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rgb]]
@@ -992,7 +1012,7 @@ version = "0.2.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.usvg]]
-version = "0.50.0"
+version = "0.51.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.version_check]]
