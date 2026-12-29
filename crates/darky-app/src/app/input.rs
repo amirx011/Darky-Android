@@ -221,6 +221,40 @@ impl App {
         self.ui.mobile_super = false;
     }
 
+    /// Drops active composing text without sending it to the PTY (used for
+    /// Esc and tab-context changes). Only restarts the Android IME when there
+    /// was composing text so repeated keybar actions do not flicker it.
+    pub(crate) fn reset_ime_state(&mut self) {
+        #[cfg(target_os = "android")]
+        let had_preedit = !self.ui.preedit.is_empty();
+        self.ui.preedit.clear();
+        self.ui.pending_commit = None;
+        #[cfg(target_os = "android")]
+        if had_preedit {
+            crate::android::reset_ime_input();
+        }
+    }
+
+    /// Commits any active preedit to the active PTY before resetting the IME
+    /// buffer. Used by keybar keys other than Esc so underlined composing
+    /// text is kept instead of silently dropped.
+    pub(crate) fn flush_and_reset_ime_state(&mut self) {
+        if self.ui.preedit.is_empty() {
+            self.ui.pending_commit = None;
+            return;
+        }
+        let pending = std::mem::take(&mut self.ui.preedit);
+        self.ui.pending_commit = None;
+        self.last_input = Instant::now();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selection = None;
+        }
+        self.send_active(pending.as_bytes());
+        #[cfg(target_os = "android")]
+        crate::android::reset_ime_input();
+        self.request_redraw();
+    }
+
     /// Emit a repeatable keybar key without clearing non-sticky modifiers so a
     /// held arrow keeps honouring a latched Ctrl/Alt/Shift.
     pub(crate) fn repeat_mobile_key(&mut self, key: MobileKey) {
@@ -228,6 +262,11 @@ impl App {
             Some(event) => event,
             None => return,
         };
+        if key == MobileKey::Esc {
+            self.reset_ime_state();
+        } else {
+            self.flush_and_reset_ime_state();
+        }
         let mods = self.mobile_key_mods();
         if self.handle_overlay_ime_key(code, mods) {
             self.ui.preedit.clear();
@@ -250,6 +289,7 @@ impl App {
     }
 
     pub(crate) fn emit_mobile_key(&mut self, code: u32, text: Option<String>) {
+        self.flush_and_reset_ime_state();
         let mods = self.mobile_key_mods();
         if self.handle_overlay_ime_key(code, mods) {
             self.ui.preedit.clear();
@@ -676,6 +716,16 @@ impl App {
     }
 
     pub(crate) fn handle_mobile_key(&mut self, key: MobileKey, event_loop: &dyn ActiveEventLoop) {
+        let _ = event_loop;
+        self.handle_mobile_key_action(key);
+    }
+
+    pub(crate) fn handle_mobile_key_action(&mut self, key: MobileKey) {
+        if key == MobileKey::Esc {
+            self.reset_ime_state();
+        } else if !self.ui.preedit.is_empty() {
+            self.flush_and_reset_ime_state();
+        }
         match key {
             MobileKey::Ctrl => self.toggle_mobile_modifier(true, Instant::now()),
             MobileKey::Alt => self.toggle_mobile_modifier(false, Instant::now()),
@@ -690,6 +740,7 @@ impl App {
             }
             MobileKey::Paste => {
                 self.clear_mobile_key_mods();
+                self.flush_and_reset_ime_state();
                 self.paste_into_terminal();
             }
             MobileKey::Keyboard => {
@@ -734,8 +785,13 @@ impl App {
                 self.clear_mobile_key_mods();
                 self.toggle_read_only();
             }
-            MobileKey::Esc
-            | MobileKey::Tab
+            MobileKey::Esc => {
+                self.reset_ime_state();
+                if let Some((code, text)) = mobile_key_event(key) {
+                    self.emit_mobile_key(code, text);
+                }
+            }
+            MobileKey::Tab
             | MobileKey::Left
             | MobileKey::Up
             | MobileKey::Down
@@ -759,7 +815,6 @@ impl App {
             | MobileKey::F11
             | MobileKey::F12 => {
                 if let Some((code, text)) = mobile_key_event(key) {
-                    let _ = event_loop;
                     self.emit_mobile_key(code, text);
                 }
             }
@@ -2433,6 +2488,11 @@ impl App {
                     self.request_redraw();
                     return;
                 }
+                if matches!(key, MobileKey::Ctrl | MobileKey::Alt | MobileKey::Shift)
+                    && !self.ui.preedit.is_empty()
+                {
+                    self.flush_and_reset_ime_state();
+                }
                 match key {
                     MobileKey::Ctrl => {
                         self.ui.mobile_ctrl = true;
@@ -3055,6 +3115,171 @@ mod tests {
             app.search_query.is_empty(),
             "Ctrl+V must not append a literal 'v' to the search query"
         );
+    }
+
+    struct CapturePty {
+        dir: std::path::PathBuf,
+        file: std::path::PathBuf,
+        _rx: std::sync::mpsc::Receiver<PtyEvent>,
+    }
+
+    fn spawn_capture_pty(app: &mut App, tag: &str, count: usize) -> (u32, CapturePty) {
+        let dir = std::env::temp_dir().join(format!(
+            "darky-ime-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("capture.bin");
+        let script = format!(
+            "stty raw -echo && printf 'DARKY_PTY_READY\\n' && dd bs=1 count={} of={} 2>/dev/null",
+            count,
+            file.display()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pty_id = app
+            .pty
+            .spawn(
+                Some("/bin/sh".to_string()),
+                None,
+                Some(vec!["/bin/sh".to_string(), "-c".to_string(), script]),
+                Vec::new(),
+                80,
+                24,
+                0,
+                0,
+                false,
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .expect("spawn capture shell");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut ready = false;
+        while Instant::now() < deadline && !ready {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(PtyEvent::Data { data }) => {
+                    ready = String::from_utf8_lossy(&data).contains("DARKY_PTY_READY");
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(ready, "capture shell did not become ready");
+        (
+            pty_id,
+            CapturePty {
+                dir,
+                file,
+                _rx: rx,
+            },
+        )
+    }
+
+    fn wait_for_capture(capture: &CapturePty, expected: &[u8]) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut captured = Vec::new();
+        while Instant::now() < deadline {
+            captured = std::fs::read(&capture.file).unwrap_or_default();
+            if captured.len() >= expected.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(captured, expected);
+    }
+
+    fn attach_test_tab(app: &mut App, pty_id: u32) {
+        let mut tab = crate::test_tab(1, 1);
+        tab.pty = Some(pty_id);
+        app.tabs.push(tab);
+        app.active = 0;
+    }
+
+    #[test]
+    fn flush_and_reset_ime_state_commits_preedit_before_clearing() {
+        let mut app = App::new_for_test();
+        let (pty_id, capture) = spawn_capture_pty(&mut app, "flush", 4);
+        attach_test_tab(&mut app, pty_id);
+        app.ui.preedit = "docu".to_string();
+        app.ui.pending_commit = Some(crate::ui::PendingCommit {
+            text: "old".to_string(),
+            row: 0,
+            col: 0,
+            line_generation: 0,
+            expires: Instant::now() + Duration::from_secs(10),
+        });
+
+        app.flush_and_reset_ime_state();
+
+        assert!(app.ui.preedit.is_empty());
+        assert!(app.ui.pending_commit.is_none());
+        wait_for_capture(&capture, b"docu");
+        let _ = app.pty.close(pty_id);
+        let _ = std::fs::remove_dir_all(&capture.dir);
+    }
+
+    #[test]
+    fn reset_ime_state_drops_preedit_without_committing() {
+        let mut app = App::new_for_test();
+        let (pty_id, capture) = spawn_capture_pty(&mut app, "reset", 3);
+        attach_test_tab(&mut app, pty_id);
+        app.ui.preedit = "abc".to_string();
+
+        app.reset_ime_state();
+
+        assert!(app.ui.preedit.is_empty());
+        assert!(app.ui.pending_commit.is_none());
+        std::thread::sleep(Duration::from_millis(250));
+        let captured = std::fs::read(&capture.file).unwrap_or_default();
+        assert!(
+            captured.is_empty(),
+            "reset_ime_state must not commit preedit, got {captured:?}"
+        );
+        let _ = app.pty.close(pty_id);
+        let _ = std::fs::remove_dir_all(&capture.dir);
+    }
+
+    #[test]
+    fn activating_ctrl_or_alt_flushes_preedit() {
+        for (key, tag) in [(MobileKey::Ctrl, "ctrl"), (MobileKey::Alt, "alt")] {
+            let mut app = App::new_for_test();
+            let (pty_id, capture) = spawn_capture_pty(&mut app, tag, 3);
+            attach_test_tab(&mut app, pty_id);
+            app.ui.preedit = "abc".to_string();
+
+            app.handle_mobile_key_action(key);
+
+            assert!(app.ui.preedit.is_empty(), "{key:?} must clear preedit");
+            if key == MobileKey::Ctrl {
+                assert!(app.ui.mobile_ctrl, "Ctrl must remain armed");
+            } else {
+                assert!(app.ui.mobile_alt, "Alt must remain armed");
+            }
+            wait_for_capture(&capture, b"abc");
+            let _ = app.pty.close(pty_id);
+            let _ = std::fs::remove_dir_all(&capture.dir);
+        }
+    }
+
+    #[test]
+    fn keybar_tab_flushes_preedit_before_tab_key() {
+        let mut app = App::new_for_test();
+        let (pty_id, capture) = spawn_capture_pty(&mut app, "tab", 5);
+        attach_test_tab(&mut app, pty_id);
+        app.ui.preedit = "Docu".to_string();
+
+        app.handle_mobile_key_action(MobileKey::Tab);
+
+        assert!(app.ui.preedit.is_empty());
+        wait_for_capture(&capture, b"Docu\t");
+        let _ = app.pty.close(pty_id);
+        let _ = std::fs::remove_dir_all(&capture.dir);
     }
 
     #[test]

@@ -41,6 +41,7 @@ public final class AndroidLayerTests {
         run("DocumentsProvider path safety", AndroidLayerTests::testDocumentsProviderPaths);
         run("DocumentsProvider symlink escape", AndroidLayerTests::testDocumentsProviderSymlinkEscape);
         run("IME UTF-16 surrogate deletion", AndroidLayerTests::testUtf16TrailingCodePoints);
+        run("IME commit-confirm pacing", AndroidLayerTests::testImeCommitConfirmPacing);
         run("hardware metaState normalization", AndroidLayerTests::testHardwareMetaState);
         run("share import size cap", AndroidLayerTests::testShareImportSizeCap);
         run("share import free-space cap", AndroidLayerTests::testShareImportFreeSpaceCap);
@@ -159,6 +160,25 @@ public final class AndroidLayerTests {
         check(utf16TrailingCodePoints(sample, 3) == 2, "3 UTF-16 chars delete rocket + b");
         check(utf16TrailingCodePoints(sample, 2) == 2,
                 "2 UTF-16 chars must not split the surrogate pair");
+    }
+
+    private static long confirmActionDelay(long now, long lastCommit) throws Exception {
+        Class<?> connection = Class.forName("dev.darky.darky.DarkyActivity$DarkyInputConnection");
+        Method method = connection.getDeclaredMethod(
+                "confirmActionDelayMs", long.class, long.class);
+        method.setAccessible(true);
+        return (Long) method.invoke(null, now, lastCommit);
+    }
+
+    private static void testImeCommitConfirmPacing() throws Exception {
+        check(confirmActionDelay(1000L, -1L) == 0L, "no commit must not delay");
+        check(confirmActionDelay(1000L, 1000L) == 80L, "same-tick commit must wait full gap");
+        check(confirmActionDelay(1020L, 1000L) == 60L, "20ms after commit waits remaining 60ms");
+        check(confirmActionDelay(1079L, 1000L) == 1L, "1ms before gap still waits 1ms");
+        check(confirmActionDelay(1080L, 1000L) == 0L, "exact gap must not delay");
+        check(confirmActionDelay(2000L, 1000L) == 0L, "old commit must not delay");
+        check(confirmActionDelay(999L, 1000L) == 80L,
+                "non-monotonic clock must fail safe with full gap");
     }
 
 

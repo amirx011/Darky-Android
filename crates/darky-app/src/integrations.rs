@@ -423,25 +423,6 @@ pub fn find_starship() -> Option<PathBuf> {
     find_starship_in(path_env.as_deref(), home.as_deref())
 }
 
-/// Locate fastfetch in the guest rootfs (Android) or on `PATH`.
-pub fn find_fastfetch() -> Option<PathBuf> {
-    if darky_core::pty::android_guest_active() {
-        for guest in [
-            format!("{}/bin/fastfetch", darky_core::pty::GUEST_PREFIX),
-            "/usr/local/bin/fastfetch".to_string(),
-            format!("{}/.local/bin/fastfetch", darky_core::pty::GUEST_HOME),
-            "/bin/fastfetch".to_string(),
-        ] {
-            let host = darky_core::pty::guest_to_host(&guest);
-            if is_executable(&host) {
-                return Some(PathBuf::from(guest));
-            }
-        }
-        return None;
-    }
-    find_in_env("fastfetch")
-}
-
 pub fn fastfetch_config_path() -> PathBuf {
     if darky_core::pty::android_guest_active() {
         if let Ok(home) = home_dir() {
@@ -451,33 +432,19 @@ pub fn fastfetch_config_path() -> PathBuf {
     app_config::config_base().join("fastfetch/config.jsonc")
 }
 
-fn fastfetch_config_for(existing: Option<&str>) -> Option<&'static str> {
-    match existing {
-        None => Some(FASTFETCH_CONFIG),
-        Some(text) if text.trim().is_empty() => Some(FASTFETCH_CONFIG),
-        // Respect an existing user configuration; only add ours when fastfetch
-        // would otherwise fall back to its wide, wrapping default layout.
-        Some(_) => None,
+/// Seed the compact fastfetch config when it does not already exist. Returns
+/// `true` when the file was created; existing user customizations are kept.
+pub(crate) fn seed_fastfetch_config_at(path: &Path) -> Result<bool, String> {
+    if path.exists() {
+        return Ok(false);
     }
+    write_atomic(path, FASTFETCH_CONFIG)?;
+    Ok(true)
 }
 
-/// Install the compact fastfetch config once fastfetch is present. Returns
-/// `true` when the config file was created or upgraded.
+/// Seed the compact fastfetch config at the user's `~/.config/fastfetch` path.
 pub fn ensure_fastfetch_config() -> Result<bool, String> {
-    if find_fastfetch().is_none() {
-        return Ok(false);
-    }
-    let path = fastfetch_config_path();
-    let existing = match fs::read_to_string(&path) {
-        Ok(text) => Some(text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(format!("could not read {}: {err}", path.display())),
-    };
-    let Some(next) = fastfetch_config_for(existing.as_deref()) else {
-        return Ok(false);
-    };
-    write_atomic(&path, next)?;
-    Ok(true)
+    seed_fastfetch_config_at(&fastfetch_config_path())
 }
 
 fn starship_release_arch(machine: &str) -> Option<&'static str> {
@@ -1138,21 +1105,30 @@ mod tests {
     }
 
     #[test]
-    fn fastfetch_config_uses_compact_logo_and_no_wrap() {
+    fn fastfetch_config_uses_compact_mobile_layout() {
         assert!(FASTFETCH_CONFIG.contains("\"type\": \"small\""));
-        assert!(FASTFETCH_CONFIG.contains("\"disableLinewrap\": true"));
-        assert!(FASTFETCH_CONFIG.contains("\"width\": 10"));
+        assert!(FASTFETCH_CONFIG.contains("\"separator\": \": \""));
+        assert!(FASTFETCH_CONFIG.contains("\"ndigits\": 1"));
         assert!(FASTFETCH_CONFIG.contains("\"left\": 1"));
-        assert!(FASTFETCH_CONFIG.contains("\"right\": 1"));
+        assert!(FASTFETCH_CONFIG.contains("\"right\": 2"));
+        assert!(FASTFETCH_CONFIG.contains("\"symbol\": \"circle\""));
         assert!(FASTFETCH_CONFIG.contains("\"modules\""));
     }
 
     #[test]
-    fn fastfetch_config_is_only_created_when_missing_or_empty() {
-        assert_eq!(fastfetch_config_for(None), Some(FASTFETCH_CONFIG));
-        assert_eq!(fastfetch_config_for(Some(" \n")), Some(FASTFETCH_CONFIG));
-        assert_eq!(fastfetch_config_for(Some(FASTFETCH_CONFIG)), None);
+    fn fastfetch_config_seeds_only_when_missing() {
+        let dir = temp_dir("fastfetch-seed");
+        let path = dir.join(".config/fastfetch/config.jsonc");
+        assert!(!path.exists());
+
+        assert!(seed_fastfetch_config_at(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), FASTFETCH_CONFIG);
+
         let custom = "{\"logo\": {\"type\": \"none\"}}\n";
-        assert_eq!(fastfetch_config_for(Some(custom)), None);
+        fs::write(&path, custom).unwrap();
+        assert!(!seed_fastfetch_config_at(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

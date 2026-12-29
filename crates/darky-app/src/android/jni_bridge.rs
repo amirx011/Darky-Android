@@ -199,6 +199,19 @@ pub fn hide_soft_keyboard() {
     }
 }
 
+/// Discard any active IME composing buffer in `DarkyActivity` without
+/// committing it to the terminal. Used when tab or keybar actions change the
+/// terminal input context.
+pub fn reset_ime_input() {
+    let result = with_activity_checked(|env, activity| {
+        env.call_method(activity, jni_str!("resetImeInput"), jni_sig!("()V"), &[])?;
+        Ok(())
+    });
+    if let Some(Err(err)) = result {
+        log::warn!("DarkyActivity.resetImeInput() failed: {err:?}");
+    }
+}
+
 /// Toggle immersive fullscreen (hide status/navigation bars) without recreating
 /// the Activity or requiring an extra EventLoop. The Java side picks
 /// `WindowInsetsController` on API 30+ and the legacy flags below that.
