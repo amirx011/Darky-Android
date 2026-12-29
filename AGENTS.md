@@ -2,9 +2,7 @@
 
 Guidance for AI agents working on Darky Android.
 
-## Local skills and workflows
-
-Before starting a task, check `docs/skills/` for the relevant project workflow:
+Before starting a task, read the relevant project skills in `docs/skills/`:
 
 - [Android device testing and IME verification](docs/skills/android-device-testing/SKILL.md):
   build/release commands, IME composing invariants, on-device verification
@@ -13,19 +11,6 @@ Before starting a task, check `docs/skills/` for the relevant project workflow:
   trust boundaries, Android IPC/storage rules, unsafe-code policy,
   supply-chain checks, guest rootfs CVE process and deferred security work.
 
-Add or update a skill in `docs/skills/` when you establish a reusable
-verification workflow or uncover an Android-specific pitfall.
-
-## Change checklist
-
-After any code change, run:
-
-```bash
-PATH="$HOME/.cargo/bin:$PATH" cargo test --workspace --locked
-PATH="$HOME/.cargo/bin:$PATH" cargo clippy --workspace --all-targets --locked -- -D warnings
-bash tests/java/run-java-tests.sh
-git diff --check
-```
-
-Then rebuild and install the release APK when doing Android verification; see
-the skill above for the exact command.
+Project-specific rules, verification workflows and important pitfalls live in
+those skill files. Add or update a skill under `docs/skills/` when you
+establish a reusable workflow or uncover a project-specific pitfall.
