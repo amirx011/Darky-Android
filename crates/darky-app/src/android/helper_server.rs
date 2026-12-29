@@ -75,10 +75,12 @@ pub(crate) fn dispatch_android_helper(
             (0, String::new(), String::new())
         }
         "clipboard-get" => {
-            if !helper_proto::helper_clipboard_read_allowed(
-                helper_clipboard_policy(),
-                helper_foreground(),
-            ) {
+            let policy = helper_clipboard_policy();
+            let foreground = helper_foreground();
+            if !helper_proto::helper_clipboard_read_allowed(policy, foreground) {
+                log::info!(
+                    "clipboard-get denied: policy={policy} foreground={foreground}"
+                );
                 return (
                     1,
                     String::new(),
@@ -364,7 +366,9 @@ pub(crate) fn dispatch_android_helper(
             }
         }
         "reload-settings" => {
-            if request_settings_reload() {
+            let wired = request_settings_reload();
+            log::info!("settings reload requested (wired={wired})");
+            if wired {
                 (0, String::new(), String::new())
             } else {
                 (

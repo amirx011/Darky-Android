@@ -45,6 +45,136 @@ def log(message: str) -> None:
     print(f"[darky-e2e] {message}", flush=True)
 
 
+def wait_for_boot_settle(adb: "Adb", timeout: float = 120.0) -> None:
+    """Wait until the initial BOOT_COMPLETED broadcast queue has drained."""
+    log("waiting for BOOT_COMPLETED broadcasts to finish")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = adb.run(
+            ["logcat", "-d", "-s", "ActivityManager:I"], timeout=30, check=False
+        )
+        if "Finished processing BOOT_COMPLETED for u0" in result.stdout:
+            log("BOOT_COMPLETED broadcasts finished")
+            return
+        time.sleep(1.5)
+    log(
+        "warning: timed out waiting for BOOT_COMPLETED broadcasts; "
+        "continuing with explicit foreground checks"
+    )
+
+
+def read_focus_state(adb: "Adb", package: str) -> tuple[bool, str]:
+    """Return whether the app is focused and resumed, plus raw dump lines."""
+    window = adb.shell(
+        "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -10\n",
+        timeout=30,
+        check=False,
+    )
+    activity = adb.shell(
+        "dumpsys activity activities | "
+        "grep -E 'topResumedActivity|ResumedActivity|mFocusedApp' | head -10\n",
+        timeout=30,
+        check=False,
+    )
+    state = (
+        "window:\n"
+        + window.stdout.strip()
+        + "\nactivity:\n"
+        + activity.stdout.strip()
+    )
+    current_focus = [
+        line.strip()
+        for line in window.stdout.splitlines()
+        if line.strip().startswith("mCurrentFocus=")
+    ]
+    resumed = [
+        line.strip()
+        for line in activity.stdout.splitlines()
+        if "ResumedActivity" in line
+    ]
+    focused = (
+        any(package in line for line in current_focus)
+        and any(package in line for line in resumed)
+    )
+    return focused, state
+
+
+def wake_and_unlock(adb: "Adb") -> None:
+    adb.shell("svc power stayon true\n", timeout=20, check=False)
+    adb.shell(
+        "settings put system screen_off_timeout 2147483647\n",
+        timeout=20,
+        check=False,
+    )
+    adb.shell("input keyevent KEYCODE_WAKEUP\n", timeout=20, check=False)
+    adb.shell("wm dismiss-keyguard\n", timeout=20, check=False)
+    adb.shell("cmd statusbar collapse\n", timeout=20, check=False)
+    adb.shell("input keyevent 82\n", timeout=20, check=False)
+
+
+def ensure_app_foreground(
+    adb: "Adb",
+    package: str,
+    activity: str,
+    *,
+    reason: str,
+    timeout: float = 45.0,
+) -> None:
+    """Verify the activity owns window focus and is top-resumed, restoring it."""
+    focused, state = read_focus_state(adb, package)
+    if focused:
+        log(f"darky foreground verified ({reason})")
+        return
+
+    log(f"darky is not foreground ({reason}); attempting to restore\n{state}")
+    wake_and_unlock(adb)
+    deadline = time.monotonic() + timeout
+
+    def poll(until: float) -> tuple[bool, str]:
+        last_state = state
+        while time.monotonic() < until:
+            focused_now, current_state = read_focus_state(adb, package)
+            last_state = current_state
+            if focused_now:
+                return True, current_state
+            time.sleep(1.0)
+        return False, last_state
+
+    focused, state = poll(min(deadline, time.monotonic() + 5.0))
+    if focused:
+        log(f"darky foreground restored after wake/unlock ({reason})")
+        return
+
+    log(f"re-launching {activity} to restore foreground focus ({reason})")
+    start = adb.run(
+        ["shell", "am", "start", "-W", "-n", activity],
+        timeout=60,
+        check=False,
+    )
+    focused, state = poll(min(deadline, time.monotonic() + 20.0))
+    if focused:
+        log(f"darky foreground restored after relaunch ({reason})")
+        return
+
+    log(f"returning home and relaunching {activity} ({reason})")
+    adb.shell("input keyevent KEYCODE_HOME\n", timeout=20, check=False)
+    time.sleep(1.0)
+    wake_and_unlock(adb)
+    start = adb.run(
+        ["shell", "am", "start", "-W", "-n", activity],
+        timeout=60,
+        check=False,
+    )
+    focused, state = poll(deadline)
+    if not focused:
+        raise E2eError(
+            f"DarkyActivity is not focused/resumed ({reason}) after relaunch: "
+            f"rc={start.returncode} stdout={start.stdout!r} stderr={start.stderr!r}\n"
+            f"{state}"
+        )
+    log(f"darky foreground restored after home+relaunch ({reason})")
+
+
 def find_adb(explicit: str | None) -> str:
     if explicit:
         if pathlib.Path(explicit).is_file():
@@ -366,11 +496,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(devices, file=sys.stderr)
         except Exception as err:  # noqa: BLE001 - best effort diagnostics
             print(f"could not list devices: {err}", file=sys.stderr)
+
+        def dump_shell(title: str, script: str) -> None:
+            try:
+                result = adb.shell(script, timeout=45, check=False)
+                print(f"----- {title} -----", file=sys.stderr)
+                print(result.stdout.rstrip(), file=sys.stderr)
+                if result.stderr.strip():
+                    print(result.stderr.rstrip(), file=sys.stderr)
+            except Exception as err:  # noqa: BLE001 - best effort diagnostics
+                print(f"could not capture {title}: {err}", file=sys.stderr)
+
+        dump_shell("dumpsys window", "dumpsys window\n")
+        dump_shell("dumpsys window windows", "dumpsys window windows\n")
+        dump_shell("dumpsys activity activities", "dumpsys activity activities\n")
+        dump_shell("dumpsys power", "dumpsys power\n")
+
         try:
             logcat = adb.run(["logcat", "-d"], timeout=60, check=False).stdout
             if args.logcat_out and not logcat_written:
                 pathlib.Path(args.logcat_out).write_text(logcat, encoding="utf-8")
                 logcat_written = True
+            darky_lines = [
+                line
+                for line in logcat.splitlines()
+                if "DarkyActivity" in line
+                or " darky " in line
+                or "darky_app" in line
+                or "ClipboardService" in line
+            ]
+            print("----- Darky/clipboard logcat (tail) -----", file=sys.stderr)
+            print("\n".join(darky_lines[-200:]), file=sys.stderr)
             tail = "\n".join(logcat.splitlines()[-150:])
             print("----- logcat (tail) -----", file=sys.stderr)
             print(tail, file=sys.stderr)
@@ -389,6 +545,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         boot = adb.shell("getprop sys.boot_completed\n", timeout=30).stdout.strip()
         if boot != "1":
             raise E2eError(f"emulator is not booted (sys.boot_completed={boot!r})")
+        wait_for_boot_settle(adb)
 
         if args.apk:
             log(f"installing {args.apk}")
@@ -410,9 +567,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Keep the headless emulator display awake so Android does not revoke
         # window focus while guest setup runs, and unlock/dismiss keyguard
         # before launching the activity.
-        adb.shell("svc power stayon true\n", timeout=20, check=False)
-        adb.shell("settings put system screen_off_timeout 2147483647\n", timeout=20, check=False)
-        adb.shell("input keyevent 82\n", timeout=20, check=False)
+        wake_and_unlock(adb)
         adb.shell(f"am force-stop {shlex.quote(args.package)}\n", timeout=30, check=False)
         adb.run(["logcat", "-c"], timeout=30)
         log(f"starting {args.activity}")
@@ -426,6 +581,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"could not start {args.activity}\n"
                 f"stdout:\n{start.stdout}\nstderr:\n{start.stderr}"
             )
+        ensure_app_foreground(
+            adb,
+            args.package,
+            args.activity,
+            reason="after initial launch",
+            timeout=45.0,
+        )
 
         data_dir = app.discover_data_dir(wait_timeout=60)
         base = f"{data_dir}/files"
@@ -545,6 +707,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         # 2. Clipboard helper: default policy denies reads; enabling the
         # explicit OSC 52 read policy in the foreground allows the shell chain.
+        ensure_app_foreground(
+            adb,
+            args.package,
+            args.activity,
+            reason="before clipboard checks",
+            timeout=45.0,
+        )
         result = guest(["darky", "clipboard-get"], check=False)
         if result.returncode == 0:
             raise E2eError(
@@ -566,7 +735,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout=20,
         )
         expect_ok(["darky", "reload-settings"])
-        clipboard_deadline = time.monotonic() + 15.0
+        clipboard_deadline = time.monotonic() + 20.0
+        last_focus_check = 0.0
         while True:
             result = guest(
                 [
@@ -579,11 +749,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             clipboard = result.stdout.rstrip("\r\n")
             if result.returncode == 0 and clipboard == "ci-ok":
                 break
-            if time.monotonic() >= clipboard_deadline:
+            now = time.monotonic()
+            if now - last_focus_check >= 1.0:
+                last_focus_check = now
+                focused_now, _ = read_focus_state(adb, args.package)
+                if not focused_now:
+                    ensure_app_foreground(
+                        adb,
+                        args.package,
+                        args.activity,
+                        reason="during clipboard round-trip",
+                        timeout=30.0,
+                    )
+            if now >= clipboard_deadline:
+                focused_now, focus_state = read_focus_state(adb, args.package)
                 raise E2eError(
                     "clipboard round-trip failed after enabling osc52ReadPolicy=on: "
                     f"rc={result.returncode} stdout={result.stdout!r} "
-                    f"stderr={result.stderr!r}"
+                    f"stderr={result.stderr!r}\n"
+                    f"foreground={focused_now}\n{focus_state}"
                 )
             time.sleep(0.25)
         app.shell(
