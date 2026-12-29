@@ -36,7 +36,7 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-resvg = { version = "0.50", default-features = false }
+resvg = { version = "0.51", default-features = false }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
