@@ -50,17 +50,21 @@ class VendorPatchTests(unittest.TestCase):
         patch_notes = (ROOT / "vendor/glyphon/PATCH.md").read_text(encoding="utf-8")
         self.assertIn("RUSTSEC-2026-0253", patch_notes)
 
-    def test_dependabot_covers_rust_actions_and_python(self) -> None:
+    def test_dependabot_covers_rust_and_actions(self) -> None:
         dependabot = (ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
         found = set()
+        limits = []
         for line in dependabot.splitlines():
             stripped = line.strip()
             if stripped.startswith("- "):
                 stripped = stripped[2:].strip()
             if stripped.startswith("package-ecosystem:"):
                 found.add(stripped.split(":", 1)[1].strip().strip("\"'"))
-        for ecosystem in ("cargo", "github-actions", "pip"):
-            self.assertIn(ecosystem, found)
+            elif stripped.startswith("open-pull-requests-limit:"):
+                limits.append(int(stripped.split(":", 1)[1].strip()))
+        self.assertEqual(found, {"cargo", "github-actions"})
+        self.assertEqual(len(limits), 2)
+        self.assertTrue(all(limit == 1 for limit in limits))
 
 
 if __name__ == "__main__":
