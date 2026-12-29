@@ -1185,7 +1185,7 @@ impl Renderer {
             TextRenderer::new(&mut atlas, device, MultisampleState::default(), None);
 
         Self {
-            surface_is_srgb: surface_format.is_srgb(),
+            surface_is_srgb: surface_format.has_srgb_suffix(),
             surface_format,
             globals_buffer,
             globals_bind_group,
@@ -1479,6 +1479,7 @@ impl Renderer {
             format: OFFSCREEN_FORMAT,
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&BindGroupDescriptor {
@@ -1546,6 +1547,7 @@ impl Renderer {
             format: TextureFormat::Rgba8UnormSrgb,
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -1627,6 +1629,7 @@ impl Renderer {
                 format: OFFSCREEN_FORMAT,
                 usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&TextureViewDescriptor::default());
             let bind_group = device.create_bind_group(&BindGroupDescriptor {
@@ -1694,6 +1697,7 @@ impl Renderer {
                 format: TextureFormat::Rgba8UnormSrgb,
                 usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -2302,7 +2306,7 @@ fn choose_surface_format(formats: &[TextureFormat]) -> TextureFormat {
         .iter()
         .copied()
         .find(|f| *f == OFFSCREEN_FORMAT)
-        .or_else(|| formats.iter().copied().find(|f| f.is_srgb()))
+        .or_else(|| formats.iter().copied().find(|f| f.has_srgb_suffix()))
         .or_else(|| formats.first().copied())
         .unwrap_or(TextureFormat::Bgra8UnormSrgb)
 }
