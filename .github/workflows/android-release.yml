@@ -415,20 +415,9 @@ jobs:
               exit 1
             fi
             cp "${files[0]}" "release/$base"
-            for extra in \
-              "cert-sha256.txt:cert-sha256-${abi}.txt" \
-              "sbom-rust.cdx.json:sbom-rust-${abi}.cdx.json" \
-              "sbom-rootfs.cdx.json:sbom-rootfs-${abi}.cdx.json" \
-              "trivy-rootfs.json:cve-report-${abi}.json"; do
-              src="${extra%%:*}"
-              dst="${extra##*:}"
-              if [ ! -s "$dir/$src" ]; then
-                echo "Missing release metadata file: $dir/$src" >&2
-                exit 1
-              fi
-              cp "$dir/$src" "release/$dst"
-            done
           done
+          # Keep only the APKs and their checksums as release assets;
+          # certificates, SBOMs and CVE reports stay in workflow artifacts.
           mapfile -t names < <(LC_ALL=C ls release)
           (cd release && sha256sum "${names[@]}" > SHA256SUMS)
           ls -lh release
@@ -462,7 +451,7 @@ jobs:
             printf '\n## Verification\n\n'
             printf '### APK signing certificate SHA-256\n\n'
             for abi in arm64-v8a x86_64; do
-              fp="$(tr -d '[:space:]' < "release/cert-sha256-${abi}.txt")"
+              fp="$(tr -d '[:space:]' < "dist/android-${abi}/cert-sha256.txt")"
               printf -- "- \`%s\`: \`%s\`\n" "$abi" "$fp"
             done
             printf '\n### Verify a download\n\n```sh\n'
@@ -471,8 +460,8 @@ jobs:
             printf 'gh attestation verify darky-android-%s-arm64-v8a.apk --repo %s\n' \
               "$version" "$GITHUB_REPOSITORY"
             printf '```\n\n'
-            printf "The release assets also include CycloneDX SBOMs (\`sbom-*.cdx.json\`) "
-            printf "and the guest rootfs CVE scan (\`cve-report-*.json\`).\n"
+            printf "The CycloneDX SBOMs and the guest rootfs CVE scan are "
+            printf "retained as artifacts on the workflow run.\n"
           } >> release-notes.md
           gh release create "$tag" release/* \
             --title "Darky Android ${version}" \
