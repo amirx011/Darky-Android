@@ -16,6 +16,11 @@ The manifest also raises the vendored crate's `lru` dependency floor to
 `0.18.2`, which contains the fix for RUSTSEC-2026-0253 (use-after-free in
 `LruCache::pop()`).
 
+The vendored copy is kept on the same `wgpu` major version as the workspace
+(currently `wgpu` 31). Upgrading to `wgpu` 31 required adding
+`texture_binding_view_dimension: None` to the atlas `TextureDescriptor`
+initializers; the shader edit above is unchanged.
+
 ## Scope and safety
 
 - The shader patch touches only `src/shader.wgsl`; the two existing `unsafe` blocks in the vendored crate (`Viewport::update` and `TextRenderer::prepare`) are unchanged upstream code and are audited during security review.
