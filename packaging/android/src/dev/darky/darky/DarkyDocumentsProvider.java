@@ -131,8 +131,7 @@ public class DarkyDocumentsProvider extends DocumentsProvider {
         if (name == null || name.isEmpty() || ".".equals(name) || "..".equals(name)) {
             return false;
         }
-        for (int i = 0; i < name.length(); i++) {
-            char c = name.charAt(i);
+        for (char c : name.toCharArray()) {
             if (c < 32 || c == '/' || c == '\\' || c == '\0') {
                 return false;
             }

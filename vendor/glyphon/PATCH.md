@@ -9,14 +9,16 @@ Darky vendors `glyphon` 0.12 under `vendor/glyphon` and redirects it with
 optional WGSL attribute `@invariant`. Naga 30 translates that to
 `invariant gl_FragCoord;` in GLSL for OpenGL ES, which is not valid GLSL ES
 syntax; the Android OpenGL backend fails shader compilation at runtime.
-The only source change is removing that optional attribute (see the comment
-in `vendor/glyphon/src/shader.wgsl`).
+The source change removes that optional attribute (see the comment in
+`vendor/glyphon/src/shader.wgsl`).
+
+The manifest also raises the vendored crate's `lru` dependency floor to
+`0.18.2`, which contains the fix for RUSTSEC-2026-0253 (use-after-free in
+`LruCache::pop()`).
 
 ## Scope and safety
 
-- The patch touches only `src/shader.wgsl`; the two existing `unsafe` blocks
-  in the vendored crate (`Viewport::update` and `TextRenderer::prepare`) are
-  unchanged upstream code and are audited during security review.
+- The shader patch touches only `src/shader.wgsl`; the two existing `unsafe` blocks in the vendored crate (`Viewport::update` and `TextRenderer::prepare`) are unchanged upstream code and are audited during security review.
 - Removing `@invariant` affects only shader optimization/consistency hints;
   it does not change vertex layout, buffer sizes, or memory safety.
 - `cargo deny check` and the workspace tests build against this path; the
