@@ -29,9 +29,10 @@ adb install -r "$D/attacker.apk"
 ```
 
 Build a current Darky APK from the working tree first, install it with
-`adb install -r`, and use a physical device or Waydroid (never an SDK AVD).
-Force-stop `dev.darky.attacker` before each scenario so `am start` does not
-reuse a top-most Activity instance.
+`adb install -r`, and use a physical device or Waydroid for local manual
+checks. Do not use an SDK AVD locally; CI has a separate headless emulator job
+for scripted smoke tests. Force-stop `dev.darky.attacker` before each scenario
+so `am start` does not reuse a top-most Activity instance.
 
 ## Modes
 
