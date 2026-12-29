@@ -1,3 +1,6 @@
+# ── Local reports and measurements ─────────────
+/reports/
+
 # ── Editor / tooling leftovers ─────────────────
 .polydev/
 .base/
