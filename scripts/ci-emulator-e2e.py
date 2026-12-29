@@ -803,6 +803,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
         # 4. Enable the RUN_COMMAND bridge (also writes shared_prefs/darky.xml).
+        ensure_app_foreground(
+            adb,
+            args.package,
+            args.activity,
+            reason="before enabling RUN_COMMAND bridge",
+            timeout=45.0,
+        )
         result = expect_ok(["darky", "rc-intent-enable"])
         rc_token = result.stdout.strip()
         if not re.fullmatch(r"[0-9a-f]{32}", rc_token):
@@ -822,15 +829,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not prefs_ready:
             raise E2eError("shared_prefs/darky.xml was not written after rc-intent-enable")
 
-        # 5. Share tests: real file succeeds, symlink escaping into
-        # shared_prefs/darky.xml is rejected by the canonical containment check.
+        # 5. Share tests: symlink escaping into shared_prefs/darky.xml is
+        # rejected by the canonical containment check before opening any UI.
+        # The real file share succeeds and opens the Android share sheet, which
+        # pauses DarkyActivity; restore foreground before later gated commands.
         app.shell(
             f"printf 'ci share payload\\n' > {shlex.quote(base + '/tmp/ci-test.txt')}\n"
             f"ln -sfn {shlex.quote(data_dir + '/shared_prefs/darky.xml')} "
             f"{shlex.quote(base + '/tmp/ci-share-escape')}\n",
             timeout=20,
         )
-        expect_ok(["darky", "share", "/tmp/ci-test.txt"])
+        ensure_app_foreground(
+            adb,
+            args.package,
+            args.activity,
+            reason="before share checks",
+            timeout=45.0,
+        )
         result = guest(["darky", "share", "/tmp/ci-share-escape"], check=False)
         if result.returncode == 0:
             raise E2eError("darky share accepted a symlink escaping into shared_prefs")
@@ -839,7 +854,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "darky share rejected the escaping symlink for the wrong reason: "
                 f"{result.stderr!r}"
             )
-        log("share allowed /tmp/ci-test.txt and rejected shared_prefs symlink")
+        ensure_app_foreground(
+            adb,
+            args.package,
+            args.activity,
+            reason="before sharing real file",
+            timeout=45.0,
+        )
+        expect_ok(["darky", "share", "/tmp/ci-test.txt"])
+        share_deadline = time.monotonic() + 10.0
+        while time.monotonic() < share_deadline:
+            focused_now, _ = read_focus_state(adb, args.package)
+            if not focused_now:
+                break
+            time.sleep(0.25)
+        log("share rejected shared_prefs symlink and opened the share sheet")
+        ensure_app_foreground(
+            adb,
+            args.package,
+            args.activity,
+            reason="after Android share sheet",
+            timeout=45.0,
+        )
 
         # 6. RUN_COMMAND validation: invalid token is rejected, valid token runs.
         marker_valid = f"{base}/tmp/rc-valid-marker"
@@ -918,6 +954,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         log(f"spoofed ACTION_EXIT ignored (pid {pid} still alive)")
 
         # Clean up RC bridge state and temporary markers.
+        ensure_app_foreground(
+            adb,
+            args.package,
+            args.activity,
+            reason="before cleaning up RUN_COMMAND bridge",
+            timeout=45.0,
+        )
         guest(["darky", "rc-intent-disable"], check=False)
         app.shell(
             f"rm -f {shlex.quote(marker_valid)} {shlex.quote(marker_invalid)} "
