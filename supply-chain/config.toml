@@ -159,6 +159,10 @@ criteria = "safe-to-deploy"
 version = "2.5.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.constant_time_eq]]
+version = "0.6.2"
+criteria = "safe-to-deploy"
+
 [[exemptions.core_maths]]
 version = "0.1.1"
 criteria = "safe-to-deploy"
@@ -404,7 +408,7 @@ version = "1.5.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.libc]]
-version = "0.2.191"
+version = "0.2.192"
 criteria = "safe-to-deploy"
 
 [[exemptions.libloading]]
@@ -1299,8 +1303,16 @@ criteria = "safe-to-deploy"
 version = "0.1.8"
 criteria = "safe-to-deploy"
 
+[[exemptions.zeroize]]
+version = "1.9.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.zeroize_derive]]
+version = "1.5.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.zip]]
-version = "9.4.1"
+version = "9.10.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.zlib-rs]]
