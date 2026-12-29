@@ -34,6 +34,22 @@ class VendorPatchTests(unittest.TestCase):
         self.assertIn("@invariant", patch_notes)
         self.assertIn("audited during security review", patch_notes)
 
+    def test_vendored_glyphon_uses_patched_lru_floor(self) -> None:
+        manifest = (ROOT / "vendor/glyphon/Cargo.toml").read_text(encoding="utf-8")
+        match = re.search(
+            r'(?m)^lru\s*=\s*\{[^}]*version\s*=\s*"(\d+)\.(\d+)\.(\d+)"',
+            manifest,
+        )
+        self.assertIsNotNone(match, "vendored glyphon must declare an lru version")
+        version = tuple(int(part) for part in match.groups())
+        self.assertGreaterEqual(
+            version,
+            (0, 18, 2),
+            "lru floor must stay >=0.18.2 for RUSTSEC-2026-0253",
+        )
+        patch_notes = (ROOT / "vendor/glyphon/PATCH.md").read_text(encoding="utf-8")
+        self.assertIn("RUSTSEC-2026-0253", patch_notes)
+
     def test_dependabot_covers_rust_actions_and_python(self) -> None:
         dependabot = (ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
         found = set()

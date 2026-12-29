@@ -11,6 +11,9 @@ no-default-features = false
 version = 2
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
+# Accepted upstream notice: ttf-parser is unmaintained (RUSTSEC-2026-0192, no
+# known vulnerability) as a transitive dependency of cosmic-text/fontdb and
+# ab_glyph via winit's Wayland decorations; migrate when upstreams adopt skrifa.
 ignore = []
 
 [bans]

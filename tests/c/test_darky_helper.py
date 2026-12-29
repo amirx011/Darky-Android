@@ -7,6 +7,7 @@ and driven against a real Unix-domain socket speaking the DKY1 frame protocol.
 
 from __future__ import annotations
 
+import errno
 import os
 import pathlib
 import shutil
@@ -252,6 +253,17 @@ class DarkyHelperTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"cannot connect to", result.stderr)
+        self.assertCleanSanitizers(result)
+
+        overlong = pathlib.Path("/" + "x" * 200)
+        result = subprocess.run(
+            [str(self.binary), "version"],
+            capture_output=True,
+            env=self.harness._env(overlong),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"cannot connect to", result.stderr)
+        self.assertIn(os.strerror(errno.ENAMETOOLONG).encode(), result.stderr)
         self.assertCleanSanitizers(result)
 
     def test_clipboard_roundtrip_and_share(self) -> None:
