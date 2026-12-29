@@ -85,7 +85,8 @@ rootfs staging, supply chain, release workflows or unsafe code.
 - `vendor/glyphon` patches `src/shader.wgsl` only to drop `@invariant` for
   naga/GLES compatibility; update steps are in `vendor/glyphon/PATCH.md`.
 - Third-party GitHub Actions are pinned to full commit SHAs; Dependabot opens
-  weekly grouped Cargo/Actions updates. CI runs `actionlint`, `zizmor`,
+  grouped Cargo (monthly, minor/patch) and Actions (weekly) updates, capped at
+  one open PR per ecosystem. CI runs `actionlint`, `zizmor`,
   CodeQL `security-extended`, Dependency Review (high severity on PRs) and
   weekly Scorecard.
 - Releases are built only through `android-release.yml` gated by `verify.yml`,

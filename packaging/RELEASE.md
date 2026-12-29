@@ -53,8 +53,8 @@ gh attestation verify darky-android-<version>-arm64-v8a.apk \
 
 The guest rootfs SBOM/CVE report and Rust SBOM are attached to the release.
 Triage HIGH/CRITICAL findings, refresh the rootfs, bump `VERSION`, and publish
-a new release with updated reports. Dependabot covers Cargo, GitHub Actions,
-and pip; Actions remain pinned to full commit SHAs.
+a new release with updated reports. Dependabot covers Cargo and GitHub
+Actions; Actions remain pinned to full commit SHAs.
 
 ## Signing key custody, backup, rotation, and incident response
 
