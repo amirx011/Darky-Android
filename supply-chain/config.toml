@@ -80,7 +80,7 @@ version = "1.5.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.base64]]
-version = "0.22.1"
+version = "0.23.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.bit-set]]
