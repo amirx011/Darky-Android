@@ -1199,6 +1199,12 @@ pub(crate) fn seed_guest_home(paths: &AndroidGuestPaths) {
             }
         }
     }
+    let fastfetch = paths
+        .host_home
+        .join(".config/fastfetch/config.jsonc");
+    if let Err(err) = crate::integrations::seed_fastfetch_config_at(&fastfetch) {
+        log::warn!("could not seed fastfetch config: {err}");
+    }
 }
 
 /// Decide how an app update treats an existing guest rootfs. Once a valid

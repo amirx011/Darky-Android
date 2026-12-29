@@ -64,6 +64,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -128,6 +129,14 @@ public class DarkyActivity extends NativeActivity {
     private volatile boolean windowFocused;
     private volatile boolean systemBarsLight;
     private DarkyImeView imeView;
+    /**
+     * Every InputConnection handed to the IME, weakly held. Some IMEs keep
+     * calling an older connection until restartInput() completes, so resetting
+     * only the newest one leaves stale composing text that gets committed as a
+     * duplicate (and with a latched Ctrl, as stray control bytes).
+     */
+    private final List<WeakReference<DarkyInputConnection>> inputConnections =
+            new ArrayList<WeakReference<DarkyInputConnection>>();
 
     private native void nativeOnNotificationClicked(String id);
     private native void nativeOnFilePicked(String name);
@@ -1551,7 +1560,10 @@ public class DarkyActivity extends NativeActivity {
             outAttrs.initialSelStart = 0;
             outAttrs.initialSelEnd = 0;
             outAttrs.initialCapsMode = 0;
-            return new DarkyInputConnection(activity, this);
+            DarkyInputConnection connection =
+                    new DarkyInputConnection(activity, this);
+            activity.registerInputConnection(connection);
+            return connection;
         }
     }
 
@@ -1614,6 +1626,49 @@ public class DarkyActivity extends NativeActivity {
                         (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
                 if (imm != null) {
                     imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT);
+                }
+            }
+        });
+    }
+
+    private void registerInputConnection(DarkyInputConnection connection) {
+        synchronized (inputConnections) {
+            for (int i = inputConnections.size() - 1; i >= 0; i--) {
+                DarkyInputConnection existing = inputConnections.get(i).get();
+                if (existing == null || existing == connection) {
+                    inputConnections.remove(i);
+                }
+            }
+            inputConnections.add(new WeakReference<DarkyInputConnection>(connection));
+        }
+    }
+
+    private void clearAllImeComposing() {
+        synchronized (inputConnections) {
+            for (int i = inputConnections.size() - 1; i >= 0; i--) {
+                DarkyInputConnection connection = inputConnections.get(i).get();
+                if (connection == null) {
+                    inputConnections.remove(i);
+                } else {
+                    connection.clearComposingSilently();
+                }
+            }
+        }
+    }
+
+    /** Called from Rust through JNI to discard any active IME composing text. */
+    public void resetImeInput() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (imeView == null) {
+                    return;
+                }
+                clearAllImeComposing();
+                InputMethodManager imm =
+                        (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.restartInput(imeView);
                 }
             }
         });
@@ -1804,12 +1859,63 @@ public class DarkyActivity extends NativeActivity {
     /** Bridges Android IME edits directly to the Rust terminal input queue. */
     private static final class DarkyInputConnection extends BaseInputConnection {
         private final DarkyActivity activity;
+        private final View targetView;
         /** Current composing (preedit) text, not yet sent to the terminal. */
         private String composing = "";
+        /** Uptime of the last locally committed IME text, or -1 if none yet. */
+        private long lastCommitUptimeMs = -1L;
+        /**
+         * Minimum gap between an IME commit and a following confirm action
+         * (Enter/Done). Some IMEs call finishComposingText() and then
+         * performEditorAction() in the same tick; when the commit carries a
+         * control byte (e.g. Ctrl-C via a latched keybar modifier), delivering
+         * Enter that fast races bash readline's SIGINT cleanup and can execute
+         * a truncated command such as `bc`.
+         */
+        private static final long IME_COMMIT_CONFIRM_GAP_MS = 80L;
 
         DarkyInputConnection(DarkyActivity activity, View targetView) {
             super(targetView, false);
             this.activity = activity;
+            this.targetView = targetView;
+        }
+
+        void clearComposingSilently() {
+            composing = "";
+        }
+
+        /** Remaining delay so a confirm action lands at least the gap after a commit. */
+        static long confirmActionDelayMs(long nowUptimeMs, long lastCommitUptimeMs) {
+            if (lastCommitUptimeMs < 0L) {
+                return 0L;
+            }
+            long elapsed = nowUptimeMs - lastCommitUptimeMs;
+            if (elapsed < 0L) {
+                return IME_COMMIT_CONFIRM_GAP_MS;
+            }
+            if (elapsed >= IME_COMMIT_CONFIRM_GAP_MS) {
+                return 0L;
+            }
+            return IME_COMMIT_CONFIRM_GAP_MS - elapsed;
+        }
+
+        private void notifyCommit(String text) {
+            lastCommitUptimeMs = SystemClock.uptimeMillis();
+            activity.notifyImeCommit(text);
+        }
+
+        private void restartImeAfterLocalFlush() {
+            InputMethodManager imm =
+                    (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.restartInput(targetView);
+            }
+        }
+
+        private static boolean isConfirmImeAction(int actionId) {
+            return actionId == EditorInfo.IME_ACTION_DONE
+                    || actionId == EditorInfo.IME_ACTION_SEND
+                    || actionId == EditorInfo.IME_ACTION_GO;
         }
 
         private void flushComposing() {
@@ -1820,13 +1926,13 @@ public class DarkyActivity extends NativeActivity {
             composing = "";
             // Commit clears the composing state atomically on the Rust side;
             // sending a separate empty preedit first would flash a blank frame.
-            activity.notifyImeCommit(text);
+            notifyCommit(text);
         }
 
         private void commitReplacingComposing(String text) {
             composing = "";
             if (text != null && !text.isEmpty()) {
-                activity.notifyImeCommit(text);
+                notifyCommit(text);
             } else {
                 activity.notifyImePreedit("");
             }
@@ -1942,9 +2048,13 @@ public class DarkyActivity extends NativeActivity {
             int action = event.getAction();
             if (action == KeyEvent.ACTION_MULTIPLE) {
                 String chars = event.getCharacters();
+                boolean hadComposing = !composing.isEmpty();
                 flushComposing();
                 if (chars != null && !chars.isEmpty()) {
-                    activity.notifyImeCommit(chars);
+                    notifyCommit(chars);
+                }
+                if (hadComposing) {
+                    restartImeAfterLocalFlush();
                 }
                 return true;
             }
@@ -1959,8 +2069,12 @@ public class DarkyActivity extends NativeActivity {
                             && (codePoint & KeyCharacterMap.COMBINING_ACCENT) == 0
                             && !Character.isISOControl(codePoint)) {
                         String chars = new String(Character.toChars(codePoint));
+                        boolean hadComposing = !composing.isEmpty();
                         flushComposing();
-                        activity.notifyImeCommit(chars);
+                        notifyCommit(chars);
+                        if (hadComposing) {
+                            restartImeAfterLocalFlush();
+                        }
                         return true;
                     }
                 }
@@ -1968,16 +2082,57 @@ public class DarkyActivity extends NativeActivity {
                     trimComposingCodePoints(1);
                     return true;
                 }
+                boolean hadComposing = !composing.isEmpty();
+                boolean confirmKey = keyCode == KeyEvent.KEYCODE_ENTER
+                        || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
                 flushComposing();
-                activity.notifyImeKey(keyCode, event.getMetaState());
+                long delayMs = confirmKey
+                        ? confirmActionDelayMs(SystemClock.uptimeMillis(), lastCommitUptimeMs)
+                        : 0L;
+                if (delayMs > 0L) {
+                    final int delayedKey = keyCode;
+                    final int delayedMeta = event.getMetaState();
+                    targetView.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            activity.notifyImeKey(delayedKey, delayedMeta);
+                        }
+                    }, delayMs);
+                } else {
+                    activity.notifyImeKey(keyCode, event.getMetaState());
+                }
+                // Some IMEs finishAndCommit composing text before delivering
+                // Enter/Done, leaving `composing` empty here while their own
+                // word buffer is stale. Restart on confirm keys/actions too.
+                if (hadComposing || confirmKey) {
+                    restartImeAfterLocalFlush();
+                }
             }
             return true;
         }
 
         @Override
         public boolean performEditorAction(int actionId) {
+            boolean hadComposing = !composing.isEmpty();
             flushComposing();
-            activity.notifyImeAction(actionId);
+            boolean confirmAction = isConfirmImeAction(actionId);
+            long delayMs = (hadComposing || confirmAction)
+                    ? confirmActionDelayMs(SystemClock.uptimeMillis(), lastCommitUptimeMs)
+                    : 0L;
+            if (delayMs > 0L) {
+                final int delayedAction = actionId;
+                targetView.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        activity.notifyImeAction(delayedAction);
+                    }
+                }, delayMs);
+            } else {
+                activity.notifyImeAction(actionId);
+            }
+            if (hadComposing || confirmAction) {
+                restartImeAfterLocalFlush();
+            }
             return true;
         }
 

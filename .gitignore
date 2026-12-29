@@ -1,14 +1,5 @@
-# ── Internal notes ─────────────────────────────
-points.md
-AGENTS.md
-HANDOFF.md
-SECURITY_ROADMAP.md
-
-# ── Internal security review docs ──────────────
-docs/security/
-
-# ── Local QA campaign archive ──────────────────
-docs/qa/
+# ── Local reports and measurements ─────────────
+/reports/
 
 # ── Editor / tooling leftovers ─────────────────
 .polydev/

@@ -1,0 +1,136 @@
+---
+name: darky-security
+description: Security architecture, trust boundaries, storage rules, supply-chain policy, rootfs CVE process and deferred security work for Darky Android.
+---
+
+# Darky Android security rules
+
+Use this when changing Android IPC/storage, terminal escape handling, guest
+rootfs staging, supply chain, release workflows or unsafe code.
+
+## Trust model
+
+- `proot` is a compatibility layer, **not a security sandbox**. The guest shares
+  the Android app UID and can use helper commands and app-private paths.
+- Helper policy, foreground gates, rate limits and OSC 52 controls are defense
+  against accidental or malicious guest scripts, not a boundary against
+  untrusted guest code.
+- Isolating untrusted guest code requires AVF/VM or a separate UID/service
+  with capability-scoped IPC; that is deferred.
+- CodeQL, fuzzing, sanitizers and Miri reduce risk but do not prove memory
+  safety. Rooted devices, malicious keyboards/accessibility services and
+  unlocked physical access are out of scope.
+
+## Android boundaries
+
+- **Remote control:** `RUN_COMMAND` is disabled by default; enabling creates a
+  128-bit token compared in constant time. Internal notification/exit intents
+  require a per-install nonce and immutable pending intents.
+- **Share/pick imports:** accept only `ACTION_SEND`; consume extras once to
+  avoid configuration-change replay. Cap streams at 128 MiB, text at 4 MiB and
+  keep a 16 MiB free-space reserve. Write a synced `.part` file, atomically
+  rename to a unique name, sanitize/clamp names to 255 UTF-8 bytes, and show a
+  visible failure message.
+- **`DarkyDocumentsProvider`:** exported but system-gated by
+  `MANAGE_DOCUMENTS`. Canonical-path containment rejects traversal, absolute or
+  unsafe names and symlink escapes. Residual TOCTOU exists between the
+  canonical check and `ParcelFileDescriptor.open`; preferred hardening is
+  `O_NOFOLLOW` plus `/proc/self/fd` verification with Android instrumentation
+  tests. `DarkyClipboardProvider` is `exported=false` and uses per-share URI
+  grants.
+- **Backup/D2D:** `allowBackup="false"` plus `backup_rules.xml` and
+  `data_extraction_rules.xml` exclude every backup and device-transfer domain.
+- **Notifications/clipboard:** message notifications use
+  `VISIBILITY_PRIVATE` with a generic public version (`Darky` / `New terminal
+  notification`); the ongoing session notification has fixed public text.
+  Clipboard cache clears on pause/stop; reads require foreground and the
+  current OSC 52 policy. Cleartext traffic is disabled and URL schemes are
+  allowlisted.
+- **Guest backup/restore:** backup writes a temp archive and renames it into
+  place. Restore validates zip entry paths and symlink targets, extracts to
+  staging directories and swaps with a restore marker. Volatile paths are
+  excluded. Concurrent guest writes are not serialized; stop guest processes
+  before restore.
+- **Terminal escapes:** OSC 52 writes are opt-in; reads are Off/Ask/On. Unsafe
+  paste confirms. Kitty/Sixel/URI sizes are capped. ZModem requires
+  confirmation with `rz -R`; notification/toast/vibration actions are
+  rate-limited and honor focus/occasion filters.
+
+## Unsafe code policy
+
+- `#![forbid(unsafe_code)]` in `darky-term` and `darky-render`;
+  `darky-app` forbids unsafe on non-Android targets.
+- Every `unsafe` block needs a nearby `// SAFETY:` comment with preconditions,
+  bounds/lifetime argument and why the preconditions hold. Add the site to the
+  audit inventory when introducing one.
+- First-party Android unsafe sites are limited to the JNI bridge, helper socket
+  `recv` peek and libc PTY/process-group calls. Vendored `glyphon` keeps two
+  documented upstream unsafe blocks (`viewport.rs`, `text_render.rs`).
+- CI runs Miri for `darky-term`
+  (`cargo miri test -p darky-term --lib --locked`); filesystem tests there are
+  marked `#[cfg_attr(miri, ignore)]`. JNI/libc/C-helper paths are covered by
+  audit, tests, ASan/UBSan and dynamic device checks.
+- `tests/python/test_unsafe_audit.py` guards forbids and safety comments;
+  `tests/python/test_vendor_patch.py` guards the glyphon shader patch.
+
+## Supply chain and release integrity
+
+- `Cargo.lock` is committed and CI uses `--locked`; dependency updates come
+  through Dependabot or deliberate lockfile changes.
+- `cargo deny check` enforces advisories, bans, licenses and sources; document
+  exceptions in `deny.toml` with rationale and expiry/review date.
+- `cargo audit` runs on push/PR and weekly. `cargo-vet`
+  (`supply-chain/config.toml`) requires an audit or reviewed exemption for every
+  new/changed crate version; ratchet exemptions down over time.
+- `vendor/glyphon` patches `src/shader.wgsl` only to drop `@invariant` for
+  naga/GLES compatibility; update steps are in `vendor/glyphon/PATCH.md`.
+- Third-party GitHub Actions are pinned to full commit SHAs; Dependabot opens
+  weekly grouped Cargo/Actions updates. CI runs `actionlint`, `zizmor`,
+  CodeQL `security-extended`, Dependency Review (high severity on PRs) and
+  weekly Scorecard.
+- Releases are built only through `android-release.yml` gated by `verify.yml`,
+  with a protected `release` environment, signed release artifacts, APKs +
+  `SHA256SUMS`, signing certificates, CycloneDX SBOMs, Trivy reports and
+  provenance/SBOM attestations. Tags must equal `v<VERSION>`; never overwrite
+  an existing release.
+- Rootfs staging pins the Debian base by digest and verifies archives with the
+  Debian keyring; APT sources use HTTPS by default. The release cache key
+  includes `VERSION` and staging scripts so each release refreshes the rootfs.
+  `Check-Valid-Until=false` is allowed only for pinned image builds, never in
+  the guest runtime APT config.
+
+## Guest CVE process
+
+For each release ABI, `android-release.yml` generates Rust and rootfs SBOMs,
+validates zip paths, extracts `rootfs.zip` to a fresh directory and runs:
+
+```sh
+trivy rootfs --quiet --scanners vuln --severity HIGH,CRITICAL \
+  --format json --output trivy-rootfs.json "$scan_dir"
+```
+
+- HIGH/CRITICAL findings reachable from the guest default install must be
+  fixed by refreshing the Debian base/packages, or documented as accepted
+  risk with CVE ID, package/version, rationale and review date.
+- A newly disclosed guest CVE after publication is handled by refreshing the
+  rootfs, bumping `VERSION`, publishing a new release and advisory if needed;
+  never overwrite the old tag.
+- The release workflow fails if the SBOM/CVE scan fails rather than publishing
+  without a report. Full signing, key rotation and incident response are in
+  `packaging/RELEASE.md`.
+
+## Deferred and known trade-offs
+
+- **Guest isolation:** AVF/Linux VM or separate UID/service is deferred until
+  untrusted guest code is a supported use case.
+- **Storage scope:** `MANAGE_EXTERNAL_STORAGE` remains for POSIX `/sdcard`
+  compatibility; migrating the whole guest to SAF would redesign the bind
+  mount model. Revisit for Play distribution or scoped-storage requirements.
+- **Distribution maturity:** reproducible builds, F-Droid buildserver support,
+  Play distribution, external MASVS L2 assessment and MASVS-R/obfuscation are
+  future work; see `packaging/RELEASE.md`.
+- **OSS-Fuzz:** five cargo-fuzz targets run weekly; upstream OSS-Fuzz
+  application is optional operational work.
+- **Self-verification:** `tests/mastg/` contains the reusable attacker fixture
+  for dynamic cross-app checks; unit/integration tests and the fixture should
+  be updated with any boundary change.

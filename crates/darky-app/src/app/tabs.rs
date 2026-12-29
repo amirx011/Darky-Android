@@ -260,6 +260,7 @@ impl App {
         let index = self.tabs.len() - 1;
         if select {
             self.active = index;
+            self.reset_ime_state();
         }
         self.group_focus.entry(group).or_insert(tab_id);
         if select {
@@ -272,6 +273,9 @@ impl App {
     pub(crate) fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
+        }
+        if index == self.active || self.tabs.len() <= 1 {
+            self.reset_ime_state();
         }
         let closing_id = self.tabs[index].id;
         if self
@@ -396,6 +400,7 @@ impl App {
                 self.selection_handle_drag = None;
                 self.mouse_button_down = None;
                 self.last_input = Instant::now();
+                self.reset_ime_state();
                 if self.search_open {
                     self.recompute_search();
                 }
@@ -579,5 +584,29 @@ impl App {
         self.zoomed_groups.remove(&new_group);
         self.save_session();
         self.request_redraw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_inactive_tab_keeps_active_preedit_and_closing_active_clears_it() {
+        let mut app = App::new_for_test();
+        app.tabs.push(crate::test_tab(1, 1));
+        app.tabs.push(crate::test_tab(2, 2));
+        app.active = 0;
+        app.ui.preedit = "abc".to_string();
+
+        app.close_tab(1);
+
+        assert_eq!(app.ui.preedit, "abc");
+        assert_eq!(app.tabs.len(), 1);
+
+        app.close_tab(0);
+
+        assert!(app.ui.preedit.is_empty());
+        assert!(app.ui.pending_commit.is_none());
     }
 }
