@@ -407,7 +407,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         app.probe()
         app_mode = True
 
-        # Best-effort unlock/dismiss keyguard before launching the activity.
+        # Keep the headless emulator display awake so Android does not revoke
+        # window focus while guest setup runs, and unlock/dismiss keyguard
+        # before launching the activity.
+        adb.shell("svc power stayon true\n", timeout=20, check=False)
+        adb.shell("settings put system screen_off_timeout 2147483647\n", timeout=20, check=False)
         adb.shell("input keyevent 82\n", timeout=20, check=False)
         adb.shell(f"am force-stop {shlex.quote(args.package)}\n", timeout=30, check=False)
         adb.run(["logcat", "-c"], timeout=30)
