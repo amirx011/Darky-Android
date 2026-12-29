@@ -64,7 +64,10 @@ static HELPER_FOREGROUND: AtomicBool = AtomicBool::new(false);
 static HELPER_CLIPBOARD_POLICY: AtomicU8 = AtomicU8::new(0);
 
 pub(crate) fn set_helper_foreground(foreground: bool) {
-    HELPER_FOREGROUND.store(foreground, Ordering::SeqCst);
+    let previous = HELPER_FOREGROUND.swap(foreground, Ordering::SeqCst);
+    if previous != foreground {
+        log::info!("helper foreground changed: {foreground}");
+    }
 }
 
 pub(crate) fn helper_foreground() -> bool {
@@ -77,7 +80,10 @@ pub(crate) fn set_helper_clipboard_policy(policy: &str) {
         "ask" => 1,
         _ => 0,
     };
-    HELPER_CLIPBOARD_POLICY.store(code, Ordering::SeqCst);
+    let previous = HELPER_CLIPBOARD_POLICY.swap(code, Ordering::SeqCst);
+    if previous != code {
+        log::info!("helper clipboard policy changed: {policy}");
+    }
 }
 
 pub(crate) fn helper_clipboard_policy() -> &'static str {

@@ -287,10 +287,13 @@ impl ApplicationHandler for App {
             crate::android::handle_network_change();
             self.refresh_lang_from_system();
             if crate::android::take_settings_reload() {
+                log::info!("processing settings reload from helper");
                 let msg = messages(self.lang);
                 if self.reload_config_from_disk() {
+                    log::info!("settings reload applied");
                     self.show_toast(msg.settings_reloaded, false);
                 } else {
+                    log::warn!("settings reload failed: config not found");
                     self.show_toast(msg.settings_not_found, true);
                 }
             }

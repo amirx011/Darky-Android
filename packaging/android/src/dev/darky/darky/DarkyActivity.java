@@ -30,6 +30,7 @@ import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
@@ -240,12 +241,31 @@ public class DarkyActivity extends NativeActivity {
         }
     }
 
-    private void reportForegroundState() {
+    private void reportForegroundState(String reason) {
         boolean foreground = activityResumed && windowFocused;
+        Window window = getWindow();
+        View decor = window != null ? window.peekDecorView() : null;
+        boolean decorFocused = decor != null && decor.isFocused();
+        boolean decorHasWindowFocus = decor != null && decor.hasWindowFocus();
+        Log.i(
+                "DarkyActivity",
+                reason
+                        + ": resumed="
+                        + activityResumed
+                        + " windowFocused="
+                        + windowFocused
+                        + " hasWindowFocus="
+                        + hasWindowFocus()
+                        + " decorFocused="
+                        + decorFocused
+                        + " decorHasWindowFocus="
+                        + decorHasWindowFocus
+                        + " foreground="
+                        + foreground);
         try {
             nativeOnForegroundChanged(foreground);
-        } catch (UnsatisfiedLinkError ignored) {
-            // Native library is not loaded yet.
+        } catch (UnsatisfiedLinkError err) {
+            Log.w("DarkyActivity", "nativeOnForegroundChanged unavailable during " + reason, err);
         }
     }
 
@@ -257,7 +277,7 @@ public class DarkyActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         activityResumed = true;
-        reportForegroundState();
+        reportForegroundState("onResume");
         View decor = imeDecorView();
         if (decor != null) {
             try {
@@ -278,7 +298,7 @@ public class DarkyActivity extends NativeActivity {
     @Override
     protected void onPause() {
         activityResumed = false;
-        reportForegroundState();
+        reportForegroundState("onPause");
         clearClipboardCache();
         super.onPause();
     }
@@ -286,7 +306,7 @@ public class DarkyActivity extends NativeActivity {
     @Override
     protected void onStop() {
         activityResumed = false;
-        reportForegroundState();
+        reportForegroundState("onStop");
         clearClipboardCache();
         super.onStop();
     }
@@ -295,7 +315,7 @@ public class DarkyActivity extends NativeActivity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         windowFocused = hasFocus;
-        reportForegroundState();
+        reportForegroundState("onWindowFocusChanged(" + hasFocus + ")");
         if (hasFocus) {
             ensureImeViewFocused();
             refreshClipboardCache();
@@ -399,7 +419,7 @@ public class DarkyActivity extends NativeActivity {
         activityResumed = false;
         windowFocused = false;
         clearClipboardCache();
-        reportForegroundState();
+        reportForegroundState("onDestroy");
         try {
             // Let the Rust event loop flush state and exit before the native
             // Activity teardown waits for android_main() to return.
