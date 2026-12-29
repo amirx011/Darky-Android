@@ -58,8 +58,7 @@ Usually out of scope:
 - issues that require a rooted device, a malicious keyboard/accessibility
   service, or physical access to an unlocked device;
 - the documented limitation that `proot` is not a security sandbox and guest
-  code shares the Android app UID (see
-  [`docs/security/threat-model.md`](docs/security/threat-model.md));
+  code shares the Android app UID;
 - reports about vulnerabilities in third-party apps opened through links or
   files shared from Darky;
 - generic best-practice suggestions with no concrete impact.
@@ -100,6 +99,4 @@ gh attestation verify darky-android-<version>-arm64-v8a.apk \
 ```
 
 See [`packaging/RELEASE.md`](packaging/RELEASE.md) for the full signing,
-verification, key-handling, and incident-response notes, and
-[`docs/security/threat-model.md`](docs/security/threat-model.md) for the trust
-model and known limitations.
+verification, key-handling, and incident-response notes.

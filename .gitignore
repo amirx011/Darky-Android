@@ -2,6 +2,10 @@
 points.md
 AGENTS.md
 HANDOFF.md
+SECURITY_ROADMAP.md
+
+# ── Internal security review docs ──────────────
+docs/security/
 
 # ── Local QA campaign archive ──────────────────
 docs/qa/
