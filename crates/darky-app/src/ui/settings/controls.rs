@@ -20,6 +20,128 @@ impl<'a> FrameBuilder<'a> {
         (inner, outer)
     }
 
+    /// Collapsible settings card with a clickable header row. Returns the
+    /// inner content rect, the y offset where expanded body content starts,
+    /// and the total outer card height.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn settings_section_card(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        title: &str,
+        summary: &str,
+        expanded: bool,
+        action: HitAction,
+        body_h: f32,
+        clip: Rect,
+    ) -> (Rect, f32, f32) {
+        let s = self.s();
+        let rtl = self.layout.rtl;
+        let pad_y = 12.0 * s;
+        let header_h = 32.0 * s;
+        let header_gap = if expanded { 10.0 * s } else { 0.0 };
+        let card_h = pad_y * 2.0
+            + header_h
+            + header_gap
+            + if expanded { body_h } else { 0.0 };
+        let (card, _outer) = self.settings_card(x, y, w, card_h);
+        let header = Rect::new(card.x, card.y, card.w, header_h);
+        let hit_rect = Rect::new(
+            card.x - 12.0 * s,
+            card.y - pad_y,
+            card.w + 24.0 * s,
+            header_h + pad_y,
+        );
+        if self.hovered(&hit_rect) {
+            self.rounded(
+                header.x,
+                header.y,
+                header.w,
+                header.h,
+                8.0 * s,
+                self.colors.control_bg_hover,
+            );
+        }
+
+        let title_size = 11.5 * s;
+        let summary_size = 9.5 * s;
+        let chev_w = 16.0 * s;
+        let gap = 6.0 * s;
+        let chev_rect = if rtl {
+            Rect::new(header.x, header.y, chev_w, header.h)
+        } else {
+            Rect::new(header.right() - chev_w, header.y, chev_w, header.h)
+        };
+        let content_left = if rtl {
+            chev_rect.right() + gap
+        } else {
+            header.x
+        };
+        let content_right = if rtl {
+            header.right()
+        } else {
+            chev_rect.x - gap
+        };
+        let content_w = (content_right - content_left).max(10.0);
+
+        let summary_limit = if summary.is_empty() {
+            0.0
+        } else {
+            (content_w * 0.42).max(0.0)
+        };
+        let summary_shown = self.elide(summary, FontFamily::Ui, summary_size, summary_limit);
+        let summary_w = if summary.is_empty() {
+            0.0
+        } else {
+            self.measure_w(&summary_shown, FontFamily::Ui, summary_size)
+        };
+        let summary_gap = if summary.is_empty() { 0.0 } else { 8.0 * s };
+        let title_limit = (content_w - summary_w - summary_gap).max(10.0);
+        let title_shown = self.elide(title, FontFamily::Ui, title_size, title_limit);
+        let title_w = self.measure_w(&title_shown, FontFamily::Ui, title_size);
+        let (title_x, summary_x) = if rtl {
+            (content_right - title_w, content_left)
+        } else {
+            (content_left, content_right - summary_w)
+        };
+
+        self.text_aligned(
+            Rect::new(title_x, header.y, title_w, header.h),
+            &title_shown,
+            title_size,
+            col(self.colors.fg, 0.95),
+            FontFamily::Ui,
+            true,
+            Align::Start,
+            Some(clip.tuple()),
+        );
+        if !summary.is_empty() && summary_w > 0.0 {
+            self.text_aligned(
+                Rect::new(summary_x, header.y, summary_w, header.h),
+                &summary_shown,
+                summary_size,
+                self.colors.muted,
+                FontFamily::Ui,
+                false,
+                Align::Start,
+                Some(clip.tuple()),
+            );
+        }
+        self.text_aligned(
+            chev_rect,
+            if expanded { "▴" } else { "▾" },
+            10.0 * s,
+            self.colors.muted,
+            FontFamily::Ui,
+            false,
+            Align::Center,
+            Some(clip.tuple()),
+        );
+        self.register(hit_rect, action, Some(clip));
+        (card, card.y + header_h + header_gap, card_h)
+    }
+
     pub(crate) fn card_heading(
         &mut self,
         x: f32,

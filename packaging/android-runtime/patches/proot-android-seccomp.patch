@@ -55,49 +55,96 @@
  	if (S_ISDIR(statl.st_mode))
  		return -EPERM;
  
-@@ -116,17 +129,17 @@
- 		strcat(final, ".0002");
- 		status = rename(original, final);
- 		if (status < 0)
--			return status;
-+			return -errno;
+@@ -105,7 +118,7 @@
+ 	}
  
- 		/* Symlink the intermediate to the final file.  */
+ 	if (first_link) {
+-		/*Move the original content to the new path. */
++		/* Move the original content to the new path. */
+ 		do {
+ 			sprintf(new_intermediate, "%s%04d", intermediate, intermediate_suffix);
+ 			intermediate_suffix++;
+@@ -114,21 +127,31 @@
+ 
+ 		strcpy(final, intermediate);
+ 		strcat(final, ".0002");
+-		status = rename(original, final);
+-		if (status < 0)
+-			return status;
+ 
+-		/* Symlink the intermediate to the final file.  */
++		/* Create the intermediate symlink before moving the original
++		 * file.  Filesystems that reject symlinks (notably Android's
++		 * /sdcard FUSE) must fail here without losing the source file. */
  		status = symlink(final, intermediate);
  		if (status < 0)
 -			return status;
 +			return -errno;
++
++		status = rename(original, final);
++		if (status < 0) {
++			int saved_errno = errno;
++			unlink(intermediate);
++			return -saved_errno;
++		}
  
  		/* Symlink the original path to the intermediate one.  */
 -			status = symlink(intermediate, original);
 -			if (status < 0)
 -			return status;
 +		status = symlink(intermediate, original);
-+		if (status < 0)
-+			return -errno;
++		if (status < 0) {
++			int saved_errno = errno;
++			if (rename(final, original) == 0)
++				unlink(intermediate);
++			return -saved_errno;
++		}
  	} else {
- 		/*Move the original content to new location, by incrementing count at end of path. */
+-		/*Move the original content to new location, by incrementing count at end of path. */
++		/* Move the original content to new location, by incrementing count at end of path. */
  		size = my_readlink(intermediate, final);
-@@ -141,15 +154,15 @@
+ 		if (size < 0)
+ 			return size;
+@@ -139,17 +162,29 @@
+ 		strncpy(new_final, final, strlen(final) - 4);
+ 		sprintf(new_final + strlen(final) - 4, "%04d", link_count);
  
- 		status = rename(final, new_final);
+-		status = rename(final, new_final);
++		/* Stage the replacement symlink before touching the chain so a
++		 * filesystem without symlink support leaves it intact. */
++		if (strlen(intermediate) + 16 >= PATH_MAX)
++			return -ENAMETOOLONG;
++		sprintf(new_intermediate, "%s.tmp", intermediate);
++		status = symlink(new_final, new_intermediate);
  		if (status < 0)
 -			return status;
 +			return -errno;
++
++		status = rename(final, new_final);
++		if (status < 0) {
++			int saved_errno = errno;
++			unlink(new_intermediate);
++			return -saved_errno;
++		}
++		status = rename(new_intermediate, intermediate);
++		if (status < 0) {
++			int saved_errno = errno;
++			unlink(new_intermediate);
++			rename(new_final, final);
++			return -saved_errno;
++		}
  		strcpy(final, new_final);
- 		/* Symlink the intermediate to the final file.  */
- 		status = unlink(intermediate);
- 		if (status < 0)
+-		/* Symlink the intermediate to the final file.  */
+-		status = unlink(intermediate);
+-		if (status < 0)
 -			return status;
-+			return -errno;
- 		status = symlink(final, intermediate);
- 		if (status < 0)
+-		status = symlink(final, intermediate);
+-		if (status < 0)
 -			return status;
-+			return -errno;
  	}
  
  	status = set_sysarg_path(tracee, intermediate, sysarg);
-@@ -160,6 +173,20 @@
+@@ -160,6 +195,20 @@
  }
  
  
@@ -118,7 +165,15 @@
  /* If path points a file that is a symlink to a file that begins
   *   with PREFIX, let the file be deleted, but also delete the
   *   symlink that was created and decremnt the count that is tacked
-@@ -207,10 +234,17 @@
+@@ -171,6 +220,7 @@
+ 	char intermediate[PATH_MAX];
+ 	char final[PATH_MAX];
+ 	char new_final[PATH_MAX];
++	char new_intermediate[PATH_MAX];
+ 	char * name;
+ 	struct stat statl;
+ 	ssize_t size;
+@@ -207,10 +257,17 @@
  		return 0;
  
  	size = my_readlink(intermediate, final);
@@ -138,34 +193,47 @@
  	link_count--;
  
  	/* Check if it is or is not the last link to delete */
-@@ -219,29 +253,315 @@
+@@ -218,30 +275,322 @@
+ 		strncpy(new_final, final, strlen(final) - 4);
  		sprintf(new_final + strlen(final) - 4, "%04d", link_count);
  
- 		status = rename(final, new_final);
--		if (status < 0)
--			return status;
-+		if (status < 0) {
-+			if (errno == ENOENT)
-+				return 0;
-+			return -errno;
-+		}
- 
- 		strcpy(final, new_final);
- 
- 		/* Symlink the intermediate to the final file.  */
- 		status = unlink(intermediate);
--		if (status < 0)
--			return status;
-+		if (status < 0) {
-+			if (errno == ENOENT)
-+				return 0;
-+			return -errno;
-+		}
- 
- 		status = symlink(final, intermediate);
+-		status = rename(final, new_final);
++		/* Stage the replacement symlink before touching the chain so
++		 * a filesystem without symlink support leaves it intact. */
++		if (strlen(intermediate) + 16 >= PATH_MAX)
++			return -ENAMETOOLONG;
++		sprintf(new_intermediate, "%s.tmp", intermediate);
++		status = symlink(new_final, new_intermediate);
  		if (status < 0)
 -			return status;
 +			return -errno;
+ 
+-		strcpy(final, new_final);
+-
+-		/* Symlink the intermediate to the final file.  */
+-		status = unlink(intermediate);
+-		if (status < 0)
+-			return status;
++		status = rename(final, new_final);
++		if (status < 0) {
++			int saved_errno = errno;
++			unlink(new_intermediate);
++			if (saved_errno == ENOENT)
++				return 0;
++			return -saved_errno;
++		}
+ 
+-		status = symlink(final, intermediate);
+-		if (status < 0)
+-			return status;
++		status = rename(new_intermediate, intermediate);
++		if (status < 0) {
++			int saved_errno = errno;
++			unlink(new_intermediate);
++			rename(new_final, final);
++			return -saved_errno;
++		}
++		strcpy(final, new_final);
  	} else {
  		/* If it is the last, delete the intermediate and final */
  		status = unlink(intermediate);
@@ -462,7 +530,7 @@
  	return 0;
  }
  
-@@ -255,6 +575,9 @@
+@@ -255,6 +604,9 @@
  
  	sysnum = get_sysnum(tracee, ORIGINAL);
  
@@ -472,7 +540,7 @@
  	switch (sysnum) {
  
  	case PR_fstatat64:                 //int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags);
-@@ -285,10 +608,10 @@
+@@ -285,10 +637,10 @@
  
  		if (sysnum == PR_fstat64 || sysnum == PR_fstat) {
  			status = readlink_proc_pid_fd(tracee->pid, peek_reg(tracee, MODIFIED, SYSARG_1), original);
@@ -485,7 +553,7 @@
  		} else {
  			if (sysnum == PR_fstatat64 || sysnum == PR_newfstatat || sysnum == PR_statx)
  				sysarg_path = SYSARG_2;
-@@ -309,6 +632,8 @@
+@@ -309,6 +661,8 @@
  
  		/* Check if it is a link */
  		status = lstat(original, &statl);
@@ -494,7 +562,7 @@
  
  		if (strncmp(name, PREFIX, strlen(PREFIX)) == 0) {
  			if (S_ISLNK(statl.st_mode)) {
-@@ -337,14 +662,20 @@
+@@ -337,14 +691,20 @@
  			return 0;
  
  		intermediate_proc: size = my_readlink(intermediate, final);
@@ -518,7 +586,7 @@
  
  		/* Get the address of the 'stat' structure.  */
  		if (sysnum == PR_fstatat64 || sysnum == PR_newfstatat)
-@@ -354,7 +685,36 @@
+@@ -354,7 +714,36 @@
  		else
  			sysarg_stat = SYSARG_2;
  
@@ -556,7 +624,7 @@
  		if (status < 0)
  			return status;
  
-@@ -370,13 +730,27 @@
+@@ -370,13 +759,27 @@
   * When @translated_path is a faked hard-link, replace it with the
   * point it (internally) points to.
   */
@@ -585,7 +653,7 @@
  	status = my_readlink(translated_path, path);
  	if (status < 0)
  		return;
-@@ -392,6 +766,11 @@
+@@ -392,6 +795,11 @@
  	status = my_readlink(path, path2);
  	if (status < 0)
  		return;
@@ -597,7 +665,7 @@
  
  #if 0 /* Sanity check. */
  	component = strrchr(path, '/');
-@@ -411,6 +790,30 @@
+@@ -411,6 +819,30 @@
   * Handler for this @extension.  It is triggered each time an @event
   * occurred.  See ExtensionEvent for the meaning of @data1 and @data2.
   */
@@ -628,7 +696,7 @@
  int link2symlink_callback(Extension *extension, ExtensionEvent event,
  			intptr_t data1, intptr_t data2 UNUSED)
  {
-@@ -435,6 +838,9 @@
+@@ -435,6 +867,9 @@
  			{ PR_stat64,		FILTER_SYSEXIT },
  			{ PR_rename,		FILTER_SYSEXIT },
  			{ PR_renameat,		FILTER_SYSEXIT },
@@ -638,7 +706,7 @@
  			FILTERED_SYSNUM_END,
  		};
  		extension->filtered_sysnums = filtered_sysnums;
-@@ -456,6 +862,27 @@
+@@ -456,6 +891,27 @@
  
  			break;
  
@@ -666,7 +734,7 @@
  		case PR_renameat:
  			/*int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
  			 *If newpath is a psuedo hard link decrement the link count.
-@@ -484,12 +911,14 @@
+@@ -484,12 +940,14 @@
  			/* If path points a file that is a symlink to a file that begins
  			 *   with PREFIX, let the file be deleted, but also delete the
  			 *   symlink that was created and decremnt the count that is tacked
@@ -687,7 +755,7 @@
  
  			break;
  
-@@ -507,7 +936,7 @@
+@@ -507,7 +965,7 @@
  			if (status < 0)
  				return status;
  
@@ -696,7 +764,7 @@
  			break;
  
  		case PR_linkat:
-@@ -531,10 +960,7 @@
+@@ -531,10 +989,7 @@
  			if (status < 0)
  				return status;
  
@@ -708,7 +776,7 @@
  			break;
  
  		default:
-@@ -548,7 +974,7 @@
+@@ -548,7 +1003,7 @@
  	}
  
  	case TRANSLATED_PATH:

@@ -43,6 +43,9 @@ impl App {
     }
 
     pub(crate) fn toggle_settings(&mut self) {
+        if self.storage_prompt_blocking() {
+            return;
+        }
         self.ui.settings_open = !self.ui.settings_open;
         if self.ui.settings_open {
             #[cfg(target_os = "android")]
@@ -477,8 +480,13 @@ impl App {
                 crate::android::open_developer_settings();
             }
             HitAction::AndroidGrantStorage => {
-                #[cfg(target_os = "android")]
-                crate::android::request_storage_access_settings();
+                self.request_android_storage_grant();
+            }
+            HitAction::AndroidStorageGrant => {
+                self.request_android_storage_grant();
+            }
+            HitAction::AndroidStorageContinue => {
+                self.decline_android_storage();
             }
             HitAction::AndroidResetRootfs => {
                 #[cfg(target_os = "android")]
@@ -662,6 +670,11 @@ impl App {
                 self.ui.drag_slider = None;
                 self.request_redraw();
             }
+            HitAction::SettingsSectionToggle(section) => {
+                let open = &mut self.ui.settings_sections_open[section.index()];
+                *open = !*open;
+                self.request_redraw();
+            }
             HitAction::WinMin => {
                 if let Some(window) = &self.window {
                     window.set_minimized(true);
@@ -745,6 +758,7 @@ impl App {
                 );
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
+                self.ui.settings_sections_open = SettingsSection::DEFAULT_OPEN;
                 self.ui.settings_notice = None;
                 self.ui.shell_notice = None;
                 self.ui.android_reset_confirm = false;

@@ -81,8 +81,10 @@ After changes to IME/input behavior, verify:
    close the active tab (preedit must be discarded/reset, not committed).
 6. **Fastfetch:** guest `/root/.config/fastfetch/config.jsonc` must exist
    (seeded only when missing, mode `-rw-------`), and `fastfetch` must render
-   the compact config without wrapping. Do not overwrite an existing or empty
-   user config.
+   the compact config without wrapping, with the logo on the left. Logo, title
+   and key colors must follow the active app theme (including light/dark
+   variants) and update after changing the theme. Do not overwrite an existing
+   or empty user config.
 
 ## Phase 3 and Phase 4 verification checklists
 

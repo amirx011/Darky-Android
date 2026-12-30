@@ -43,6 +43,7 @@ mod app {
     mod session;
     mod settings;
     pub(crate) mod split;
+    mod storage;
     mod tabs;
     pub(crate) mod text;
 }
@@ -134,8 +135,8 @@ use ui::{
     compute_layout, CredentialOverlay, FrameBuilder, FrameOverlays, GridGeom, HintBadge,
     HintsOverlay, HitAction, HitBox, Insets, Layout, ListOverlay, ListOverlayItem, MeasureCache,
     MobileKey, PaletteOverlay, PaneView, RdpCredentialField, Rect, SearchMatch, SearchOverlay,
-    SelectionHandle, SelectionOverlay, SliderKind, SplitHandleUi, TofuConfirmOverlay, UiState,
-    ZmodemConfirmOverlay,
+    SelectionHandle, SelectionOverlay, SettingsSection, SliderKind, SplitHandleUi,
+    TofuConfirmOverlay, UiState, ZmodemConfirmOverlay,
 };
 use winit::application::ApplicationHandler;
 #[cfg(not(target_os = "android"))]

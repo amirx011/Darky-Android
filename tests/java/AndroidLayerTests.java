@@ -42,6 +42,9 @@ public final class AndroidLayerTests {
         run("DocumentsProvider symlink escape", AndroidLayerTests::testDocumentsProviderSymlinkEscape);
         run("IME UTF-16 surrogate deletion", AndroidLayerTests::testUtf16TrailingCodePoints);
         run("IME deleteSurroundingText backspace", AndroidLayerTests::testImeDeleteSurrounding);
+        run("IME text model context", AndroidLayerTests::testImeTextModel);
+        run("IME context queries and stale connections", AndroidLayerTests::testImeContextAndStaleConnections);
+        run("IME recompose region replaces committed suffix", AndroidLayerTests::testImeRecomposeRegion);
         run("pick-file request id guard", AndroidLayerTests::testPickRequestIdGuards);
         run("clipboard MIME coercion guard", AndroidLayerTests::testClipboardMimeCoercion);
         run("relaunch teardown timing", AndroidLayerTests::testRelaunchTiming);
@@ -238,6 +241,191 @@ public final class AndroidLayerTests {
         int[] negativeAfter = DarkyInputConnectionBase.deleteSurroundingPlan(1, -3, 0);
         check(negativeAfter[0] == 0 && negativeAfter[1] == 1 && negativeAfter[2] == 0,
                 "negative afterLength must clamp to (0, 1, 0)");
+    }
+
+    private static void testImeTextModel() {
+        DarkyImeTextModel model = new DarkyImeTextModel();
+        check("".equals(model.beforeCursor(20, "")), "empty model");
+        model.appendCommitted("git clone https://github.com/");
+        check("https://github.com/".equals(model.beforeCursor(19, "")),
+                "model returns tail before cursor");
+        check("git clone https://github.com/".equals(model.beforeCursor(64, "")),
+                "model returns full context when requested");
+        check(model.beforeCursor(0, "").isEmpty(), "zero length returns empty");
+        model.clear();
+        model.appendCommitted("hi");
+        check("hiabc".equals(model.beforeCursor(5, "abc")),
+                "composing suffix is included in context");
+
+        // Word separators and newlines reset the line context; control
+        // characters do not leak into IME context.
+        model.appendCommitted("\nnext");
+        check("next".equals(model.snapshot("")), "newline resets context");
+        model.appendCommitted("\u0003");
+        check(model.snapshot("").isEmpty(), "control char resets context");
+
+        // Deletion removes full code points and never leaves half a surrogate.
+        model.appendCommitted("a\uD83D\uDE80b");
+        model.deleteBeforeUtf16(1);
+        check("a\uD83D\uDE80".equals(model.snapshot("")), "utf16 delete removes b");
+        model.deleteBeforeCodePoints(1);
+        check("a".equals(model.snapshot("")), "code point delete removes rocket");
+        model.deleteBeforeUtf16(2);
+        check(model.snapshot("").isEmpty(), "delete clamps at empty");
+
+        // The context window has a bounded size and trims on code point edges.
+        StringBuilder longText = new StringBuilder();
+        for (int i = 0; i < 600; i++) {
+            longText.append(i % 10 == 0 ? "\uD83D\uDE80" : "x");
+        }
+        model.appendCommitted(longText.toString());
+        String snapshot = model.snapshot("");
+        check(snapshot.length() <= 512, "snapshot respects max tail length");
+        check(snapshot.isEmpty() || !Character.isLowSurrogate(snapshot.charAt(0)),
+                "snapshot starts on a code point boundary");
+        String window = model.beforeCursor(3, "");
+        check(window.length() == 3 && !Character.isLowSurrogate(window.charAt(0)),
+                "beforeCursor window does not split a surrogate pair");
+    }
+
+    static final class ImeContextActivity extends DarkyActivity {
+        DarkyImeTextModel model;
+        DarkyImeBridge bridge;
+        String preedit = "";
+        int deleteCalls;
+        int lastDeleteBefore;
+        int lastDeleteAfter;
+        String lastCommit;
+
+        @Override
+        DarkyImeTextModel imeTextModel() {
+            return model;
+        }
+
+        @Override
+        void clearOtherImeComposing(DarkyInputConnectionBase keep) {
+            if (bridge != null) {
+                bridge.clearOtherImeComposing(keep);
+            }
+        }
+
+        @Override
+        void notifyImePreedit(String text) {
+            preedit = text;
+        }
+
+        @Override
+        void notifyImeCommit(String text) {
+            lastCommit = text;
+            preedit = "";
+        }
+
+        @Override
+        void notifyImeDelete(int beforeLength, int afterLength) {
+            deleteCalls++;
+            lastDeleteBefore = beforeLength;
+            lastDeleteAfter = afterLength;
+            preedit = "";
+        }
+    }
+
+    private static void testImeContextAndStaleConnections() throws Exception {
+        ImeContextActivity activity =
+                (ImeContextActivity) allocateInstance(ImeContextActivity.class);
+        activity.model = new DarkyImeTextModel();
+        activity.bridge = new DarkyImeBridge(activity);
+
+        DarkyInputConnectionBase first = imeConnection(activity, "");
+        DarkyInputConnectionBase second = imeConnection(activity, "");
+        activity.bridge.registerInputConnection(first);
+        activity.bridge.registerInputConnection(second);
+
+        activity.model.appendCommitted("git clone ");
+        first.setComposingText("github", 1);
+        check("github".equals(composingOf(first)), "first composing set");
+        check("git clone github".equals(first.getTextBeforeCursor(64, 0)),
+                "context combines committed tail and composing text");
+
+        // A newer connection taking ownership clears stale composing text on
+        // the older connection so it cannot replay the old word later.
+        second.setComposingText("git", 1);
+        check(composingOf(first).isEmpty(), "old connection composing cleared");
+        check("git".equals(composingOf(second)), "new composing retained");
+        check("git".equals(activity.preedit), "preedit notified for active connection");
+
+        check("git clone git".equals(activity.model.snapshot(composingOf(second))),
+                "context snapshot exposes rolling context");
+
+        activity.model.appendCommitted(" clone ");
+        second.setComposingText("https://example.com", 1);
+        // deleteSurroundingText consumes composing first, then committed tail.
+        second.deleteSurroundingText(3, 0);
+        check("https://example.".equals(composingOf(second)),
+                "composing trimmed from the end, got " + composingOf(second));
+        check("git clone  clone https://example.".equals(
+                        second.getTextBeforeCursor(80, 0)),
+                "context keeps committed tail after composing trim");
+        check(composingOf(first).isEmpty(), "stale connection stays cleared");
+
+        // Deleting past composing removes committed context too.
+        second.setComposingText("", 1);
+        second.deleteSurroundingText(4, 0);
+        check("git clone  cl".equals(activity.model.snapshot("")),
+                "committed context follows normal text deletion");
+    }
+
+
+    private static void testImeRecomposeRegion() throws Exception {
+        ImeContextActivity activity =
+                (ImeContextActivity) allocateInstance(ImeContextActivity.class);
+        activity.model = new DarkyImeTextModel();
+        activity.bridge = new DarkyImeBridge(activity);
+        DarkyInputConnectionBase connection = imeConnection(activity, "");
+        activity.bridge.registerInputConnection(connection);
+
+        // Gboard decomposes a URL token: it commits "github.", then marks the
+        // whole token as composing and sends replacements starting with the
+        // already-committed prefix. The replacement must remove the stale
+        // committed suffix instead of echoing "github.github.c".
+        activity.model.appendCommitted("echo github.");
+        connection.setComposingRegion(5, 12);
+        connection.setComposingText("github.c", 1);
+        check("github.c".equals(composingOf(connection)),
+                "replacement composing text kept, got " + composingOf(connection));
+        check("echo ".equals(activity.model.snapshot("")),
+                "stale committed URL suffix removed, got " + activity.model.snapshot(""));
+        check(activity.deleteCalls == 1
+                        && activity.lastDeleteBefore == 7
+                        && activity.lastDeleteAfter == 0,
+                "must backspace exactly the committed suffix");
+        check("echo github.c".equals(connection.getTextBeforeCursor(64, 0)),
+                "context after recompose must not contain duplicates");
+
+        connection.setComposingText("github.co", 1);
+        check(activity.deleteCalls == 1,
+                "further composing updates must not delete committed text again");
+        check("echo github.co".equals(connection.getTextBeforeCursor(64, 0)),
+                "context tracks growing composing text");
+
+        connection.finishComposingText();
+        check("github.co".equals(activity.lastCommit),
+                "finish must commit the final URL once");
+        check("echo github.co".equals(activity.model.snapshot("")),
+                "committed model must contain the URL exactly once");
+
+        // commitText replacing a marked region must also delete the old
+        // committed suffix before appending the replacement.
+        activity.model.clear();
+        activity.model.appendCommitted("echo github.");
+        DarkyInputConnectionBase commitConnection = imeConnection(activity, "");
+        commitConnection.setComposingRegion(5, 12);
+        commitConnection.commitText("github.com", 1);
+        check(activity.deleteCalls == 2 && activity.lastDeleteBefore == 7,
+                "commitText must remove the marked committed suffix");
+        check("github.com".equals(activity.lastCommit),
+                "commitText replacement committed, got " + activity.lastCommit);
+        check("echo github.com".equals(activity.model.snapshot("")),
+                "model contains replacement once, got " + activity.model.snapshot(""));
     }
 
     static final class RecordingPickActivity extends DarkyActivity {

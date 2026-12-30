@@ -432,19 +432,284 @@ pub fn fastfetch_config_path() -> PathBuf {
     app_config::config_base().join("fastfetch/config.jsonc")
 }
 
-/// Seed the compact fastfetch config when it does not already exist. Returns
-/// `true` when the file was created; existing user customizations are kept.
+/// Untouched fastfetch configs shipped by earlier Darky releases. Only an
+/// exact match is upgraded so user edits and empty files are never replaced.
+const FASTFETCH_LEGACY_CONFIGS: [&str; 4] = [
+    // Initial Darky fastfetch default.
+    r#"// Darky: compact logo and layout so fastfetch stays readable on narrow screens.
+// Delete this file to restore fastfetch defaults.
+{
+  "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+  "logo": {
+    "type": "small",
+    "padding": {
+      "left": 1,
+      "right": 1
+    }
+  },
+  "display": {
+    "disableLinewrap": true,
+    "key": {
+      "width": 10
+    }
+  },
+  "modules": [
+    "title",
+    "separator",
+    "os",
+    "host",
+    "kernel",
+    "uptime",
+    "packages",
+    "shell",
+    "display",
+    "de",
+    "wm",
+    "wmtheme",
+    "theme",
+    "icons",
+    "font",
+    "cursor",
+    "terminal",
+    "terminalfont",
+    "cpu",
+    "gpu",
+    "memory",
+    "swap",
+    "disk",
+    "localip",
+    "battery",
+    "poweradapter",
+    "locale",
+    "break",
+    "colors"
+  ]
+}
+"#,
+    // Compact logo default from the IME hardening release.
+    r#"{
+  "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+  "logo": {
+    "type": "small",
+    "padding": {
+      "top": 0,
+      "left": 1,
+      "right": 2
+    }
+  },
+  "display": {
+    "separator": ": ",
+    "size": {
+      "ndigits": 1
+    }
+  },
+  "modules": [
+    "title",
+    "separator",
+    "os",
+    "host",
+    "kernel",
+    "uptime",
+    "packages",
+    "shell",
+    "terminal",
+    "cpu",
+    "memory",
+    "disk",
+    "break",
+    {
+      "type": "colors",
+      "paddingLeft": 2,
+      "symbol": "circle"
+    }
+  ]
+}
+"#,
+    // Top-logo compact default from the first narrow-screen migration.
+    r#"{
+  "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+  "logo": {
+    "type": "small",
+    "position": "top",
+    "padding": {
+      "top": 0,
+      "left": 1,
+      "right": 0
+    }
+  },
+  "display": {
+    "separator": ": ",
+    "size": {
+      "ndigits": 1
+    },
+    "freq": {
+      "ndigits": 1
+    }
+  },
+  "modules": [
+    "title",
+    "separator",
+    "os",
+    {
+      "type": "kernel",
+      "format": "{release}"
+    },
+    "uptime",
+    "packages",
+    "shell",
+    "terminal",
+    "cpu",
+    "memory",
+    {
+      "type": "disk",
+      "format": "{size-used} / {size-total} ({size-percentage})"
+    },
+    "break",
+    {
+      "type": "colors",
+      "paddingLeft": 0,
+      "symbol": "circle"
+    }
+  ]
+}
+"#,
+    // No-logo compact default from the narrow-screen migration.
+    r#"{
+  "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+  "logo": {
+    "type": "none"
+  },
+  "display": {
+    "separator": ": ",
+    "size": {
+      "ndigits": 1
+    },
+    "freq": {
+      "ndigits": 1
+    }
+  },
+  "modules": [
+    "title",
+    "separator",
+    "os",
+    {
+      "type": "kernel",
+      "format": "{release}"
+    },
+    "uptime",
+    "packages",
+    "shell",
+    "terminal",
+    "cpu",
+    "memory",
+    {
+      "type": "disk",
+      "format": "{size-used} / {size-total} ({size-percentage})"
+    },
+    "break",
+    {
+      "type": "colors",
+      "paddingLeft": 0,
+      "symbol": "circle"
+    }
+  ]
+}
+"#,
+];
+
+const FASTFETCH_DEFAULT_ACCENT: &str = "#94B9F8";
+const FASTFETCH_DEFAULT_SECONDARY: &str = "#C5DAFF";
+
+fn normalize_fastfetch_color(color: &str, fallback: &str) -> String {
+    let value = color.trim();
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("#{}", hex.to_ascii_uppercase())
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn fastfetch_color_code(hex: &str) -> String {
+    let [r, g, b] = darky_render::theme::hex_to_rgb(hex);
+    format!("38;2;{r};{g};{b}")
+}
+
+/// Build the compact fastfetch config with colors from the active Darky theme.
+/// The guest fastfetch predates hex color literals, so emit 24-bit SGR codes.
+pub fn fastfetch_config_for(accent: &str, secondary: &str) -> String {
+    let accent = normalize_fastfetch_color(accent, FASTFETCH_DEFAULT_ACCENT);
+    let secondary = normalize_fastfetch_color(secondary, FASTFETCH_DEFAULT_SECONDARY);
+    let default_accent = fastfetch_color_code(FASTFETCH_DEFAULT_ACCENT);
+    let default_secondary = fastfetch_color_code(FASTFETCH_DEFAULT_SECONDARY);
+    FASTFETCH_CONFIG
+        .replace(&default_accent, "\u{0}accent\u{0}")
+        .replace(&default_secondary, "\u{0}secondary\u{0}")
+        .replace("\u{0}accent\u{0}", &fastfetch_color_code(&accent))
+        .replace("\u{0}secondary\u{0}", &fastfetch_color_code(&secondary))
+}
+
+fn is_generated_fastfetch_config(existing: &str) -> bool {
+    if existing == FASTFETCH_CONFIG {
+        return true;
+    }
+    darky_render::theme::presets()
+        .themes
+        .values()
+        .any(|theme| fastfetch_config_for(&theme.accent, &theme.secondary) == existing)
+}
+
+fn is_darky_managed_fastfetch_config(existing: &str) -> bool {
+    FASTFETCH_LEGACY_CONFIGS.contains(&existing) || is_generated_fastfetch_config(existing)
+}
+
+/// Seed the compact fastfetch config when missing and upgrade untouched legacy
+/// Darky defaults. Configs already generated for another theme are kept for the
+/// caller's theme sync; existing user customizations and empty files are kept.
 pub(crate) fn seed_fastfetch_config_at(path: &Path) -> Result<bool, String> {
-    if path.exists() {
-        return Ok(false);
+    match fs::read_to_string(path) {
+        Ok(existing) => {
+            if is_generated_fastfetch_config(&existing)
+                || !FASTFETCH_LEGACY_CONFIGS.contains(&existing.as_str())
+            {
+                return Ok(false);
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("could not read {}: {err}", path.display())),
     }
     write_atomic(path, FASTFETCH_CONFIG)?;
+    Ok(true)
+}
+
+/// Update the generated fastfetch config to match the active theme. Untouched
+/// legacy Darky defaults and previously generated configs are upgraded; custom
+/// and empty user files are preserved.
+pub(crate) fn sync_fastfetch_config_at(
+    path: &Path,
+    accent: &str,
+    secondary: &str,
+) -> Result<bool, String> {
+    let target = fastfetch_config_for(accent, secondary);
+    match fs::read_to_string(path) {
+        Ok(existing) if existing == target => return Ok(false),
+        Ok(existing) if is_darky_managed_fastfetch_config(&existing) => {}
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("could not read {}: {err}", path.display())),
+    }
+    write_atomic(path, &target)?;
     Ok(true)
 }
 
 /// Seed the compact fastfetch config at the user's `~/.config/fastfetch` path.
 pub fn ensure_fastfetch_config() -> Result<bool, String> {
     seed_fastfetch_config_at(&fastfetch_config_path())
+}
+
+/// Sync the compact fastfetch config at the guest/user path to the active theme.
+pub fn sync_fastfetch_config_for_theme(accent: &str, secondary: &str) -> Result<bool, String> {
+    sync_fastfetch_config_at(&fastfetch_config_path(), accent, secondary)
 }
 
 fn starship_release_arch(machine: &str) -> Option<&'static str> {

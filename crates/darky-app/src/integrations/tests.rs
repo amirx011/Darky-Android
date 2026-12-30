@@ -299,13 +299,89 @@
 
     #[test]
     fn fastfetch_config_uses_compact_mobile_layout() {
-        assert!(FASTFETCH_CONFIG.contains("\"type\": \"small\""));
+        assert!(FASTFETCH_CONFIG.contains("\"logo\": {\n    \"type\": \"small\""));
+        assert!(FASTFETCH_CONFIG.contains("\"position\": \"left\""));
+        assert!(!FASTFETCH_CONFIG.contains("\"type\": \"none\""));
+        assert!(FASTFETCH_CONFIG.contains(
+            "\"color\": {\n      \"1\": \"38;2;148;185;248\"\n    }"
+        ));
+        assert!(FASTFETCH_CONFIG.contains("\"keys\": \"38;2;148;185;248\""));
+        assert!(FASTFETCH_CONFIG.contains("\"title\": \"38;2;148;185;248\""));
+        assert!(FASTFETCH_CONFIG.contains("\"separator\": \"38;2;197;218;255\""));
         assert!(FASTFETCH_CONFIG.contains("\"separator\": \": \""));
         assert!(FASTFETCH_CONFIG.contains("\"ndigits\": 1"));
-        assert!(FASTFETCH_CONFIG.contains("\"left\": 1"));
-        assert!(FASTFETCH_CONFIG.contains("\"right\": 2"));
+        assert!(FASTFETCH_CONFIG.contains("\"type\": \"command\""));
+        assert!(FASTFETCH_CONFIG.contains("\"text\": \"uname -r\""));
+        assert!(FASTFETCH_CONFIG.contains("\"format\": \"{~0,30}…\""));
+        assert!(FASTFETCH_CONFIG.contains(
+            "\"type\": \"cpu\",\n      \"format\": \"{name}\""
+        ));
+        assert!(FASTFETCH_CONFIG.contains(
+            "\"format\": \"{size-used} / {size-total} ({size-percentage})\""
+        ));
+        assert!(FASTFETCH_CONFIG.contains("\"paddingLeft\": 0"));
         assert!(FASTFETCH_CONFIG.contains("\"symbol\": \"circle\""));
         assert!(FASTFETCH_CONFIG.contains("\"modules\""));
+        assert!(!FASTFETCH_CONFIG.contains("\"host\""));
+        assert!(!FASTFETCH_CONFIG.contains("\"position\": \"top\""));
+        assert!(!FASTFETCH_CONFIG.contains("\"paddingLeft\": 2"));
+        assert!(!FASTFETCH_CONFIG.contains("\"right\": 2"));
+    }
+
+    #[test]
+    fn fastfetch_config_tracks_theme_colors() {
+        let teal = fastfetch_config_for("#5fe0d0", "#a9f3e8");
+        assert!(teal.contains("\"1\": \"38;2;95;224;208\""));
+        assert!(teal.contains("\"keys\": \"38;2;95;224;208\""));
+        assert!(teal.contains("\"title\": \"38;2;95;224;208\""));
+        assert!(teal.contains("\"separator\": \"38;2;169;243;232\""));
+        assert!(!teal.contains("38;2;148;185;248"));
+        assert!(!teal.contains("38;2;197;218;255"));
+
+        let fallback = fastfetch_config_for("bad", "also-bad");
+        assert_eq!(fallback, FASTFETCH_CONFIG);
+    }
+
+    #[test]
+    fn fastfetch_config_sync_updates_only_managed_files() {
+        let dir = temp_dir("fastfetch-sync");
+        let path = dir.join(".config/fastfetch/config.jsonc");
+
+        // Missing file gets the active theme.
+        assert!(sync_fastfetch_config_at(&path, "#E95420", "#FFB489").unwrap());
+        let orange = fs::read_to_string(&path).unwrap();
+        assert_eq!(orange, fastfetch_config_for("#E95420", "#FFB489"));
+        assert!(!sync_fastfetch_config_at(&path, "#E95420", "#FFB489").unwrap());
+
+        // A generated file follows later theme changes.
+        assert!(sync_fastfetch_config_at(&path, "#BD93F9", "#D6ACFF").unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            fastfetch_config_for("#BD93F9", "#D6ACFF")
+        );
+        // Seeding default blue must not clobber a generated theme config.
+        assert!(!seed_fastfetch_config_at(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), fastfetch_config_for("#BD93F9", "#D6ACFF"));
+
+        // Untouched legacy defaults are migrated by sync too.
+        fs::write(&path, FASTFETCH_LEGACY_CONFIGS[0]).unwrap();
+        assert!(sync_fastfetch_config_at(&path, "#5FE0D0", "#A9F3E8").unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            fastfetch_config_for("#5FE0D0", "#A9F3E8")
+        );
+
+        // Custom and empty files are preserved.
+        let custom = "{\"logo\": {\"type\": \"none\"}}\n";
+        fs::write(&path, custom).unwrap();
+        assert!(!sync_fastfetch_config_at(&path, "#9DD6A4", "#C5F0C8").unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+
+        fs::write(&path, "").unwrap();
+        assert!(!sync_fastfetch_config_at(&path, "#9DD6A4", "#C5F0C8").unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -316,11 +392,37 @@
 
         assert!(seed_fastfetch_config_at(&path).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), FASTFETCH_CONFIG);
+        assert!(!seed_fastfetch_config_at(&path).unwrap());
 
         let custom = "{\"logo\": {\"type\": \"none\"}}\n";
         fs::write(&path, custom).unwrap();
         assert!(!seed_fastfetch_config_at(&path).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+
+        fs::write(&path, "").unwrap();
+        assert!(!seed_fastfetch_config_at(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fastfetch_config_migrates_only_untouched_legacy_defaults() {
+        let dir = temp_dir("fastfetch-migrate");
+        let path = dir.join(".config/fastfetch/config.jsonc");
+
+        for legacy in FASTFETCH_LEGACY_CONFIGS {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, legacy).unwrap();
+            assert!(seed_fastfetch_config_at(&path).unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), FASTFETCH_CONFIG);
+        }
+
+        // A single edit to an old default keeps the user's file intact.
+        let edited = FASTFETCH_LEGACY_CONFIGS[1].replace("paddingLeft\": 2", "paddingLeft\": 4");
+        fs::write(&path, &edited).unwrap();
+        assert!(!seed_fastfetch_config_at(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
 
         let _ = fs::remove_dir_all(&dir);
     }

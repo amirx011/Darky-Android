@@ -39,6 +39,14 @@ impl App {
         if crate::android::guest_setup_modal_active() {
             return true;
         }
+        if self.storage_prompt_blocking() {
+            match code {
+                KITTY_KEY_ENTER => self.request_android_storage_grant(),
+                KITTY_KEY_ESCAPE => self.decline_android_storage(),
+                _ => {}
+            }
+            return true;
+        }
         if self.has_rdp_modal() {
             if self.rdp_credential.is_some() {
                 match code {
@@ -262,6 +270,7 @@ impl App {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(super) fn overlay_text_input_active(&self) -> bool {
         self.ui.android_help
+            || self.ui.android_storage_prompt
             || self.ui.theme_menu_open
             || self.ui.starship_menu_open
             || self.ui.settings_open
@@ -279,7 +288,7 @@ impl App {
     /// Queue-driven IME preedit (composing text) shown without sending it.
     #[cfg(target_os = "android")]
     pub(crate) fn handle_ime_preedit(&mut self, text: &str) {
-        if crate::android::guest_setup_modal_active() {
+        if crate::android::guest_setup_modal_active() || self.storage_prompt_blocking() {
             if !self.ui.preedit.is_empty() {
                 self.ui.preedit.clear();
                 self.request_redraw();
@@ -323,6 +332,7 @@ impl App {
             return;
         }
         if self.ui.android_help
+            || self.storage_prompt_blocking()
             || self.ui.theme_menu_open
             || self.ui.starship_menu_open
             || self.ui.settings_open
@@ -469,6 +479,7 @@ impl App {
             return;
         }
         if self.ui.android_help
+            || self.storage_prompt_blocking()
             || self.ui.settings_open
             || self.ui.theme_menu_open
             || self.ui.starship_menu_open

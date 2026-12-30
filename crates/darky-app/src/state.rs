@@ -248,6 +248,7 @@ impl App {
         }));
         let ui = UiState {
             window_icons: window_icon_sources.availability(),
+            settings_sections_open: SettingsSection::DEFAULT_OPEN,
             ..Default::default()
         };
         #[cfg(not(test))]

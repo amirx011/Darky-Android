@@ -27,6 +27,19 @@ impl<'a> FrameBuilder<'a> {
         );
     }
 
+    pub(crate) fn draw_android_storage_modal(&mut self) {
+        let msg = self.msg();
+        self.draw_confirm_modal(
+            msg.android_storage_title,
+            msg.android_storage_line1,
+            msg.android_storage_line2,
+            msg.android_storage_grant,
+            msg.android_storage_continue,
+            HitAction::AndroidStorageGrant,
+            HitAction::AndroidStorageContinue,
+        );
+    }
+
     pub(crate) fn draw_zmodem_confirm_modal(&mut self, confirm: ZmodemConfirmOverlay) {
         let msg = self.msg();
         let (line1, line_template) = match confirm.kind {

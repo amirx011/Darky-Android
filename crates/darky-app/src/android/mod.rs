@@ -106,6 +106,7 @@ static PICK_RESULT: Mutex<Option<(u64, mpsc::Sender<Option<String>>)>> = Mutex::
 static PICK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NEXT_PICK_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static STORAGE_ACCESS_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STORAGE_STATE_CHANGED: AtomicBool = AtomicBool::new(false);
 static NETWORK_CHANGED: AtomicBool = AtomicBool::new(false);
 static RELOAD_SETTINGS: AtomicBool = AtomicBool::new(false);
 static PENDING_LOCALE: Mutex<Option<String>> = Mutex::new(None);

@@ -122,10 +122,7 @@ impl<'a> FrameBuilder<'a> {
         let mut anchors = SettingsAnchors::default();
         let mut y = body.y + 14.0 * s - self.ui.settings_scroll;
         match self.ui.settings_tab {
-            SettingsTab::Appearance => {
-                self.draw_settings_appearance(&mut y, inner_x, inner_w, clip, &mut anchors)
-            }
-            SettingsTab::Terminal => self.draw_settings_terminal(
+            SettingsTab::Appearance => self.draw_settings_appearance(
                 &mut y,
                 inner_x,
                 inner_w,
@@ -135,6 +132,9 @@ impl<'a> FrameBuilder<'a> {
                 &starship_sub,
                 &starship_swatches,
             ),
+            SettingsTab::Terminal => {
+                self.draw_settings_terminal(&mut y, inner_x, inner_w, clip)
+            }
         }
         y += 8.0 * s;
 

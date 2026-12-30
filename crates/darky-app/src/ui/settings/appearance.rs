@@ -9,6 +9,9 @@ impl<'a> FrameBuilder<'a> {
         inner_w: f32,
         clip: Rect,
         anchors: &mut SettingsAnchors,
+        starship_label: &str,
+        starship_sub: &str,
+        starship_swatches: &[String; 4],
     ) {
         let s = self.s();
         let rtl = self.layout.rtl;
@@ -82,6 +85,56 @@ impl<'a> FrameBuilder<'a> {
             HitAction::ThemeMenuToggle,
         );
         anchors.theme = Some(btn_rect);
+        *y += card_h + gap;
+
+        // ── Starship theme ───────────────────────────
+        let notice = self.ui.settings_notice.clone();
+        let notice_h = if notice.is_some() {
+            6.0 * s + hint_h
+        } else {
+            0.0
+        };
+        let card_h = pad_y * 2.0 + title_h + 10.0 * s + select_h + 8.0 * s + hint_h + notice_h;
+        let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
+        let tx = if rtl { card.x + card.w } else { card.x };
+        let mut cy = card.y;
+        self.card_heading(tx, cy, rtl, msg.starship, title_size, clip);
+        cy += title_h + 10.0 * s;
+        let starship_btn = Rect::new(card.x, cy, card.w, select_h);
+        self.draw_select_button(
+            starship_btn,
+            starship_label,
+            starship_sub,
+            starship_swatches,
+            self.ui.starship_menu_open,
+            clip,
+            HitAction::StarshipMenuToggle,
+        );
+        anchors.starship = Some(starship_btn);
+        cy += select_h + 8.0 * s;
+        self.card_hint(tx, cy, card.w, rtl, msg.starship_hint, small_size, clip);
+        cy += hint_h;
+        if let Some((text, is_error)) = notice {
+            cy += 6.0 * s;
+            let color = if is_error {
+                [0.95, 0.5, 0.5, 1.0]
+            } else {
+                col(self.colors.accent, 1.0)
+            };
+            let shown = self.elide(&text, FontFamily::Ui, small_size, card.w);
+            let tw = self.measure_w(&shown, FontFamily::Ui, small_size);
+            let nx = if rtl { card.x + card.w - tw } else { card.x };
+            self.text(
+                nx,
+                cy,
+                small_size,
+                color,
+                FontFamily::Ui,
+                &shown,
+                false,
+                Some(clip.tuple()),
+            );
+        }
         *y += card_h + gap;
 
         self.draw_terminal_preview_card(y, inner_x, inner_w, clip);

@@ -357,6 +357,12 @@ impl Terminal {
         (s.cursor_x, s.cursor_y)
     }
 
+    /// Whether the cursor is parked on the last column waiting for the next
+    /// printed glyph to wrap to the following row.
+    pub fn cursor_wrap_pending(&self) -> bool {
+        self.active_screen().wrap_next
+    }
+
     pub fn cursor(&self) -> (usize, usize) {
         self.cursor_position()
     }

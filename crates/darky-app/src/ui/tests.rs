@@ -1335,6 +1335,7 @@
         let mut ui = UiState {
             settings_open: true,
             settings_tab: SettingsTab::Terminal,
+            settings_sections_open: SettingsSection::DEFAULT_OPEN,
             ..Default::default()
         };
         let mut scene = Scene::new();
@@ -1381,6 +1382,176 @@
         assert!(scene_text(&scene.ui_texts, msg.terminal_preview));
         assert!(scene_text(&scene.ui_texts, "darky@phone:~$ ls"));
         assert!(scene_text(&scene.ui_texts, "On branch main"));
+    }
+
+    #[test]
+    fn settings_appearance_places_starship_selector_below_color_theme() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+
+        let build = |ui: &mut UiState| {
+            let mut layout = headless_layout(400.0, 1000.0);
+            layout.mobile = true;
+            layout.titlebar_h = 0.0;
+            layout.toolbar_h = 40.0;
+            layout.topbar_h = 40.0;
+            layout.settings_overlay = true;
+            layout.panel = Some(Rect::new(0.0, 40.0, 400.0, 960.0));
+            layout.term = Rect::new(0.0, 40.0, 400.0, 960.0);
+            let mut scene = Scene::new();
+            let mut measure = MeasureCache::default();
+            let builder = FrameBuilder::new_headless(
+                &mut scene,
+                &mut measure,
+                layout,
+                Lang::En,
+                &config,
+                &presets,
+                theme,
+                ui,
+                &keybar,
+                &[],
+                0,
+                &[],
+                false,
+                empty_overlays(),
+            );
+            builder.build();
+            scene
+        };
+
+        let mut ui = UiState {
+            settings_open: true,
+            ..Default::default()
+        };
+        build(&mut ui);
+        let theme_btn = ui
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, HitAction::ThemeMenuToggle))
+            .expect("color theme selector")
+            .rect;
+        let starship_btn = ui
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, HitAction::StarshipMenuToggle))
+            .expect("starship theme selector")
+            .rect;
+        assert!(
+            starship_btn.y >= theme_btn.bottom(),
+            "starship selector should sit below color theme: {starship_btn:?} vs {theme_btn:?}"
+        );
+
+        ui.starship_menu_open = true;
+        let scene = build(&mut ui);
+        assert!(ui.dropdown_menu_rect.is_some());
+        assert!(ui
+            .hits
+            .iter()
+            .any(|hit| matches!(&hit.action, HitAction::StarshipPick(id) if !id.is_empty())));
+        let msg = messages(Lang::En);
+        assert!(scene_text(&scene.ui_texts, msg.starship));
+
+        // The selector no longer lives on the Terminal tab.
+        ui.settings_tab = SettingsTab::Terminal;
+        ui.starship_menu_open = false;
+        build(&mut ui);
+        assert!(!ui
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.action, HitAction::StarshipMenuToggle)));
+    }
+
+    #[test]
+    fn settings_terminal_sections_collapse_and_expand() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+
+        let build = |ui: &mut UiState| {
+            let mut layout = headless_layout(400.0, 800.0);
+            layout.mobile = true;
+            layout.titlebar_h = 0.0;
+            layout.toolbar_h = 40.0;
+            layout.topbar_h = 40.0;
+            layout.settings_overlay = true;
+            layout.panel = Some(Rect::new(0.0, 40.0, 400.0, 760.0));
+            layout.term = Rect::new(0.0, 40.0, 400.0, 760.0);
+            let mut scene = Scene::new();
+            let mut measure = MeasureCache::default();
+            let builder = FrameBuilder::new_headless(
+                &mut scene,
+                &mut measure,
+                layout,
+                Lang::En,
+                &config,
+                &presets,
+                theme,
+                ui,
+                &keybar,
+                &[],
+                0,
+                &[],
+                false,
+                empty_overlays(),
+            );
+            builder.build();
+            scene
+        };
+
+        let mut ui = UiState {
+            settings_open: true,
+            settings_tab: SettingsTab::Terminal,
+            settings_sections_open: SettingsSection::DEFAULT_OPEN,
+            ..Default::default()
+        };
+        build(&mut ui);
+        let toggles: Vec<&HitBox> = ui
+            .hits
+            .iter()
+            .filter(|hit| matches!(hit.action, HitAction::SettingsSectionToggle(_)))
+            .collect();
+        assert!(toggles.len() >= 3);
+        for toggle in &toggles {
+            assert!(
+                toggle.rect.h >= 36.0,
+                "section header {:?} is shorter than 36dp: {:?}",
+                toggle.action,
+                toggle.rect
+            );
+        }
+        assert!(ui
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.action, HitAction::Slider(SliderKind::FontSize))));
+        assert!(ui
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.action, HitAction::LocalDisplayAutoStartToggle)));
+        assert!(!ui.hits.iter().any(|hit| matches!(
+            hit.action,
+            HitAction::CursorBlinkToggle | HitAction::ConfirmPasteToggle
+        )));
+        let collapsed_scroll = ui.max_settings_scroll;
+
+        ui.settings_sections_open[SettingsSection::TerminalBehavior.index()] = true;
+        build(&mut ui);
+        assert!(ui
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.action, HitAction::CursorBlinkToggle)));
+        assert!(ui
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.action, HitAction::CursorStyle(_))));
+        assert!(ui.max_settings_scroll > collapsed_scroll);
     }
 
     #[test]
@@ -1939,6 +2110,7 @@
         let mut ui = UiState {
             settings_open: true,
             settings_tab: SettingsTab::Terminal,
+            settings_sections_open: SettingsSection::DEFAULT_OPEN,
             ..Default::default()
         };
         let mut scene = Scene::new();
