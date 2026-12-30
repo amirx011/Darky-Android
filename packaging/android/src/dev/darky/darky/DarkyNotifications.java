@@ -20,6 +20,7 @@ final class DarkyNotifications {
     static final String CHANNEL_MESSAGES_DEFAULT = "darky_msg_default";
     static final String CHANNEL_MESSAGES_HIGH = "darky_msg_high";
     static final int NOTIFICATION_SESSION = 1001;
+    static final int NOTIFICATION_RELAUNCH = 1002;
     private static final int NOTIFICATION_MESSAGE_BASE = 2000;
     private static final int NOTIFICATION_MESSAGE_SPAN = 64;
     private static final int NOTIFICATION_CUSTOM_BASE = 10000;
@@ -206,6 +207,60 @@ final class DarkyNotifications {
      */
     static void postBootNotification(Context context) {
         postMessage(context, "Darky", "Tap to open Darky", null, 1);
+    }
+
+    /**
+     * Fallback for a scheduled process relaunch when AlarmManager background
+     * activity launch restrictions block the alarm on Android 14-16.
+     */
+    /** Clear the relaunch fallback notification once Darky is launching. */
+    static void cancelRelaunch(Context context) {
+        if (context == null) {
+            return;
+        }
+        try {
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            if (manager != null) {
+                manager.cancel(NOTIFICATION_RELAUNCH);
+            }
+        } catch (RuntimeException ignored) {
+            // Notification service unavailable.
+        }
+    }
+
+    static void postRelaunchNotification(Context context) {
+        if (context == null) {
+            return;
+        }
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) {
+            return;
+        }
+        try {
+            ensureChannels(context);
+            Intent open = new Intent(context, DarkyActivity.class);
+            open.setAction(Intent.ACTION_MAIN);
+            open.addCategory(Intent.CATEGORY_LAUNCHER);
+            open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            PendingIntent contentIntent = PendingIntent.getActivity(
+                    context,
+                    9002,
+                    open,
+                    PendingIntent.FLAG_CANCEL_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new Notification.Builder(context, CHANNEL_MESSAGES_DEFAULT)
+                    : new Notification.Builder(context);
+            builder.setSmallIcon(smallIcon(context))
+                    .setContentTitle("Darky")
+                    .setContentText("Tap to reopen Darky")
+                    .setContentIntent(contentIntent)
+                    .setAutoCancel(true)
+                    .setShowWhen(false);
+            manager.notify(NOTIFICATION_RELAUNCH, builder.build());
+        } catch (RuntimeException ignored) {
+            // POST_NOTIFICATIONS not granted or notification service unavailable.
+        }
     }
 
     static void postMessage(

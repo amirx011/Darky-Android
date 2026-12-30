@@ -13,6 +13,7 @@ iputils-ping
 jq
 less
 lsof
+mosh
 mtr-tiny
 nano
 ncdu

@@ -1,0 +1,13 @@
+# Darky guest local graphics pack, installed with: darky install-pack gui
+# Wayland/XWayland bridge for `darky display` and `darky xwayland`.
+# Kept out of the base rootfs to keep the APK small.
+xwayland
+xauth
+xkb-data
+libxkbcommon0
+mesa-utils
+libgl1-mesa-dri
+libegl1
+libgles2
+libvulkan1
+mesa-vulkan-drivers

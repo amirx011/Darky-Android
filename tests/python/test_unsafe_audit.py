@@ -11,6 +11,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCAN_ROOTS = [
     ROOT / "crates/darky-app/src",
     ROOT / "crates/darky-core/src",
+    ROOT / "crates/darky-display/src",
+    ROOT / "crates/darky-rdp/src",
     ROOT / "crates/darky-render/src",
     ROOT / "crates/darky-term/src",
     ROOT / "vendor/glyphon/src",
@@ -29,16 +31,22 @@ def strip_non_code(text: str) -> list[str]:
     """Drop line comments and string literals conservatively for unsafe scanning."""
     lines = []
     for line in text.splitlines():
-        code = line.split("//", 1)[0]
-        code = re.sub(r'"(?:\\.|[^"\\])*"', '""', code)
+        code = re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
+        code = code.split("//", 1)[0]
         lines.append(code)
     return lines
 
 
 class UnsafeSafetyTests(unittest.TestCase):
+    def test_string_url_does_not_hide_unsafe(self) -> None:
+        lines = strip_non_code('let u = "https://x"; unsafe { 1 }')
+        self.assertEqual(len(lines), 1)
+        self.assertIn("unsafe { 1 }", lines[0])
+
     def test_forbid_attrs_on_safe_crates(self) -> None:
         for path in (
             ROOT / "crates/darky-term/src/lib.rs",
+            ROOT / "crates/darky-rdp/src/lib.rs",
             ROOT / "crates/darky-render/src/lib.rs",
         ):
             text = path.read_text(encoding="utf-8")

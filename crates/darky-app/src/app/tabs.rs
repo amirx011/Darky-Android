@@ -127,10 +127,62 @@ impl App {
         select: bool,
         profile: Option<&Profile>,
     ) -> Option<usize> {
+        self.add_tab_at_kind(
+            cwd,
+            cols,
+            rows,
+            group,
+            select,
+            profile,
+            TabKind::Terminal,
+        )
+    }
+
+    /// Create a local embedded-display tab (no PTY), starting the compositor.
+    pub(crate) fn add_display_tab(&mut self) -> Option<usize> {
+        let (cols, rows) = new_tab_size(
+            self.tabs
+                .get(self.active)
+                .map(|tab| (tab.terminal.cols, tab.terminal.rows)),
+            self.last_cols,
+            self.last_rows,
+        );
+        let group = self.next_group_id;
+        self.next_group_id += 1;
+        let index = self.add_tab_at_kind(
+            None,
+            cols,
+            rows,
+            group,
+            true,
+            None,
+            TabKind::LocalDisplay,
+        )?;
+        self.save_session();
+        self.request_redraw();
+        Some(index)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_tab_at_kind(
+        &mut self,
+        cwd: Option<&str>,
+        cols: usize,
+        rows: usize,
+        group: usize,
+        select: bool,
+        profile: Option<&Profile>,
+        kind: TabKind,
+    ) -> Option<usize> {
         self.next_tab_id += 1;
         let tab_id = self.next_tab_id;
         let initial_cwd = PtyManager::initial_cwd(cwd);
-        let title = directory_title(&initial_cwd);
+        let is_display = kind.is_display();
+        let title = if is_display {
+            "Display".to_string()
+        } else {
+            directory_title(&initial_cwd)
+        };
         let scrollback_limit = profile
             .map(|p| p.scrollback_limit)
             .unwrap_or(self.config.scrollback_lines);
@@ -168,53 +220,57 @@ impl App {
             self.system_light,
         )
         .is_some_and(|t| t.light);
-        let queued = Arc::new(PtyQueue {
-            events: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
-        });
-        self.pty_queues.insert(tab_id, Arc::clone(&queued));
-        let proxy = self.proxy.clone();
-        let pty_id = match self.pty.spawn(
-            shell,
-            Some(initial_cwd.clone()),
-            command,
-            env,
-            cols as u16,
-            rows as u16,
-            pixel_w.min(u16::MAX as u32) as u16,
-            pixel_h.min(u16::MAX as u32) as u16,
-            light_theme,
-            move |event| {
-                if queued.closed.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                if let Ok(mut queue) = queued.events.lock() {
+        let pty_id = if is_display {
+            None
+        } else {
+            let queued = Arc::new(PtyQueue {
+                events: Mutex::new(VecDeque::new()),
+                closed: AtomicBool::new(false),
+            });
+            self.pty_queues.insert(tab_id, Arc::clone(&queued));
+            let proxy = self.proxy.clone();
+            match self.pty.spawn(
+                shell,
+                Some(initial_cwd.clone()),
+                command,
+                env,
+                cols as u16,
+                rows as u16,
+                pixel_w.min(u16::MAX as u32) as u16,
+                pixel_h.min(u16::MAX as u32) as u16,
+                light_theme,
+                move |event| {
                     if queued.closed.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
-                    queue.push_back(event);
+                    if let Ok(mut queue) = queued.events.lock() {
+                        if queued.closed.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        queue.push_back(event);
+                    }
+                    // Wake the event loop before back-pressure so the UI can drain
+                    // this tab's queue even while another tab is producing heavily.
+                    proxy.wake_up();
+                    // Back-pressure: let the kernel buffer fill so the child slows down.
+                    while !queued.closed.load(std::sync::atomic::Ordering::Relaxed)
+                        && queued.events.lock().map(|q| q.len() > 256).unwrap_or(false)
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                },
+            ) {
+                Ok(id) => Some(id),
+                Err(err) => {
+                    self.pty_queues.remove(&tab_id);
+                    let message = format!(
+                        "\r\n\x1b[31m{}{}\x1b[0m\r\n",
+                        messages(self.lang).could_not_start_shell,
+                        err
+                    );
+                    terminal.feed(message.as_bytes());
+                    None
                 }
-                // Wake the event loop before back-pressure so the UI can drain
-                // this tab's queue even while another tab is producing heavily.
-                proxy.wake_up();
-                // Back-pressure: let the kernel buffer fill so the child slows down.
-                while !queued.closed.load(std::sync::atomic::Ordering::Relaxed)
-                    && queued.events.lock().map(|q| q.len() > 256).unwrap_or(false)
-                {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            },
-        ) {
-            Ok(id) => Some(id),
-            Err(err) => {
-                self.pty_queues.remove(&tab_id);
-                let message = format!(
-                    "\r\n\x1b[31m{}{}\x1b[0m\r\n",
-                    messages(self.lang).could_not_start_shell,
-                    err
-                );
-                terminal.feed(message.as_bytes());
-                None
             }
         };
         // A spawn failure is shown as an in-terminal error and keeps the tab
@@ -224,7 +280,10 @@ impl App {
         let tab = Tab {
             id: tab_id,
             group,
+            kind,
             terminal,
+            display: DisplayTabState::default(),
+            rdp: RdpTabState::default(),
             pty: pty_id,
             exited,
             title,
@@ -266,6 +325,10 @@ impl App {
         if select {
             self.group_focus.insert(group, tab_id);
         }
+        if kind.is_local_display() {
+            self.ensure_display_started();
+            self.sync_display_foreground();
+        }
         self.apply_config();
         Some(index)
     }
@@ -299,9 +362,10 @@ impl App {
         {
             self.zmodem_pick = None;
         }
-        let tab = self.tabs.remove(index);
+        let mut tab = self.tabs.remove(index);
         let tab_id = tab.id;
         let group = tab.group;
+        crate::app::rdp::close_rdp_tab_state(&mut tab.rdp);
         if let Some(queue) = self.pty_queues.get(&tab_id) {
             queue
                 .closed
@@ -328,6 +392,14 @@ impl App {
             self.group_focus.remove(&group);
         }
         self.zoomed_groups.remove(&group);
+        if tab.kind.is_local_display()
+            && !self.tabs.iter().any(|t| t.kind.is_local_display())
+        {
+            crate::display::stop();
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.clear_display_surface();
+            }
+        }
         if self.tabs.is_empty() {
             self.active = 0;
             self.flush_save();
@@ -359,6 +431,8 @@ impl App {
         if self.search_open {
             self.recompute_search();
         }
+        self.sync_display_foreground();
+        self.sync_display_output_size();
         self.save_session();
         self.request_redraw();
     }
@@ -377,6 +451,10 @@ impl App {
     pub(crate) fn exit_after_last_tab(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.flush_save();
         self.save_session();
+        crate::display::stop();
+        for tab in &mut self.tabs {
+            crate::app::rdp::close_rdp_tab_state(&mut tab.rdp);
+        }
         self.pty.close_all();
         #[cfg(target_os = "android")]
         {
@@ -404,6 +482,8 @@ impl App {
                 if self.search_open {
                     self.recompute_search();
                 }
+                self.sync_display_foreground();
+                self.sync_display_output_size();
                 self.request_redraw();
             }
         }
@@ -608,5 +688,22 @@ mod tests {
 
         assert!(app.ui.preedit.is_empty());
         assert!(app.ui.pending_commit.is_none());
+    }
+
+    #[test]
+    fn tab_kind_serializes_with_stable_camel_case_names() {
+        for (kind, raw) in [
+            (TabKind::Terminal, "\"terminal\""),
+            (TabKind::LocalDisplay, "\"localDisplay\""),
+            (TabKind::RdpSession, "\"rdpSession\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), raw);
+            let parsed: TabKind = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, kind);
+        }
+        assert!(serde_json::from_str::<TabKind>("\"unknown\"")
+            .unwrap_err()
+            .to_string()
+            .contains("expected one of `terminal`, `localDisplay`, `rdpSession`"));
     }
 }

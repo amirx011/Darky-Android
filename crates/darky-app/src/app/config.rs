@@ -134,6 +134,16 @@ impl App {
     }
 
     pub(crate) fn clipboard_store(&mut self, text: String) -> bool {
+        let stored = self.clipboard_store_local(text.clone());
+        if stored {
+            self.sync_rdp_clipboard_local(&text);
+        }
+        stored
+    }
+
+    /// Write to the OS clipboard without echoing back into an active RDP
+    /// session (used for remote clipboard events).
+    pub(crate) fn clipboard_store_local(&mut self, text: String) -> bool {
         if self.clipboard.is_none() {
             self.clipboard = Clipboard::new().ok();
         }
@@ -235,6 +245,7 @@ impl App {
             self.process_tab_effects(index);
         }
         self.sync_background();
+        self.sync_rdp_clipboard_foreground();
         self.request_redraw();
     }
 

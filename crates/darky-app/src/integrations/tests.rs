@@ -1,0 +1,326 @@
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "darky-app-integrations-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn starship_palette_rewrites_only_palette_line() {
+        let text = starship_config_with_palette(None, "darky-purple");
+        assert!(text.contains("palette = \"darky-purple\""));
+        assert!(!text.contains("palette = \"darky-blue\""));
+        assert!(text.contains("[palettes.darky-purple]"));
+        let custom = format!("{text}\n[custom]\nkey = \"value\"\n");
+        let again = starship_config_with_palette(Some(&custom), "darky-green");
+        assert!(again.contains("palette = \"darky-green\""));
+        assert!(again.contains("[custom]"));
+        assert!(again.contains("key = \"value\""));
+    }
+
+    #[test]
+    fn starship_palette_inserts_missing_key_and_upgrades_old_config() {
+        let with_tables = "[palettes.darky-blue]\nprimary = \"#fff\"\n";
+        let fixed = starship_config_with_palette(Some(with_tables), "darky-orange");
+        assert!(fixed.contains("palette = \"darky-orange\""));
+        assert!(fixed.contains("[palettes.darky-orange]"));
+        assert!(fixed.contains("[palettes.darky-blue]"));
+        // Old configuration without the Darky palettes falls back to the template.
+        let old = "add_newline = true\npalette = \"darky\"\n";
+        let upgraded = starship_config_with_palette(Some(old), "darky-green");
+        assert!(upgraded.contains("palette = \"darky-green\""));
+        assert!(upgraded.contains("[palettes.darky-green]"));
+        assert!(!upgraded.contains("palette = \"darky\""));
+    }
+
+    #[test]
+    fn apply_starship_palette_writes_atomically_with_backup() {
+        let dir = temp_dir("starship-apply");
+        let path = dir.join("starship.toml");
+        let original = starship_config_with_palette(None, "darky-blue");
+        fs::write(&path, &original).unwrap();
+        apply_starship_palette(&path, "darky-orange").unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("palette = \"darky-orange\""));
+        assert_eq!(
+            fs::read_to_string(dir.join("starship.toml.darky-backup")).unwrap(),
+            original
+        );
+        assert!(!dir
+            .join(format!("starship.toml.{}.darky-tmp", std::process::id()))
+            .exists());
+        assert!(apply_starship_palette(&path, "bogus").is_err());
+        let missing = dir.join("fresh/starship.toml");
+        apply_starship_palette(&missing, "darky-blue").unwrap();
+        assert!(missing.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executable_search_respects_path_order_and_permissions() {
+        let dir = temp_dir("find-exe");
+        let first = dir.join("first");
+        let second = dir.join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let non_exec = second.join("fish");
+        fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        let path_env = format!("{}:{}", first.display(), second.display());
+        assert_eq!(find_executable("fish", Some(&path_env), &[]), None);
+        let exec = second.join("fish");
+        fs::write(&exec, "#!/bin/sh\n").unwrap();
+        let mut perms = fs::metadata(&exec).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&exec, perms).unwrap();
+        assert_eq!(
+            find_executable("fish", Some(&path_env), &[]),
+            Some(exec.clone())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_starship_palette_exists_in_the_shipped_template() {
+        for palette in STARSHIP_THEMES {
+            assert!(
+                STARSHIP_TEMPLATE.contains(&format!("[palettes.{palette}]")),
+                "missing table for {palette}"
+            );
+            let text = starship_config_with_palette(None, palette);
+            assert!(text.contains(&format!("palette = \"{palette}\"")));
+            assert_eq!(
+                text.matches("\npalette = ").count() + usize::from(text.starts_with("palette = ")),
+                1,
+                "exactly one top-level palette for {palette}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_rc_paths_and_starship_init_lines_cover_supported_shells() {
+        let home = Path::new("/tmp/example-home");
+        assert_eq!(shell_rc_path(home, "bash"), Some(home.join(".bashrc")));
+        assert_eq!(shell_rc_path(home, "zsh"), Some(home.join(".zshrc")));
+        assert_eq!(
+            shell_rc_path(home, "fish"),
+            Some(home.join(".config/fish/config.fish"))
+        );
+        assert_eq!(shell_rc_path(home, "sh"), None);
+        assert_eq!(shell_id_from_path("/usr/bin/bash"), Some("bash"));
+        assert_eq!(shell_id_from_path("/usr/bin/zsh"), Some("zsh"));
+        assert_eq!(shell_id_from_path("/usr/bin/fish"), Some("fish"));
+        assert_eq!(shell_id_from_path("fish"), Some("fish"));
+        assert_eq!(shell_id_from_path(""), None);
+        assert_eq!(shell_id_from_path("/bin/tcsh"), None);
+        assert_eq!(
+            starship_init_line("bash"),
+            Some("eval \"$(starship init bash)\"  # Darky")
+        );
+        assert_eq!(
+            starship_init_line("zsh"),
+            Some("eval \"$(starship init zsh)\"  # Darky")
+        );
+        assert_eq!(
+            starship_init_line("fish"),
+            Some("starship init fish | source  # Darky")
+        );
+        assert_eq!(starship_init_line("tcsh"), None);
+    }
+
+    #[test]
+    fn ensure_starship_init_appends_path_and_init_once() {
+        let dir = temp_dir("starship-rc");
+        let bashrc = dir.join(".bashrc");
+        fs::write(&bashrc, "export EDITOR=nano").unwrap();
+        assert!(ensure_starship_init(&bashrc, "bash").unwrap());
+        let first = fs::read_to_string(&bashrc).unwrap();
+        assert!(first.contains("export EDITOR=nano\n"));
+        assert!(first.contains("export PATH=\"$HOME/.local/bin:$PATH\"  # Darky"));
+        assert!(first.contains("eval \"$(starship init bash)\"  # Darky"));
+        assert!(!ensure_starship_init(&bashrc, "bash").unwrap());
+        assert_eq!(fs::read_to_string(&bashrc).unwrap(), first);
+        let zshrc = dir.join(".zshrc");
+        assert!(ensure_starship_init(&zshrc, "zsh").unwrap());
+        let zsh_text = fs::read_to_string(&zshrc).unwrap();
+        assert!(zsh_text.contains("eval \"$(starship init zsh)\"  # Darky"));
+        assert!(!ensure_starship_init(&zshrc, "zsh").unwrap());
+        let fish_config = dir.join(".config/fish/config.fish");
+        assert!(ensure_starship_init(&fish_config, "fish").unwrap());
+        let fish_text = fs::read_to_string(&fish_config).unwrap();
+        assert!(fish_text.contains("fish_add_path --global $HOME/.local/bin  # Darky"));
+        assert!(fish_text.contains("starship init fish | source  # Darky"));
+        assert!(!ensure_starship_init(&fish_config, "fish").unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enable_starship_updates_configured_and_login_shells() {
+        let dir = temp_dir("starship-enable");
+        fs::write(dir.join(".bashrc"), "# bash\n").unwrap();
+        let changed =
+            enable_starship_for_shells("/usr/bin/bash", Some("/usr/bin/bash"), &dir).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert!(fs::read_to_string(dir.join(".bashrc"))
+            .unwrap()
+            .contains("starship init bash"));
+        // Same shell twice keeps one set of lines.
+        let changed =
+            enable_starship_for_shells("/usr/bin/bash", Some("/usr/bin/bash"), &dir).unwrap();
+        assert!(changed.is_empty());
+        assert!(enable_starship_for_shells("", None, &dir).is_err());
+        let zsh_changed =
+            enable_starship_for_shells("/usr/bin/zsh", Some("/bin/zsh"), &dir).unwrap();
+        assert_eq!(zsh_changed.len(), 1);
+        assert!(fs::read_to_string(dir.join(".zshrc"))
+            .unwrap()
+            .contains("starship init zsh"));
+        let fish_changed = enable_starship_for_shells("/usr/bin/fish", None, &dir).unwrap();
+        assert_eq!(fish_changed.len(), 1);
+        assert!(fs::read_to_string(dir.join(".config/fish/config.fish"))
+            .unwrap()
+            .contains("starship init fish | source"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starship_pinned_release_has_verified_guest_checksums() {
+        let (arm_url, arm_sha) = starship_pinned_release("aarch64").unwrap();
+        assert_eq!(
+            arm_url,
+            "https://github.com/starship/starship/releases/download/v1.28.0/starship-aarch64-unknown-linux-musl.tar.gz"
+        );
+        assert_eq!(arm_sha.len(), 64);
+        assert!(arm_sha.starts_with("d29296fa"));
+        let (x86_url, x86_sha) = starship_pinned_release("x86_64").unwrap();
+        assert_eq!(
+            x86_url,
+            "https://github.com/starship/starship/releases/download/v1.28.0/starship-x86_64-unknown-linux-musl.tar.gz"
+        );
+        assert_eq!(x86_sha.len(), 64);
+        assert!(x86_sha.starts_with("fbb1a6b1"));
+        assert!(starship_pinned_release("riscv64").is_none());
+        assert_eq!(starship_pinned_release("arm64"), Some((arm_url, arm_sha)));
+    }
+
+    #[test]
+    fn starship_release_url_maps_supported_arches() {
+        assert_eq!(
+            starship_release_url("x86_64").unwrap(),
+            "https://github.com/starship/starship/releases/latest/download/starship-x86_64-unknown-linux-musl.tar.gz"
+        );
+        assert!(starship_release_url("aarch64")
+            .unwrap()
+            .contains("aarch64-unknown-linux-musl"));
+        assert!(starship_release_url("armv7l").is_some());
+        assert!(starship_release_url("riscv64").is_none());
+    }
+
+    #[test]
+    fn find_starship_checks_user_local_bin() {
+        let dir = temp_dir("starship-find");
+        let bin_dir = dir.join(".local/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let starship = bin_dir.join("starship");
+        fs::write(&starship, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&starship).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&starship, perms).unwrap();
+        assert_eq!(
+            find_starship_in(Some(""), Some(&dir)),
+            Some(starship.clone())
+        );
+        assert_eq!(
+            find_starship_in(Some(""), Some(&dir.join("empty-home"))),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starship_palette_upgrades_when_target_table_missing() {
+        let old = "[palettes.darky-blue]\nprimary = \"#fff\"\n";
+        let fixed = starship_config_with_palette(Some(old), "darky-teal");
+        assert!(fixed.contains("palette = \"darky-teal\""));
+        assert!(fixed.contains("[palettes.darky-teal]"));
+    }
+
+    #[test]
+    fn starship_no_space_palette_is_replaced_once() {
+        let text =
+            STARSHIP_TEMPLATE.replacen("palette = \"darky-blue\"", "palette=\"darky-blue\"", 1);
+        let fixed = starship_config_with_palette(Some(&text), "darky-rose");
+        assert_eq!(
+            fixed.matches("\npalette = ").count() + usize::from(fixed.starts_with("palette = ")),
+            1
+        );
+        assert!(fixed.contains("palette = \"darky-rose\""));
+        assert!(!fixed.contains("palette=\"darky-blue\""));
+    }
+
+    #[test]
+    fn starship_path_check_requires_an_active_path_export() {
+        let dir = temp_dir("starship-path-check");
+        let rc = dir.join(".bashrc");
+        fs::write(&rc, "echo \"$HOME/.local/bin\"\n").unwrap();
+        assert!(ensure_starship_init(&rc, "bash").unwrap());
+        let text = fs::read_to_string(&rc).unwrap();
+        assert!(text.contains("export PATH=\"$HOME/.local/bin:$PATH\"  # Darky"));
+
+        let zshrc = dir.join(".zshrc");
+        fs::write(&zshrc, "export PATH=\"$PATH:$HOME/.local/bin\"\n").unwrap();
+        assert!(ensure_starship_init(&zshrc, "zsh").unwrap());
+        let text = fs::read_to_string(&zshrc).unwrap();
+        assert!(!text.contains("export PATH=\"$HOME/.local/bin:$PATH\"  # Darky"));
+        assert!(text.contains("starship init zsh"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commented_starship_init_does_not_block_setup() {
+        let dir = temp_dir("starship-commented");
+        let rc = dir.join(".bashrc");
+        fs::write(
+            &rc,
+            "# eval \"$(starship init bash)\"\n# export PATH=\"$HOME/.local/bin:$PATH\"\n",
+        )
+        .unwrap();
+        assert!(ensure_starship_init(&rc, "bash").unwrap());
+        let text = fs::read_to_string(&rc).unwrap();
+        assert!(text.contains("eval \"$(starship init bash)\"  # Darky"));
+        assert!(text.contains("export PATH=\"$HOME/.local/bin:$PATH\"  # Darky"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fastfetch_config_uses_compact_mobile_layout() {
+        assert!(FASTFETCH_CONFIG.contains("\"type\": \"small\""));
+        assert!(FASTFETCH_CONFIG.contains("\"separator\": \": \""));
+        assert!(FASTFETCH_CONFIG.contains("\"ndigits\": 1"));
+        assert!(FASTFETCH_CONFIG.contains("\"left\": 1"));
+        assert!(FASTFETCH_CONFIG.contains("\"right\": 2"));
+        assert!(FASTFETCH_CONFIG.contains("\"symbol\": \"circle\""));
+        assert!(FASTFETCH_CONFIG.contains("\"modules\""));
+    }
+
+    #[test]
+    fn fastfetch_config_seeds_only_when_missing() {
+        let dir = temp_dir("fastfetch-seed");
+        let path = dir.join(".config/fastfetch/config.jsonc");
+        assert!(!path.exists());
+
+        assert!(seed_fastfetch_config_at(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), FASTFETCH_CONFIG);
+
+        let custom = "{\"logo\": {\"type\": \"none\"}}\n";
+        fs::write(&path, custom).unwrap();
+        assert!(!seed_fastfetch_config_at(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+
+        let _ = fs::remove_dir_all(&dir);
+    }

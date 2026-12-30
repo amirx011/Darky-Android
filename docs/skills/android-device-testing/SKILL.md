@@ -84,6 +84,39 @@ After changes to IME/input behavior, verify:
    the compact config without wrapping. Do not overwrite an existing or empty
    user config.
 
+## Phase 3 and Phase 4 verification checklists
+
+Phase 3 (`darky-display` / Wayland + XWayland) manual checks:
+
+- Wayland and XWayland sockets are `0600`; the runtime directory is `0700`.
+- `darky display start|stop|status` and `darky xwayland start|stop` work only
+  from the foreground session and reject background guest callers. The
+  `darky-display`/`darky-xwayland` aliases behave identically.
+- After `darky display start`, only **new** guest shells inherit
+  `XDG_RUNTIME_DIR=/run/darky` and `WAYLAND_DISPLAY=wayland-0`; after
+  `darky xwayland start` (which starts Wayland if stopped), new shells also
+  inherit `DISPLAY=:0` and `XAUTHORITY=/run/darky/Xauthority`.
+- `darky install-pack gui` supplies XWayland/xauth/XKB/Mesa; missing
+  `/usr/bin/Xwayland` reports the `darky install-pack gui` hint. XWayland runs
+  rootful on `:0` with `-noreset -auth`, and stop/restart cleans stale guest
+  `/tmp/.X0-lock` and `/tmp/.X11-unix/X0`.
+- `darky display status` reports running/stopped, socket, output size, client
+  count and XWayland state. Stop with `darky xwayland stop` (keeps Wayland) or
+  `darky display stop` (stops both); closing the last display tab or exiting
+  Android also stops both.
+- Run a Wayland probe and (with GUI pack) `glxgears` in a display tab;
+  touch, trackpad pointer and right-click behave correctly, including the
+  display IME path.
+- Guest helper binaries still run with `PT_TLS >= 64`.
+
+Phase 4 (RDP) manual checks:
+
+- Unknown host key shows the TOFU modal; a mismatched key is rejected; closing
+  the app/dialog during TOFU does not deadlock.
+- RDP credentials are zeroized after use and never appear in `session.json`.
+- RDP pinch zoom and the `Alt+Tab` / `Ctrl+Alt+Del` keybar combos work.
+- Clipboard `CLIPRDR` is disabled by default and only active while foregrounded.
+
 ## ADB and long-press testing
 
 Target the device with `ANDROID_SERIAL` or `adb -s <serial>`; use plain `adb`
@@ -136,8 +169,3 @@ before relying on them):
 - **Hardware modifiers:** `Ctrl+Shift+P` types `p` instead of opening the
   palette, and `Ctrl+A` emits `0x61` instead of `0x01`. Inspect
   `dispatchKeyEvent` / winit native input queue and `metaState` delivery.
-- **HUP-orphan:** closing a tab whose shell ignores `SIGHUP` can orphan the
-  guest loop.
-- **ZModem:** a queued header can re-prompt after cancelling an upload.
-- **RTL overlay:** with a Persian/RTL locale, Latin text behind the Settings
-  overlay may be clipped.

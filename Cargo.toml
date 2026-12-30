@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/darky-app",
     "crates/darky-core",
+    "crates/darky-display",
+    "crates/darky-rdp",
     "crates/darky-term",
     "crates/darky-render",
 ]

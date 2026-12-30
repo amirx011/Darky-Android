@@ -230,15 +230,16 @@ pub(crate) fn request_storage_permission() {
             // OEM ROMs vary in which settings screen exists. Try the
             // app-scoped all-files page first, then the global page, then
             // app details. Clear any pending JNI exception between attempts.
+            let package_uri = android_package_uri();
             let attempts = [
                 (
                     "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION",
-                    Some("package:dev.darky.darky"),
+                    Some(package_uri.as_str()),
                 ),
                 ("android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION", None),
                 (
                     "android.settings.APPLICATION_DETAILS_SETTINGS",
-                    Some("package:dev.darky.darky"),
+                    Some(package_uri.as_str()),
                 ),
             ];
             let mut last_err = None;
@@ -270,7 +271,7 @@ pub(crate) fn setup_android_storage_links(paths: &AndroidGuestPaths) -> Result<(
     let storage = paths.host_home.join("storage");
     // Preserve user files and custom links inside ~/storage: only create the
     // directory when missing and refresh the standard symlinks below.
-    if storage.exists() {
+    if storage.symlink_metadata().is_ok() {
         // Follow a user-supplied symlink to a directory so a custom location
         // for ~/storage keeps working, but never delete non-directories.
         if !storage.is_dir() {

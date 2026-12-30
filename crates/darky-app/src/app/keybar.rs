@@ -25,6 +25,14 @@ pub struct KeybarLayout {
 }
 
 impl KeybarLayout {
+    /// Compact keybar preset suited to a remote desktop session: modifiers,
+    /// window switching, and the secure attention sequence.
+    pub fn rdp_preset() -> Self {
+        Self {
+            pages: vec![vec![rdp_preset_row()]],
+        }
+    }
+
     pub fn default_layout() -> Self {
         Self {
             pages: vec![vec![
@@ -78,6 +86,19 @@ impl KeybarLayout {
             .unwrap_or(1)
             .clamp(1, 4)
     }
+}
+
+/// The single RDP keybar preset row.
+pub fn rdp_preset_row() -> Vec<MobileKey> {
+    vec![
+        MobileKey::Esc,
+        MobileKey::Ctrl,
+        MobileKey::Alt,
+        MobileKey::Super,
+        MobileKey::Tab,
+        MobileKey::AltTab,
+        MobileKey::CtrlAltDel,
+    ]
 }
 
 pub fn keybar_config_path() -> PathBuf {
@@ -294,6 +315,10 @@ pub fn token_to_key(token: &str) -> Option<MobileKey> {
         "SHIFT" => MobileKey::Shift,
         "SUPER" | "WIN" | "CMD" => MobileKey::Super,
         "TAB" => MobileKey::Tab,
+        "ALT+TAB" | "ALT_TAB" | "ALTTAB" => MobileKey::AltTab,
+        "CTRL+ALT+DEL" | "CTRL+ALT+DELETE" | "CTRL_ALT_DEL" | "CTRLALTDEL" | "CAD" => {
+            MobileKey::CtrlAltDel
+        }
         "LEFT" => MobileKey::Left,
         "UP" => MobileKey::Up,
         "DOWN" => MobileKey::Down,
@@ -415,6 +440,8 @@ pub fn mobile_key_label(key: MobileKey) -> String {
         MobileKey::Shift => "Shift".into(),
         MobileKey::Super => "Super".into(),
         MobileKey::Tab => "Tab".into(),
+        MobileKey::AltTab => "Alt+Tab".into(),
+        MobileKey::CtrlAltDel => "Ctrl+Alt+Del".into(),
         MobileKey::Left => "\u{2190}".into(),
         MobileKey::Up => "\u{2191}".into(),
         MobileKey::Down => "\u{2193}".into(),
@@ -588,5 +615,35 @@ mod tests {
         ];
         let input = String::from_utf8_lossy(raw);
         let _ = parse_keybar_properties(&input);
+    }
+
+    #[test]
+    fn rdp_preset_row_and_combo_tokens_are_recognized() {
+        let layout = KeybarLayout::rdp_preset();
+        assert_eq!(layout.page_count(), 1);
+        assert_eq!(layout.max_rows(), 1);
+        assert_eq!(
+            layout.rows_for_page(0),
+            &[rdp_preset_row()],
+            "RDP preset must expose one compact action row"
+        );
+        assert_eq!(
+            rdp_preset_row(),
+            vec![
+                MobileKey::Esc,
+                MobileKey::Ctrl,
+                MobileKey::Alt,
+                MobileKey::Super,
+                MobileKey::Tab,
+                MobileKey::AltTab,
+                MobileKey::CtrlAltDel,
+            ]
+        );
+        assert_eq!(token_to_key("ALT+TAB"), Some(MobileKey::AltTab));
+        assert_eq!(token_to_key("CTRL+ALT+DEL"), Some(MobileKey::CtrlAltDel));
+        assert_eq!(token_to_key("CAD"), Some(MobileKey::CtrlAltDel));
+        assert_eq!(mobile_key_label(MobileKey::AltTab), "Alt+Tab");
+        assert_eq!(mobile_key_label(MobileKey::CtrlAltDel), "Ctrl+Alt+Del");
+        assert!(mobile_key_event(MobileKey::AltTab).is_none());
     }
 }

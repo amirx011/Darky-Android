@@ -267,6 +267,8 @@ pub fn helper_requires_foreground(command: &str) -> bool {
             | "dialog"
             | "rc-intent-enable"
             | "rc-intent-disable"
+            | "display"
+            | "xwayland"
     )
 }
 
@@ -290,6 +292,8 @@ pub fn rate_limit_next(
 pub fn pack_packages(name: &str) -> Option<Vec<&'static str>> {
     let text = match name.trim() {
         "dev" => include_str!("../../../packaging/packs/dev.txt"),
+        "agents" => include_str!("../../../packaging/packs/agents.txt"),
+        "gui" => include_str!("../../../packaging/packs/gui.txt"),
         _ => return None,
     };
     Some(
@@ -523,12 +527,48 @@ mod tests {
             "fastfetch",
             "starship",
             "tmux",
+            "mosh",
         ] {
             assert!(dev.contains(&tool), "dev pack missing {tool}");
         }
         assert!(!dev.contains(&"bash"));
+        let agents = pack_packages("agents").unwrap();
+        for tool in [
+            "nodejs",
+            "npm",
+            "python3",
+            "python3-venv",
+            "ripgrep",
+            "fd-find",
+            "jq",
+            "tmux",
+            "mosh",
+            "git",
+            "openssh-client",
+            "curl",
+            "ca-certificates",
+        ] {
+            assert!(agents.contains(&tool), "agents pack missing {tool}");
+        }
+        assert!(agents.iter().all(|tool| !tool.starts_with('#')));
+        let gui = pack_packages("gui").unwrap();
+        for package in [
+            "xwayland",
+            "xauth",
+            "xkb-data",
+            "libxkbcommon0",
+            "mesa-utils",
+            "libgl1-mesa-dri",
+            "libvulkan1",
+            "mesa-vulkan-drivers",
+        ] {
+            assert!(gui.contains(&package), "gui pack missing {package}");
+        }
+        assert!(gui.iter().all(|tool| !tool.starts_with('#')));
         assert!(pack_packages("nope").is_none());
         assert!(pack_packages("dev ").is_some());
+        assert!(pack_packages("agents ").is_some());
+        assert!(pack_packages("gui ").is_some());
     }
 
     #[test]

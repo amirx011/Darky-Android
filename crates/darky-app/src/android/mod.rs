@@ -102,8 +102,9 @@ pub(crate) enum ImeEvent {
     Key { key_code: i32, meta_state: i32 },
     Action(i32),
 }
-static PICK_RESULT: Mutex<Option<mpsc::Sender<Option<String>>>> = Mutex::new(None);
+static PICK_RESULT: Mutex<Option<(u64, mpsc::Sender<Option<String>>)>> = Mutex::new(None);
 static PICK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NEXT_PICK_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static STORAGE_ACCESS_REQUESTED: AtomicBool = AtomicBool::new(false);
 static NETWORK_CHANGED: AtomicBool = AtomicBool::new(false);
 static RELOAD_SETTINGS: AtomicBool = AtomicBool::new(false);
@@ -174,7 +175,7 @@ const HELPER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const HELPER_WORKERS: usize = 8;
 const HELPER_QUEUE: usize = 32;
 const DEFAULT_DNS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
-const HELPER_SYMLINKS: [&str; 21] = [
+const HELPER_SYMLINKS: [&str; 23] = [
     "darky-open-url",
     "darky-clipboard-get",
     "darky-clipboard-set",
@@ -196,6 +197,8 @@ const HELPER_SYMLINKS: [&str; 21] = [
     "darky-reload-settings",
     "darky-rc-intent-enable",
     "darky-rc-intent-disable",
+    "darky-display",
+    "darky-xwayland",
 ];
 
 /// Serialize every internal apt/dpkg operation so the background repair,
@@ -418,11 +421,16 @@ mod tests {
     }
 
     #[test]
-    fn generated_rc_tokens_are_hex_and_unique() {
-        let first = generate_rc_token();
-        let second = generate_rc_token();
+    fn generated_rc_tokens_are_lowercase_hex_and_unique() {
+        let first = try_generate_rc_token().expect("urandom token");
+        let second = try_generate_rc_token().expect("urandom token");
         assert_eq!(first.len(), 32);
-        assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert!(first
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch)));
+        assert!(second
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch)));
         assert_ne!(first, second);
     }
 

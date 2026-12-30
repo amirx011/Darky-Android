@@ -1,3 +1,4 @@
+use crate::ui::DisplayPaneView;
 use crate::*;
 
 impl App {
@@ -19,6 +20,7 @@ impl App {
         self.measure = MeasureCache::default();
         self.ui.hover = None;
         self.mouse_button_down = None;
+        self.display_buttons_down = 0;
         self.selection_drag = false;
         self.selection_drag_keep = false;
         self.selection_handle_drag = None;
@@ -143,9 +145,9 @@ impl App {
         let insets = self.surface_insets(size.width, size.height);
         #[cfg(target_os = "android")]
         self.sync_keyboard_state(insets.bottom);
+        let keybar_rows = self.effective_keybar_rows();
         let mut layout = {
             let renderer = self.renderer.as_mut().unwrap();
-            let keybar_rows = self.keybar.max_rows();
             compute_layout(
                 renderer,
                 size.width as f32,
@@ -180,6 +182,7 @@ impl App {
         self.last_pad = layout.pad;
         self.last_cell_w = layout.cell_w.max(1.0);
         self.last_cell_h = layout.cell_h.max(1.0);
+        self.sync_display_output_size();
         let active_geom = self.resize_panes(&pane_rects, &layout);
         if let Some((rect, cols, rows)) = active_geom {
             self.last_cols = cols;
@@ -324,6 +327,7 @@ impl App {
             let (title, placeholder) = match mode {
                 ListMode::Snippets => (msg.list_snippets_title, msg.list_snippets_placeholder),
                 ListMode::SshHosts => (msg.list_ssh_title, msg.list_ssh_placeholder),
+                ListMode::RdpHosts => (msg.list_rdp_title, msg.list_rdp_placeholder),
                 ListMode::Unicode => (msg.list_unicode_title, msg.list_unicode_placeholder),
             };
             ListOverlay {
@@ -349,12 +353,36 @@ impl App {
                 kind: pending.kind,
                 destination: pending.destination.as_str(),
             });
+        let rdp_tofu = self.pending_rdp_tofu().map(|challenge| {
+            let expected = match &challenge.decision {
+                darky_rdp::tofu::TofuDecision::Mismatch { expected, .. } => {
+                    Some(expected.as_str().to_string())
+                }
+                _ => None,
+            };
+            TofuConfirmOverlay {
+                host: challenge.host.clone(),
+                port: challenge.port,
+                expected,
+                fingerprint: challenge.fingerprint.as_str().to_string(),
+            }
+        });
+        let rdp_credential = self.rdp_credential.as_ref().map(|prompt| CredentialOverlay {
+            host: prompt.host.effective_hostname().to_string(),
+            port: prompt.host.effective_port(),
+            username: prompt.username.clone(),
+            domain: prompt.domain.clone(),
+            password_len: prompt.password.len(),
+            focus: prompt.focus,
+        });
         let overlays = FrameOverlays {
             search: search_overlay,
             palette: palette_overlay,
             paste_confirm: self.pending_paste.is_some(),
             clipboard_read_confirm: self.pending_clipboard_read.is_some(),
             zmodem_confirm,
+            rdp_tofu,
+            rdp_credential,
             search_matches: &self.search_matches,
             search_current: if self.search_matches.is_empty() {
                 None
@@ -369,6 +397,16 @@ impl App {
             broadcast: !matches!(self.broadcast, BroadcastMode::Off),
             zoomed,
         };
+        let active_display_source_id = self.tabs.get(self.active).and_then(|tab| match tab.kind {
+            TabKind::LocalDisplay => Some(0),
+            TabKind::RdpSession if tab.rdp.connected && tab.rdp.session.is_some() => {
+                Some(tab.id as u64)
+            }
+            _ => None,
+        });
+        let display_frame = self
+            .active_display_frame()
+            .filter(|_| active_display_source_id.is_some());
         let panes: Vec<PaneView> = self
             .last_panes
             .iter()
@@ -383,6 +421,30 @@ impl App {
                     focused: index == self.active,
                     broadcast: broadcast_ids.contains(&tab_id),
                     flow_paused: tab.flow_paused,
+                    kind: tab.kind,
+                    display: if tab.kind.is_display() {
+                        let active_frame = (index == self.active)
+                            .then_some(display_frame.as_deref())
+                            .flatten();
+                        let running = if tab.kind.is_rdp() {
+                            tab.rdp.connected && active_frame.is_some()
+                        } else {
+                            active_frame.is_some()
+                        };
+                        Some(DisplayPaneView {
+                            viewport: tab.display.viewport,
+                            trackpad: tab.display.trackpad,
+                            bar_collapsed: tab.display.bar_collapsed,
+                            running,
+                            frame_width: active_frame.map(|f| f.width).unwrap_or(0),
+                            frame_height: active_frame.map(|f| f.height).unwrap_or(0),
+                            rdp: tab.kind.is_rdp(),
+                            rdp_status: tab.rdp.status.as_str(),
+                            rdp_error: tab.rdp.error.as_str(),
+                        })
+                    } else {
+                        None
+                    },
                 })
             })
             .collect();
@@ -407,6 +469,11 @@ impl App {
             builder.build();
         }
 
+        let drew_display = self
+            .scene
+            .images
+            .iter()
+            .any(|img| img.image_id == DISPLAY_IMAGE_ID);
         let mut images: Vec<(u64, &Image)> =
             self.logos.iter().map(|img| (img.id as u64, img)).collect();
         for &(tab_id, _) in &self.last_panes {
@@ -452,6 +519,13 @@ impl App {
         } else if renderer.background_generation().is_some() {
             renderer.clear_background();
         }
+        if let (Some(frame), Some(source_id)) =
+            (display_frame.as_deref(), active_display_source_id)
+        {
+            renderer.update_display_surface(&gpu.device, &gpu.queue, source_id, frame);
+        } else if renderer.has_display_surface() {
+            renderer.clear_display_surface();
+        }
         let frame = match gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -493,6 +567,9 @@ impl App {
             self.config.background_blur,
         );
         gpu.queue.present(frame);
+        if drew_display {
+            self.mark_active_display_presented();
+        }
     }
 }
 

@@ -38,6 +38,20 @@ pub const MAX_FILES_PER_PRIORITY: usize = 2;
 /// Keeping up to four lets a full bitmap face win without starving CJK.
 pub const MAX_EMOJI_FILES: usize = 4;
 
+/// Core faces bundled into Android builds. The renderer requests weight 500
+/// (regular UI/terminal text) and 700 (bold), plus italic styles, so the
+/// JetBrains Mono Regular (400) face is intentionally omitted (about 141 KiB
+/// saved in the APK). Vazirmatn ships as one variable face; fontdb selects it
+/// for the 500/700 UI requests as the nearest embedded face.
+#[cfg(any(target_os = "android", test))]
+const EMBEDDED_FONTS: &[&[u8]] = &[
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.otf"),
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Bold.otf"),
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Italic.otf"),
+    include_bytes!("../../../assets/fonts/JetBrainsMono-BoldItalic.otf"),
+    include_bytes!("../../../assets/fonts/Vazirmatn.ttf"),
+];
+
 pub fn is_supported_font_path(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -453,14 +467,6 @@ impl AsRef<[u8]> for SharedFontSource {
 fn build_android_font_database(
     system_fonts: &[SharedFontBytes],
 ) -> (fontdb::Database, OrderedFallback) {
-    const EMBEDDED_FONTS: &[&[u8]] = &[
-        include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.otf"),
-        include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.otf"),
-        include_bytes!("../../../assets/fonts/JetBrainsMono-Bold.otf"),
-        include_bytes!("../../../assets/fonts/JetBrainsMono-Italic.otf"),
-        include_bytes!("../../../assets/fonts/JetBrainsMono-BoldItalic.otf"),
-        include_bytes!("../../../assets/fonts/Vazirmatn.ttf"),
-    ];
     let mut db = fontdb::Database::new();
     for data in EMBEDDED_FONTS {
         db.load_font_data(data.to_vec());
@@ -606,7 +612,7 @@ mod tests {
     #[test]
     fn system_fallback_fonts_load_into_font_database() {
         let dir = temp_dir("load");
-        let jetbrains = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.otf");
+        let jetbrains = EMBEDDED_FONTS[0];
         fs::write(dir.join("CustomSystemMono.otf"), jetbrains).expect("write font");
         let mut db = fontdb::Database::new();
         assert_eq!(db.faces().count(), 0);
@@ -784,5 +790,61 @@ mod tests {
         let mut db = fontdb::Database::new();
         let missing = PathBuf::from("/definitely/not/a/font/directory");
         assert_eq!(load_fallback_font_dirs(&mut db, &[missing]), 0);
+    }
+
+    #[test]
+    fn embedded_android_faces_cover_renderer_weights_without_regular() {
+        use fontdb::{Family, Query, Style, Weight};
+
+        let mut db = fontdb::Database::new();
+        for data in EMBEDDED_FONTS {
+            db.load_font_data(data.to_vec());
+        }
+        assert_eq!(db.faces().count(), 5);
+        assert!(
+            !db.faces().any(|face| face.weight == Weight(400)
+                && face.style == Style::Normal
+                && face
+                    .families
+                    .iter()
+                    .any(|(name, _)| name == "JetBrains Mono")),
+            "unused JetBrains Mono Regular should not be embedded"
+        );
+
+        let query = |style: Style, weight: u16| {
+            db.query(&Query {
+                families: &[Family::Name("JetBrains Mono")],
+                weight: Weight(weight),
+                stretch: fontdb::Stretch::Normal,
+                style,
+            })
+            .and_then(|id| db.face(id))
+            .map(|face| face.post_script_name.clone())
+        };
+        assert_eq!(query(Style::Normal, 500).as_deref(), Some("JetBrainsMono-Medium"));
+        assert_eq!(query(Style::Normal, 700).as_deref(), Some("JetBrainsMono-Bold"));
+        assert_eq!(query(Style::Italic, 500).as_deref(), Some("JetBrainsMono-Italic"));
+        assert_eq!(
+            query(Style::Italic, 700).as_deref(),
+            Some("JetBrainsMono-BoldItalic")
+        );
+
+        // Vazirmatn ships as a single variable face and is selected for both
+        // regular and bold UI requests; document that fallback explicitly.
+        let vazir = |weight: u16| {
+            db.query(&Query {
+                families: &[Family::Name("Vazirmatn")],
+                weight: Weight(weight),
+                stretch: fontdb::Stretch::Normal,
+                style: Style::Normal,
+            })
+            .and_then(|id| db.face(id))
+            .map(|face| face.post_script_name.clone())
+        };
+        assert_eq!(vazir(500).as_deref(), Some("Vazirmatn-Regular"));
+        assert_eq!(vazir(700).as_deref(), Some("Vazirmatn-Regular"));
+
+        let total: usize = EMBEDDED_FONTS.iter().map(|data| data.len()).sum();
+        assert_eq!(total, 844_708, "embedded font footprint changed");
     }
 }

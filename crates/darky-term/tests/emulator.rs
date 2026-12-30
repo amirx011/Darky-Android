@@ -41,6 +41,16 @@ fn key(code: u32, mods: u8, text: Option<&str>) -> KeyInput {
 }
 
 #[test]
+fn cursor_move_outside_scroll_region_keeps_clamped_step() {
+    let mut t = Terminal::new(80, 20, 10);
+    t.feed(b"\x1b[6;11r");
+    t.feed(b"\x1b[3;1H\x1b[A");
+    assert_eq!(t.cursor_position(), (0, 1));
+    t.feed(b"\x1b[15;1H\x1b[B");
+    assert_eq!(t.cursor_position(), (0, 15));
+}
+
+#[test]
 fn prints_ascii_wide_and_combining_cells() {
     let mut t = Terminal::new(8, 2, 10);
     t.feed("a中b".as_bytes());

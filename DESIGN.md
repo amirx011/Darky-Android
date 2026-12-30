@@ -8,14 +8,25 @@ is no Gradle project and no Kotlin:
 
 - `crates/darky-app` is built as an `rlib` + `cdylib` (`libdarky_app.so`) and
   loaded by `android.app.NativeActivity` through `android-activity`.
-- `packaging/android/src/dev/darky/darky/` contains eight Java classes
+- The workspace also contains `darky-core` (PTY/session/config helpers),
+  `darky-term` (terminal engine), `darky-render` (GPU renderer),
+  `darky-display` (in-process Wayland compositor) and `darky-rdp` (IronRDP
+  client).
+- `packaging/android/src/dev/darky/darky/` contains fifteen Java classes
   compiled directly with `javac -source 8 -target 8` and dexed with `d8`:
-  `DarkyActivity` (the `NativeActivity` host, JNI callbacks, clipboard
-  marshalling, inbound `ACTION_SEND` handling and native bridges for toasts,
-  notifications, battery/network status, media scan, dialogs, vibration,
-  pointer icon, storage/system settings, diagnostics and share intents; it
-  also hosts the custom `DarkyImeView`/`DarkyInputConnection`, reports IME
-  insets and forwards IME commit/preedit/delete/key/action callbacks),
+  `DarkyActivity` (the thin `NativeActivity` host and JNI entry points,
+  delegating lifecycle, clipboard, share/pick, system/UI/session and IME work
+  to package-private helpers; it retains the nested `DarkyInputConnection`
+  compatibility wrapper), `DarkyClipboardBridge`
+  (clipboard listener, cache and PNG writes), `DarkyShareBridge` (inbound
+  `ACTION_SEND`, file picking and outbound sharing), `DarkySystemBridge`
+  (boot prefs, session service/wake lock, battery/network/media status and
+  diagnostics), `DarkyUiBridge` (dialogs, vibration, bell, pointer icon and
+  system bars/fullscreen), `DarkySessionBridge` (notifications, runtime
+  permission, `RUN_COMMAND` intents, foreground/network callbacks and process
+  teardown/relaunch), `DarkyImeBridge` (nested `DarkyImeView`, insets and
+  input connection tracking) and `DarkyInputConnectionBase` (IME edit/commit/
+  preedit/delete/key/action forwarding),
   `DarkyService` (foreground session service and wake lock),
   `DarkyNotifications` (notification channel and builder helpers with stable
   ID, urgency and cancel support), `DarkyClipboardProvider` (read-only content
@@ -33,7 +44,7 @@ is no Gradle project and no Kotlin:
   `crates/darky-app/src/app/` and `crates/darky-app/src/ui/`. Desktop-only
   appearance, window-icon and `resvg` code is compiled only for non-Android
   targets. Rootfs helpers shared with host tests live in `rootfs_util.rs` and
-  the offline SSH/SFTP bookmark CLI lives in `cli.rs`.
+  the offline SSH/SFTP/RDP bookmark CLI lives in `cli/`.
 - The manifest uses `extractNativeLibs="true"`, `hasCode="true"` and
   `requestLegacyExternalStorage="true"`, declares the accessible launcher and
   `RUN_COMMAND`/`ACTION_SEND` Activity, the non-exported foreground
@@ -73,25 +84,39 @@ across backgrounding so tabs and shells survive relaunch.
   dual-Kawase blur chain is rebuilt only when the background generation or
   effective level count changes; blur strength maps to at most six
   downsample/upsample pairs and is bounded by the surface size. Opaque frames
-  whose surface format matches the offscreen render format render directly to
-  the swapchain; transparent or other-format frames render to the offscreen
-  texture and are composited afterwards. Terminal rows additionally carry a
-  monotonic content `generation` with per-row dirty tracking; shaped rows are
-  looked up by that generation and style/theme/font `ShapeTag` inputs instead
-  of cloning and hashing row text every frame (plain text and overlay runs
-  still use the hash-validated text key).
+  on an 8-bit sRGB surface (`Rgba8UnormSrgb` or `Bgra8UnormSrgb`) render
+  directly to the swapchain with a black clear, eliminating the offscreen
+  render and composite pass; transparent frames or non-sRGB/other formats
+  render to the offscreen texture and are composited afterwards. The scene
+  pipelines, glyph atlas and offscreen texture share the scene target format
+  (`Bgra8UnormSrgb` stays BGRA on Android opaque surfaces; transparent BGRA
+  surfaces use an offscreen texture of the same format; non-sRGB surfaces use
+  the sRGB offscreen format and the composite shader encodes once). Terminal
+  rows additionally carry a monotonic content `generation` with per-row dirty
+  tracking; shaped rows are looked up by that generation and
+  style/theme/font `ShapeTag` inputs instead of cloning and hashing row text
+  every frame (plain text and overlay runs still use the hash-validated text
+  key). BiDi row layouts are cached in a bounded 256-entry LRU keyed by
+  `(line_generation, cols)` so unchanged rows (including scrolled history)
+  skip BiDi analysis and visual-map rebuilds; synthetic IME preedit rows are
+  recomputed because their content differs from the underlying line.
 - **Fonts.** `fontdb` does not scan Android's font directories, so Android
-  builds embed JetBrains Mono (regular, medium, bold, italic, bold-italic),
-  Vazirmatn from `assets/fonts/` with their OFL licences and select them by
-  default (`JetBrains Mono` for mono, `Vazirmatn` for UI). The first frame
-  renders immediately with those bundled faces. In parallel, a background
-  loader scans `/system/fonts`, `/system_ext/fonts`, `/product/fonts`,
-  `/vendor/fonts` and `/odm/fonts` for regular `.ttf/.otf/.ttc/.otc` files,
-  prioritising emoji, CJK/fallback, symbol/nerd then Arabic faces, with
-  per-file (48 MiB), total (64 MiB), file-count (16) and per-priority (2)
-  ceilings. When the bounded set arrives the `FontSystem` is rebuilt with
-  ordered fallback and shaped text is invalidated. The font-family selector is
-  hidden on Android because bundled faces are always used.
+  builds embed JetBrains Mono medium (500), bold (700), italic and
+  bold-italic plus the Vazirmatn variable face from `assets/fonts/` with their
+  OFL licences, and select them by default (`JetBrains Mono` for mono,
+  `Vazirmatn` for UI). The renderer requests weight 500 by default and 700 for
+  bold, so the unused JetBrains Mono regular (400) face is omitted (~141 KiB
+  smaller bundled footprint, ~825 KiB total for the five embedded faces);
+  Vazirmatn's single variable face is the nearest match for both UI weights.
+  The first frame renders immediately with those bundled faces. In parallel, a
+  background loader scans `/system/fonts`, `/system_ext/fonts`,
+  `/product/fonts`, `/vendor/fonts` and `/odm/fonts` for regular
+  `.ttf/.otf/.ttc/.otc` files, prioritising emoji, CJK/fallback, symbol/nerd
+  then Arabic faces, with per-file (48 MiB), total (64 MiB), file-count (16)
+  and per-priority (2) ceilings. When the bounded set arrives the
+  `FontSystem` is rebuilt with ordered fallback and shaped text is invalidated.
+  The font-family selector is hidden on Android because bundled faces are
+  always used.
 
 ## System bars, IME, touch and selection
 
@@ -117,38 +142,191 @@ threshold when no report exists, reconciling `ui.mobile_keyboard` because
 system Back can hide the keyboard without delivering a key event.
 
 The desktop title bar and window controls are hidden. The top toolbar keeps
-tab chips, new tab, search, command palette and settings; when tabs do not fit
-at the 56dp floor they collapse behind a `⋯` button that opens a scrollable
-tab list instead of clipping them. The bottom keybar is loaded from
-`keybar.properties` (`extra-keys` syntax similar to `termux.properties`, or
-`DARKY_KEYBAR_CONFIG`) and supports 1–4 rows per page, custom `Char` keys,
-whitespace tokens and mapping of named keys. Wide rows scroll horizontally;
-when multiple pages are configured (`extra-keys-2`, `extra-keys-3`, …), a
-horizontal swipe on the bar changes pages instead of drawing a numbered page
-switch. Without a config it has one page: `Esc`, `Ctrl`, `Alt`, `Shift`,
-`Tab`, arrows, `Kbd`, and a second row with `Home`, `End`, `PgUp`, `PgDn`,
-`Del`, localized `Copy`/`Paste` and `More` (palette). `Ctrl`/`Alt`/`Shift`
-latch for the next key or IME commit. Repeatable keys (arrows, Home/End,
-PgUp/PgDn, Del) auto-repeat every 65 ms while held. On Android, Volume Down
-toggles Ctrl and Volume Up toggles Alt. Touch gestures distinguish tap
-(open keyboard / clear selection), vertical drag (scrollback or settings
-panel), horizontal drag (selection), two-finger pinch (live font-size zoom in
-the 10–22 range), long press (word selection), double tap (word) and triple
-tap (line). Long-press and flexible selections expose draggable start/end
-handles and a floating **Copy** / **Paste** / **Select all** / **Block**
-toolbar; when applicable it adds **Open URL**, **Select Output** and, on
-Android, **Share**. Touch selection still works while a program requests mouse
-reporting (long press selects, dragging forwards mouse events). Selection
-uses the active theme's selection colours. The floating Paste action routes
-through `HitAction::PasteClipboard` -> `paste_into_terminal()`, keeping the
-same bracketed-paste and unsafe-paste confirmation guards as desktop.
-Hardware keyboards can use configurable `Ctrl+Shift+C`/`Ctrl+Shift+V` or the
-classic `Ctrl+Insert`/`Shift+Insert` aliases. The search bar has `↑`/`↓`
-result navigation, `×` to close, and `Aa`/`.*`/`W` toggles plus a result
-counter; the command palette has a `×` close button. Back dismisses open
-overlays, tab list, dialogs, search/palette and settings, then clears the
-active selection, then hides the IME, and otherwise saves state and moves the
-task to the background so the live session survives.
+tab chips, new tab, search, command palette and settings; on mobile the icon
+targets are 44dp hit slots without overlap. When tabs do not fit at the 56dp
+floor they collapse behind a `⋯` overflow button showing the hidden-tab count
+(`…{hidden}`) that opens a scrollable tab list instead of clipping them. The
+bottom keybar is loaded from `keybar.properties` (`extra-keys` syntax similar
+to `termux.properties`, or `DARKY_KEYBAR_CONFIG`) and supports 1–4 rows per
+page, custom `Char` keys, whitespace tokens and mapping of named keys. Wide
+rows scroll horizontally; when multiple pages are configured
+(`extra-keys-2`, `extra-keys-3`, …), a horizontal swipe on the bar changes
+pages and small page dots in the reserved bottom margin show the active page
+(omitted for single-page configs). Without a config it has one page: `Esc`,
+`Ctrl`, `Alt`, `Shift`, `Tab`, arrows, `Kbd`, and a second row with `Home`,
+`End`, `PgUp`, `PgDn`, `Del`, localized `Copy`/`Paste` and `More` (palette).
+`Ctrl`/`Alt`/`Shift` latch for the next key or IME commit. Repeatable keys
+(arrows, Home/End, PgUp/PgDn, Del) auto-repeat every 65 ms while held. On
+Android, Volume Down toggles Ctrl and Volume Up toggles Alt. Touch gestures
+distinguish tap (open keyboard / clear selection), vertical drag (scrollback
+or settings panel), horizontal drag (selection), two-finger pinch (live
+font-size zoom in the 10–22 range), long press (word selection), double tap
+(word) and triple tap (line). When history is available, mobile panes paint a
+thin edge scrollbar thumb; while scrolled back they also show a floating
+**Jump to bottom** pill (`HitAction::ScrollToBottom`) that returns the active
+terminal to the live prompt. Long-press and flexible selections expose
+draggable start/end handles and a floating **Copy** / **Paste** / **Select
+all** / **Block** toolbar; when applicable it adds **Open URL**, **Select
+Output** and, on Android, **Share**. Touch selection still works while a
+program requests mouse reporting (long press selects, dragging forwards mouse
+events). Selection uses the active theme's selection colours. The floating
+Paste action routes through `HitAction::PasteClipboard` ->
+`paste_into_terminal()`, keeping the same bracketed-paste and unsafe-paste
+confirmation guards as desktop. Hardware keyboards can use configurable
+`Ctrl+Shift+C`/`Ctrl+Shift+V` or the classic `Ctrl+Insert`/`Shift+Insert`
+aliases. The search bar has `↑`/`↓` result navigation, `×` to close, and
+`Aa`/`.*`/`W` toggles plus a result counter, with at least 36dp touch targets
+on mobile; the command palette has a `×` close button whose backdrop blocks
+pointer click-through. Back dismisses open overlays, tab list, dialogs,
+search/palette and settings, then clears the active selection, then hides the
+IME, and otherwise saves state and moves the task to the background so the
+live session survives.
+
+## Embedded local Wayland display
+
+Darky embeds its own in-process Wayland compositor rather than bundling an
+external compositor process or using Android's display server:
+
+- **Guest usage.** Install `darky install-pack gui` once for XWayland/xauth/XKB/
+  Mesa, open **New local display** (or run `darky display start`), then open a
+  display tab. Wayland clients use the inherited `WAYLAND_DISPLAY=wayland-0`;
+  X11 clients require `darky xwayland start` (which starts the compositor when
+  stopped) and a **new** guest shell to inherit `DISPLAY=:0` and
+  `XAUTHORITY=/run/darky/Xauthority`. `darky display status` reports socket,
+  output size, client count and XWayland state; `darky display stop` stops both
+  and `darky xwayland stop` stops only XWayland. All helper display commands
+  are foreground-gated; CLI auto-start launches only the Wayland compositor.
+- **`crates/darky-display`** is a pure-Rust Wayland server (unsafe confined to
+  audited `shm.rs`/wake-pipe helpers with `// SAFETY:` comments; the other
+  crates retain `#![forbid(unsafe_code)]`) providing wire encoding/decoding,
+  `wl_shm` pools with `SCM_RIGHTS` descriptor passing (memfd with
+  file-backed fallback under `DARKY_SHM_FALLBACK_DIR`, then `/dev/shm` and
+  `/tmp`), a 128 MiB pool cap and dimension/stride/overflow/truncation
+  validation, tightly packed RGBA8 `DisplayFrame` snapshots with merged
+  `DamageRect`s, a compact US XKB keymap, `xdg_wm_base`/`xdg_toplevel`,
+  seat/pointer/keyboard/touch, `text-input` and clipboard policy. The Unix
+  socket lives in a `0700` runtime directory with mode `0600`. Client commits
+  mark frame damage; `mark_presented()` after the app queues its GPU frame
+  clears damage and flushes frame callbacks, while later commits accumulate
+  fresh damage.
+- **`crates/darky-render`** owns the GPU `DisplaySurface` (reserved image id
+  `DISPLAY_IMAGE_ID = u64::MAX - 1`), uploads only damaged regions with a
+  full-stride `write_texture` layout (or a full frame when damage is empty),
+  and provides `DisplayViewport` (1x–8x zoom/centre) plus aspect-fit,
+  pixel-snapped `DisplayGeometry` (`display_geometry`, `screen_to_source`,
+  `source_to_screen`, `contains_clip`/`contains_screen`). The app passes the
+  focused pane's physical rect to `display_geometry`, uploads before
+  `Renderer::draw`, and calls `mark_presented()` only after
+  `gpu.queue.present`.
+- **Tabs and UI.** `TabKind` is `Terminal`, `LocalDisplay` or `RdpSession`
+  (serde camelCase, persisted in sessions); display tabs own no PTY and keep
+  per-tab `DisplayTabState` (viewport, direct-touch vs trackpad mode, collapsed
+  bar, pointer position, trackpad gesture state). Running display panes draw
+  the reserved image through `DisplayGeometry`; stopped panes draw a
+  localized tap-to-start placeholder. Display panes never draw terminal grid,
+  selection, cursor, Kitty graphics or scrollback indicators. The collapsible
+  floating mobile display bar sits inside the pane above the keybar with
+  measured chip flow: **Hide/Show**, **Touch/Trackpad**, **Keyboard**,
+  **Keybar**, **Right click**, **Reset zoom**, **Close**. The Keybar chip
+  hides the bottom keybar only while a display pane is focused; switching to a
+  terminal restores the terminal keybar, and the terminal bar has no display
+  chrome. The palette exposes **New local display**.
+- **Input.** Pointer motion/buttons/wheel map screen coordinates through
+  `DisplayGeometry::screen_to_source` to compositor coordinates (clamped while
+  a button is held so drags keep tracking outside the pane). Direct Touch
+  sends `touch_down`/`touch_motion`/`touch_up` (single-finger pinch
+  zooms/pans the viewport; right-click chip sends button `0x111`). Trackpad
+  mode uses relative pointer motion (scaled by geometry scale), tap = left
+  click, two-finger tap = right click, two-finger drag = horizontal/vertical
+  pointer-axis scroll, and cancels stray compositor touches on mode switches.
+  Physical keys map winit codes to Linux evdev codes with modifier state
+  synchronized from hardware and mobile sticky modifiers; keybar special keys
+  map Kitty key codes to evdev, with text commit fallback. IME commit,
+  preedit and surrounding deletion route to Wayland text-input only when a
+  display pane is focused and no overlay is open; terminal shortcuts and
+  overlays keep priority. Trackpad/drag gestures suppress long-press
+  selection.
+- **RDP (IronRDP).** `TabKind::RdpSession` panes are backed by `darky-rdp`
+  (pure-Rust IronRDP, rustls, CredSSP, TOFU SHA-256 pinning, `DISP` dynamic
+  resize and `CLIPRDR`). `RdpTabState` owns the optional `RdpSession` and the
+  optional `ssh -N -L` tunnel child. Pointer/touch/trackpad/pinch/wheel and
+  keyboard/IME input route to the active RDP session only after overlay and
+  modal gating; TOFU and credential prompts are modal, passwords live only in
+  zeroizing buffers and are never persisted in session restore. The mobile
+  keybar swaps to the RDP preset (`Esc`, `Ctrl`, `Alt`, `Super`, `Tab`,
+  `Alt+Tab`, `Ctrl+Alt+Del`). Clipboard redirection is opt-in
+  (`rdpClipboardEnabled`, default off), host bookmark opt-in, and
+  foreground-only. RDP hosts are stored in `snippets.json` (`rdp_hosts`) and
+  surfaced in the `Hosts` overlay and the localized `RDP manager` command
+  palette entry; selecting one opens the credential prompt. When an RDP host
+  names an SSH bookmark, Darky allocates an ephemeral loopback port unless
+  `ssh_local_port` is configured, launches
+  `ssh -N -L 127.0.0.1:<local>:<remote>:<rdp_port> -- <ssh-target>`, and kills
+  the tunnel when the RDP tab closes.
+- **Runtime and guest wiring.** `crates/darky-app/src/display.rs` owns the
+  global compositor and lazy XWayland child. Default runtime directory is
+  Android `<files>/apps/run` (guest `/run/darky`) or host
+  `$XDG_RUNTIME_DIR/darky`, falling back to `/tmp/darky-runtime`; on Android
+  relative aliases `<files>/apps/wayland-0 -> run/wayland-0` and
+  `<files>/apps/Xauthority -> run/Xauthority` keep canonicalized guest paths
+  working. While running, guest env gains
+  `XDG_RUNTIME_DIR=/run/darky` and `WAYLAND_DISPLAY=wayland-0`; only while
+  XWayland is alive does it also gain `DISPLAY=:0` and
+  `XAUTHORITY=/run/darky/Xauthority`. XWayland is spawned on demand on `:0` by
+  `darky xwayland start` as rootful (`:0 -noreset -auth
+  /run/darky/Xauthority`; host uses its runtime `Xauthority` path) because
+  rootless Xwayland 24.1.6 created no
+  `xdg_toplevel` surface for mapped X windows, while rootful creates one
+  fullscreen `xdg_toplevel` that follows compositor output resizes and renders
+  X clients across the whole display. Android spawns it as a background guest
+  child with null stdio and a dedicated process group, forces host
+  `PROOT_NO_SECCOMP=1` for that child (Xwayland otherwise dies with `SIGSYS`
+  under proot's seccomp accelerator on Android 17), requires guest
+  `/usr/bin/Xwayland` (install via `darky install-pack gui`), and receives a
+  freshly generated `0600` MIT-MAGIC-COOKIE-1 Xauthority file. Stopping sends
+  `SIGTERM` to the process group first (escalating to `SIGKILL` after 500 ms)
+  so Xwayland removes `/tmp/.X0-lock` and `/tmp/.X11-unix/X0`, and stale guest
+  `/tmp` lock/socket files from a killed app process are cleared before spawn
+  and after stop so restart always succeeds without orphans. Helper commands
+  `darky display start|stop|status` and `darky xwayland start|stop` (plus the
+  `darky-display`/`darky-xwayland` aliases) control the same runtime; the
+  compositor wake callback wakes the winit event loop, foreground state is
+  `focused && active display`, clipboard policy mirrors `allow_osc52`, and
+  output size follows the active display pane rect (scale 1). Closing the last
+  display tab, the final tab, or Android exit stops XWayland and the
+  compositor and clears the GPU surface; `local_display_auto_start` (default
+  false) starts it at launch and Settings → Terminal offers an auto-start
+  toggle plus running/stopped status and Start/Stop. Auto-start runs before
+  session restore or initial-tab creation so restored and fresh guest shells
+  inherit `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY` on their first command.
+- **Verification.** Host tests cover socket/dir permissions, memfd and
+  file-backed `SCM_RIGHTS` passing (including fallback directories), shm
+  bounds, raw-wire client commits/input/IME/clipboard, GPU damage/upload logic
+  and display geometry, plus headless UI rendering for the pane, placeholder,
+  display bar and settings card. The real-device runtime spike passed on
+  Samsung SM-A175F (Android 17/API 37, arm64-v8a): helper `display
+  start|stop|status` managed `/run/darky/run/wayland-0` (`0700` dir, `0600`
+  socket), guest `wl_shm` probes passed `memfd_create`, file-backed fallback
+  and `/dev/shm` under `proot`/Android seccomp, and a raw-wire Wayland client
+  discovered all eight globals, committed a 1280x800 buffer with buffer
+  release and rendered aspect-correct in the display tab. Direct touch
+  (`wl_touch` down/motion/up), trackpad pointer motion/buttons/right-click,
+  keybar Esc, hardware/IME text-input preedit+commit, bar collapse/keybar
+  toggles, pane-size output sync, placeholder tap-to-start, Settings
+  Start/Stop/auto-start, session restore of display tabs and cleanup on close
+  were exercised on device. Real XWayland/GUI-client rendering is
+  device-verified: after `darky install-pack gui`, the rootful `:0` server
+  authenticated with the generated Xauthority, `glxgears` rendered red/green/
+  blue gears in a display tab at `1080x1765` and after stop/restart at
+  `1080x892` at ~100–147 FPS, `darky display status` reported the Xwayland
+  child and client, stop/restart left no processes or `/tmp/.X0-lock` /
+  `/tmp/.X11-unix/X0`, and only new guest shells while Xwayland was running
+  received `DISPLAY=:0`/`XAUTHORITY` while `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`
+  stayed set. The `gui` pack (`darky install-pack gui`) supplies
+  XWayland/XKB/Mesa via guest apt/network, and `Xwayland` failure reports a
+  clear `darky install-pack gui` hint without leaving X display env vars
+  enabled. Multi-touch pinch/pan injection is covered by host geometry tests
+  because `adb shell input` only injects single touch.
 
 ## Clipboard
 
@@ -194,14 +372,24 @@ runtime:
   `scripts/build-android-runtime.sh` builds proot/talloc from verified sources
   and `scripts/build-android-helper.sh` builds the static C helper. Current
   revisions are `ROOTFS_FORMAT_REVISION=5`, `RUNTIME_REVISION=14` and
-  `HELPER_REVISION=2` in the staging/build scripts. The base package set stays
-  small (cached base trees are re-synced when `BASE_PACKAGES` changes and
+  `HELPER_REVISION=3` in the staging/build scripts.
+  `scripts/build-android-helper.sh` also rejects static helpers whose ELF
+  `PT_TLS` segment alignment is below 64 (Android's Bionic linker rejects
+  alignment-8 arm64 static helpers; build with NDK 28+), and the helper cache
+  stamp includes a digest of the helper build script so build-flag changes
+  invalidate and re-extract the helper. The base package set stays small (cached base trees are re-synced when `BASE_PACKAGES` changes and
   `EXCLUDED_BASE_PACKAGES` such as bat, zsh and fastfetch are removed);
   Starship stays in the default base set so the prompt works out of the box.
-  An optional development pack (`packaging/packs/dev.txt`) is installed inside
-  the guest with `darky install-pack dev` (apt update/install plus fastfetch
-  configuration), and additional packs are files parsed by
-  `helper_proto::pack_packages`.
+  Optional packs (`packaging/packs/dev.txt`, `packaging/packs/agents.txt`,
+  `packaging/packs/gui.txt`) are installed inside the guest with
+  `darky install-pack dev|agents|gui` (apt update/install plus fastfetch
+  configuration); `agents` carries the proot-friendly coding-agent toolchain
+  (`nodejs`, `npm`, `python3`, `python3-venv`, `ripgrep`, `fd-find`, `jq`,
+  `tmux`, `mosh`, `git`, `openssh-client`, `curl`, `ca-certificates`) and both
+  `dev`/`agents` include `mosh`; `gui` carries `xwayland`, `xauth`,
+  `xkb-data`, `libxkbcommon0`, `mesa-utils`, Mesa GL/EGL/GLES/Vulkan and
+  Vulkan drivers for the embedded display. Packs are shared source files
+  parsed by `helper_proto::pack_packages` and unit-tested in place.
 
 Guest setup runs on a background thread and reports progress to a first-launch
 modal with an error and **Retry** action; PTYs wait on the launch wrapper for
@@ -234,9 +422,14 @@ An app update never destroys a valid existing Debian rootfs:
   symlinks.
 
 Runtime overrides write official Debian apt sources, apt config, a
-non-interactive `policy-rc.d`, a dpkg hook, `/etc/hostname`, `/etc/hosts` and
+non-interactive `policy-rc.d`, a dpkg hook, `/etc/hostname`, `/etc/hosts`,
 `/etc/resolv.conf` (refreshed from Android's `ConnectivityManager` DNS servers
-when valid, with `1.1.1.1`/`8.8.8.8` fallback). Shell integration hooks are
+when valid, with `1.1.1.1`/`8.8.8.8` fallback) and a system-wide SSH drop-in
+`/etc/ssh/ssh_config.d/10-darky.conf` (`Host *` with `ServerAliveInterval 30`,
+`ServerAliveCountMax 3`, `TCPKeepAlive yes`, `ControlMaster auto`,
+`ControlPath /tmp/ssh-%C`, `ControlPersist 60s`). The drop-in is rewritten on
+fresh setup, runtime updates, restore and the `UpToDate` path, is non-destructive
+and leaves `~/.ssh/config` untouched. Shell integration hooks are
 rewritten on every runtime update rather than deleted: `profile.d`/fish hooks
 and `/etc/zsh/zshrc.d/00-darky-osc7.zsh`, with `/etc/zsh/zshrc` patched to
 source the drop-in using `(N)` nullglob-safe iteration while preserving
@@ -244,7 +437,7 @@ dpkg-installed hooks. The bundled `darky` terminfo entries (`darky`,
 `darky-256color`, `darky-truecolor`) are installed to
 `/usr/share/terminfo/d/` on both fresh setup and updates (and checked in the
 `UpToDate` path). The helper binary is installed to `/usr/local/bin/darky`
-and linked to the 21 command names below. `ensure_helper_symlinks` also runs
+and linked to the 23 command names below. `ensure_helper_symlinks` also runs
 when the runtime is already up to date, so new command aliases appear without
 re-extracting the runtime.
 
@@ -260,24 +453,40 @@ paths follow Debian FHS conventions: guest `/` is the extracted rootfs,
 `/data/data/dev.darky.darky` and `/data/user/0/dev.darky.darky` are bound in.
 The host environment sets `LD_LIBRARY_PATH`, `PROOT_LOADER` and
 `PROOT_TMP_DIR`; guest environment sets `HOME=/root`, `USER=root`,
-`LANG` (from the Android locale) and `TZ`, `TERM`, `COLORTERM=truecolor`,
+`LANG=C.UTF-8` (intentionally fixed instead of derived from the Android
+locale: Debian 13/trixie provides the built-in `C.UTF-8` locale without
+`locale-gen`, so UTF-8 input/output works even when the device locale is not
+installed in the minimal rootfs), `BROWSER=/usr/local/bin/darky-open-url` (so
+CLI OAuth flows open in Android via the helper and loopback callbacks such as
+`http://127.0.0.1:<port>/callback` stay on the device), and `TZ`, `TERM`,
+`COLORTERM=truecolor`,
 `TERM_PROGRAM=darky`,
 `EXTERNAL_STORAGE=/sdcard`, `DARKY_ANDROID_SOCKET=/run/darky/am.sock` and the
-guest PATH with `/usr/local/{sbin,bin}` first. Because proot keeps the traced
+guest PATH with `/usr/local/{sbin,bin}` first. When the embedded display is
+running the guest also receives `XDG_RUNTIME_DIR=/run/darky` and
+`WAYLAND_DISPLAY=wayland-0`; XWayland additionally exports `DISPLAY=:0` and
+`XAUTHORITY=/run/darky/Xauthority` only while its process is alive. Because proot keeps the traced
 kernel cwd at the launch directory, shell hooks report the working directory
 via OSC 7 and command markers via OSC 133; Android reads those from terminal
 state and never needs a periodic `/proc/<pid>/cwd` poll.
 
+Coding agents inside the guest should stay proot-safe: run long sessions in
+`tmux` locally or on a remote host via `mosh`/`ssh`, avoid auto-starting
+background daemons or privilege-separated/nested-sandbox helpers that proot's
+`ptrace` injection traps or breaks, and expose remote agent servers (for
+example `opencode serve`) through an SSH local forward such as
+`-L 4096:127.0.0.1:4096` (saved via `darky ssh add ... -L ...`).
+
 ## Guest helper protocol and remote control
 
-The static C helper installed as `/usr/local/bin/darky` has 21 symlinks:
+The static C helper installed as `/usr/local/bin/darky` has 23 symlinks:
 `darky-open-url`, `darky-clipboard-get`, `darky-clipboard-set`,
 `darky-setup-storage`, `darky-wake-lock`, `darky-wake-unlock`, `darky-rc`,
 `darky-share`, `darky-pick-file`, `darky-storage-get`, `darky-toast`,
 `darky-notification`, `darky-notification-cancel`, `darky-battery-status`,
 `darky-network-info`, `darky-media-scan`, `darky-dialog`, `darky-vibrate`,
-`darky-reload-settings`, `darky-rc-intent-enable` and
-`darky-rc-intent-disable`. The list is shared by Rust (`HELPER_SYMLINKS`) and
+`darky-reload-settings`, `darky-rc-intent-enable`, `darky-rc-intent-disable`,
+`darky-display` and `darky-xwayland`. The list is shared by Rust (`HELPER_SYMLINKS`) and
 `scripts/android-rootfs.py`; the symlinks are refreshed on runtime install and
 again on `GuestUpdate::UpToDate`, so existing installs get new commands without
 a rootfs version bump. It encodes the invocation as POSIX-like shell words and
@@ -297,8 +506,11 @@ The helper commands are `open-url`, `clipboard-get`, `clipboard-set`,
 `setup-storage`, `wake-lock`, `wake-unlock`, `rc`, `share`, `pick-file`,
 `storage-get`, `toast`, `notification`, `notification-cancel`,
 `battery-status`, `network-info`, `media-scan`, `dialog`, `vibrate`,
-`reload-settings`, `rc-intent-enable`, `rc-intent-disable`, `version` and
-`help`. `open-url` accepts only `http://`, `https://`, `mailto:`, `tel:`,
+`install-pack`, `display`, `xwayland`, `reload-settings`,
+`rc-intent-enable`, `rc-intent-disable`, `version` and `help`. `display
+start|stop|status` and `xwayland start|stop` drive the embedded compositor
+runtime and require the app foreground; `xwayland start` reports a clear
+`darky install-pack gui` error when `/usr/bin/Xwayland` is missing. `open-url` accepts only `http://`, `https://`, `mailto:`, `tel:`,
 `sms:`, `geo:` or `content://dev.darky.darky*` URLs without control
 characters; `file://` is rejected on Android. `share` accepts a guest file or
 `--text <text>`/`-t <text>`, copies a file to `cacheDir/shared/` under a safe
@@ -427,9 +639,10 @@ the Activity, preserving the single event loop and live shells for relaunch.
 When the Activity is finishing/destroyed, Java's `exitSession()` calls
 `nativeOnExitRequested`, stops the session service and finishes/removes the
 task, with a 1200 ms `Process.killProcess` fallback in case the loop is stuck.
-Rust handles the request by flushing config, saving the session, closing all
-PTYs (`close_all()` sends SIGHUP and waits up to 500 ms before SIGKILL to the
-process group/child), stopping the service and exiting the process cleanly. If
+Rust handles the request by flushing config, saving the session, stopping
+XWayland and the embedded display compositor, closing all PTYs (`close_all()`
+sends SIGHUP and waits up to 500 ms before SIGKILL to the process group/child),
+stopping the service and exiting the process cleanly. If
 `libdarky_app.so` is not loaded, Java kills immediately. `android_main` waits up
 to two seconds for a previous event loop to retire during Activity recreation,
 avoiding process exit on EventLoop build failure, and clears the global
@@ -444,15 +657,23 @@ Follow system modes, twelve colour tables from six families (`blue`, `orange`,
 typography sliders (font size, line height, padding); cursor style
 (Block/Bar/Underline) and blink; close tab when shell exits; confirm unsafe
 paste; OSC 52 clipboard write opt-in and read policy (Off/Ask/On); restore
-previous session; Starship palette selection; and on Android a Bash/Zsh/Fish
-shell selector plus its Android sections: rootfs disk usage, backup/restore and
+previous session; Starship palette selection; local-display auto-start toggle
+with running/stopped status and manual Start/Stop; and on Android a
+Bash/Zsh/Fish shell selector plus its Android sections: rootfs disk usage,
+backup/restore and
 two-step reset; grant storage access; background survival guide; start on boot;
 background diagnostics; unrestricted-battery shortcut; and Remote control
 (enable, copy/regenerate token, disable). Other terminal options remain in
 `config.json` and the guest helper commands. On Android the font-family
 selector is hidden (bundled faces are used) and the command palette contains
-49 actions on desktop; Android filters out only the desktop `font_next` (next
-font family) action.
+50 actions on desktop including **New local display**; Android filters out only
+the desktop `font_next` (next font family) action. Typography sliders reserve 36dp touch bands on mobile,
+destructive rootfs-reset and remote-disable actions use a distinct red
+error-button style at rest, and a **Live Terminal Preview** card in Terminal
+settings renders a compact sample that follows the active theme and
+typography while values are edited. Open settings dropdowns paint in the
+overlay layer so they cover body controls and receive hits first, and
+confirm/cancel dialog buttons carry distinct rest styles.
 
 Supported shell IDs are `bash`, `zsh` and `fish`; shell lookup checks `/usr/bin`
 and `/bin` inside the guest and stores the chosen path in
@@ -483,7 +704,7 @@ have the Debian runtime), builds each target with Cargo, checks every ELF's
 `PT_LOAD` alignment is at least `0x4000` (16 KB, including
 `libdarky_app.so`, `libdarky_proot.so`, `libdarky_proot_loader.so` and
 `libtalloc.so`), stages guest assets with `scripts/android-rootfs.py`
-(`--offline` uses only verified cached artifacts), compiles the eight Java
+(`--offline` uses only verified cached artifacts), compiles the fifteen Java
 classes with `javac -source 8 -target 8` and `d8`, links resources with
 `aapt2` for `minSdk 26`/`targetSdk 36`, and writes the APK with native
 libraries and guest assets stored uncompressed before `zipalign -P 16 4` and
@@ -500,11 +721,28 @@ crashes. Distribution channels (GitHub Releases as primary, F-Droid metadata tem
 `packaging/fdroid/`, and the deferred Google Play requirements) are documented
 in `packaging/RELEASE.md`.
 
-The offline CLI in `crates/darky-app/src/cli.rs` (`darky ssh ...` /
-`darky sftp ...`) reuses `darky-core/src/snippets.rs` for
+The offline CLI in `crates/darky-app/src/cli/` (`darky ssh ...` /
+`darky sftp ...` / `darky rdp ...`) reuses `darky-core/src/snippets/` for
 `list`/`add`/`remove`/`import`/`command`/`connect`, supports the `--sftp`
 flag and `SshHost.sftp` field, and falls through to desktop startup when no
-subcommand is recognized.
+subcommand is recognized. `darky rdp list|add|remove|connect` manages
+`RdpHost` bookmarks in the same `snippets.json` (hostname, port, username,
+domain, desktop size, clipboard policy and SSH tunnel fields), validates all
+tokens before saving or connecting, and `connect` launches the desktop app
+with the bookmark's credential prompt. SSH `-L` RDP tunnels use
+`SshHost::rdp_tunnel_argv` with loopback-only `-L 127.0.0.1:<local>:...`,
+`--` option termination and an ephemeral local port when none is configured.
+`SshHost` also has backward-compatible
+`#[serde(default)]` fields `use_mosh`, `local_forwards`, `dynamic_port` and
+`remote_command`; command generation validates every user-supplied token
+(rejecting NUL/control characters, whitespace injection and leading `-` in
+targets/forward specs), keeps `--` option termination, emits `-L` local
+forwards, `-D` dynamic SOCKS ports, `-t` plus remote command for `ssh`, and
+`mosh` with `--ssh="ssh ..."` (never for `sftp`). Bookmark creation validates
+the same fields before saving. The `ssh_config` parser strips inline `#` comments
+outside single/double quotes, honors quoted paths/values, and follows local
+`Include` directives relative to the including file (with `~` expansion and
+`*`/`?` globs) up to four levels deep, using canonical-path cycle detection.
 
 The bundled Debian root filesystem, proot (GPL-2.0-or-later with the Android
 seccomp patch) and talloc (LGPL-3.0-or-later) are separate third-party works,

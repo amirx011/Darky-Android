@@ -114,6 +114,7 @@ pub(crate) fn clamp_selection_to_window(
 pub(crate) enum ListMode {
     Snippets,
     SshHosts,
+    RdpHosts,
     Unicode,
 }
 
@@ -125,12 +126,15 @@ pub(crate) struct ListEntry {
     pub(crate) auto_enter: bool,
     /// Direct argument vector (SSH bookmarks) used instead of typing `value`.
     pub(crate) argv: Option<Vec<String>>,
+    /// Saved RDP bookmark backing this entry, if any.
+    pub(crate) rdp_host: Option<snippets::RdpHost>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ListAction {
     Send { text: String, enter: bool },
     Ssh { label: String, argv: Vec<String> },
+    Rdp { host: snippets::RdpHost },
     InsertGlyph(String),
     CopyGlyph(String),
 }
@@ -141,16 +145,21 @@ pub(crate) fn list_action(mode: ListMode, entry: &ListEntry, copy: bool) -> List
             text: entry.value.clone(),
             enter: entry.auto_enter,
         },
-        ListMode::SshHosts => match entry.argv.clone() {
-            Some(argv) => ListAction::Ssh {
-                label: entry.label.clone(),
-                argv,
-            },
-            None => ListAction::Send {
-                text: entry.value.clone(),
-                enter: true,
-            },
-        },
+        ListMode::SshHosts | ListMode::RdpHosts => {
+            if let Some(host) = entry.rdp_host.clone() {
+                ListAction::Rdp { host }
+            } else if let Some(argv) = entry.argv.clone() {
+                ListAction::Ssh {
+                    label: entry.label.clone(),
+                    argv,
+                }
+            } else {
+                ListAction::Send {
+                    text: entry.value.clone(),
+                    enter: true,
+                }
+            }
+        }
         ListMode::Unicode => {
             if copy {
                 ListAction::CopyGlyph(entry.value.clone())
@@ -301,18 +310,19 @@ pub(crate) fn list_entries_for(
                 value: snippet.command.clone(),
                 auto_enter: snippet.auto_enter,
                 argv: None,
+                rdp_host: None,
             })
             .collect(),
-        ListMode::SshHosts => {
-            let mut hosts = data.ssh_hosts.clone();
-            for host in ssh_config_hosts {
-                if !hosts.iter().any(|existing| existing.name == host.name) {
-                    hosts.push(host.clone());
+        ListMode::SshHosts | ListMode::RdpHosts => {
+            let mut entries = Vec::new();
+            if mode == ListMode::SshHosts {
+                let mut hosts = data.ssh_hosts.clone();
+                for host in ssh_config_hosts {
+                    if !hosts.iter().any(|existing| existing.name == host.name) {
+                        hosts.push(host.clone());
+                    }
                 }
-            }
-            hosts
-                .into_iter()
-                .map(|host| {
+                entries.extend(hosts.into_iter().map(|host| {
                     let command = host.command_for(host.sftp);
                     let argv = host.argv_for(host.sftp);
                     ListEntry {
@@ -321,9 +331,33 @@ pub(crate) fn list_entries_for(
                         value: command,
                         auto_enter: true,
                         argv: Some(argv),
+                        rdp_host: None,
                     }
-                })
-                .collect()
+                }));
+            }
+            entries.extend(data.rdp_hosts.iter().cloned().map(|host| {
+                let target = host.effective_hostname();
+                let mut parts = Vec::new();
+                if let Some(user) = host.effective_username() {
+                    parts.push(format!("{user}@{target}"));
+                } else {
+                    parts.push(target.to_string());
+                }
+                parts.push(format!("port={}", host.effective_port()));
+                if let Some(ssh) = host.ssh_host.as_deref() {
+                    parts.push(format!("ssh={ssh}"));
+                }
+                let sub = format!("RDP  ·  {}", parts.join(" "));
+                ListEntry {
+                    label: host.name.clone(),
+                    sub: sub.clone(),
+                    value: sub,
+                    auto_enter: true,
+                    argv: None,
+                    rdp_host: Some(host),
+                }
+            }));
+            entries
         }
         ListMode::Unicode => {
             let mut list = Vec::new();
@@ -341,6 +375,7 @@ pub(crate) fn list_entries_for(
                         value: glyph,
                         auto_enter: false,
                         argv: None,
+                        rdp_host: None,
                     });
                 }
             }
@@ -352,6 +387,7 @@ pub(crate) fn list_entries_for(
                     value: entry.glyph.to_string(),
                     auto_enter: false,
                     argv: None,
+                    rdp_host: None,
                 });
             }
             list
