@@ -26,8 +26,8 @@ use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{
-    ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason, SessionResult,
-    fast_path,
+    ActiveStage, ActiveStageBuilder, ActiveStageOutput, DrawingOrdersConfig,
+    GracefulDisconnectReason, SessionResult, fast_path,
 };
 use ironrdp_tls::extract_tls_server_public_key;
 use ironrdp_tokio::{
@@ -444,6 +444,8 @@ async fn active_session(
     let desktop_size = connection_result.desktop_size;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let activation_factory = connection_result.activation_factory;
+    let window_support_level = connection_result.window_support_level;
+    let drawing_orders_color_depth = connection_result.drawing_orders_color_depth;
 
     let mut active_stage = ActiveStageBuilder {
         static_channels: connection_result.static_channels,
@@ -456,6 +458,10 @@ async fn active_session(
         pointer_software_rendering: connection_result.pointer_software_rendering,
     }
     .build();
+    active_stage.set_window_support_level(window_support_level);
+    active_stage.set_drawing_orders(
+        drawing_orders_color_depth.map(|color_depth| DrawingOrdersConfig { color_depth }),
+    );
 
     let mut framebuffer =
         RdpFramebuffer::new(u32::from(desktop_size.width), u32::from(desktop_size.height));
@@ -483,7 +489,8 @@ async fn active_session(
         let outputs = tokio::select! {
             frame = reader.read_pdu() => {
                 let (action, payload) = frame.map_err(|err| ironrdp_session::custom_err!("read frame", err))?;
-                active_stage.process(&mut image, action, &payload)?
+                let received_at = reader.last_read_at();
+                active_stage.process(&mut image, action, &payload, received_at)?
             }
             input = input_rx.recv(), if !closing => {
                 match input {
@@ -599,12 +606,6 @@ async fn active_session(
                     let mut rects = framebuffer.apply_image(&image, Some(region));
                     damage.append(&mut rects);
                 }
-                ActiveStageOutput::PointerDefault
-                | ActiveStageOutput::PointerHidden
-                | ActiveStageOutput::PointerPosition { .. }
-                | ActiveStageOutput::PointerBitmap(_)
-                | ActiveStageOutput::MultitransportRequest(_)
-                | ActiveStageOutput::AutoDetect(_) => {}
                 ActiveStageOutput::DeactivateAll => {
                     let mut connection_activation = activation_factory.create();
                     let mut buf = WriteBuf::new();
@@ -631,6 +632,9 @@ async fn active_session(
                             share_id,
                             enable_server_pointer,
                             pointer_software_rendering,
+                            window_support_level,
+                            drawing_orders_color_depth,
+                            ..
                         } = connection_activation.connection_activation_state()
                         {
                             image = DecodedImage::new(
@@ -661,12 +665,16 @@ async fn active_session(
                                     share_id,
                                     enable_server_pointer,
                                     pointer_software_rendering,
-                                    bulk_decompressor: None,
                                 }
                                 .build(),
                             );
                             active_stage.set_share_id(share_id);
                             active_stage.set_enable_server_pointer(enable_server_pointer);
+                            active_stage.set_window_support_level(window_support_level);
+                            active_stage.set_drawing_orders(
+                                drawing_orders_color_depth
+                                    .map(|color_depth| DrawingOrdersConfig { color_depth }),
+                            );
                             break 'activation_seq;
                         }
                     }
@@ -674,6 +682,7 @@ async fn active_session(
                 ActiveStageOutput::Terminate(disconnect_reason) => {
                     break 'outer disconnect_reason;
                 }
+                _ => {}
             }
         }
         if !damage.is_empty() {

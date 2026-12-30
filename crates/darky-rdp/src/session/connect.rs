@@ -1,5 +1,6 @@
 use super::*;
 
+#[allow(deprecated, reason = "Config still requires the legacy field alongside audio_playback_mode")]
 fn build_connector(
     config: &RdpSessionConfig,
     desktop: (u16, u16),
@@ -13,7 +14,8 @@ fn build_connector(
         domain: config.credentials.domain().map(str::to_string),
         enable_tls: true,
         enable_credssp: true,
-        keyboard_type: KeyboardType::IbmEnhanced,
+        enable_standard_rdp_security: false,
+        keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_layout: 0,
         keyboard_functional_keys_count: 12,
@@ -24,10 +26,17 @@ fn build_connector(
             height: desktop.1,
         },
         desktop_scale_factor: 0,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_layout: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
         bitmap: Some(BitmapConfig {
             color_depth: 32,
             lossy_compression: true,
             codecs,
+            drawing_orders: false,
         }),
         client_build: 0,
         client_name: "darky".to_string(),
@@ -38,14 +47,23 @@ fn build_connector(
         enable_server_pointer: true,
         autologon: false,
         enable_audio_playback: false,
+        enable_audio_capture: false,
+        redirect_multiple_audio_devices: false,
+        audio_playback_mode: Some(ironrdp_connector::AudioPlaybackMode::Disabled),
         request_data: None,
         pointer_software_rendering: false,
         multitransport_flags: None,
         compression_type: Some(CompressionType::K64),
         performance_flags: PerformanceFlags::default(),
         timezone_info: TimezoneInfo::default(),
+        dynamic_time_zone: None,
         alternate_shell: String::new(),
         work_dir: String::new(),
+        remote_application_mode: false,
+        rail_support_level: ironrdp_pdu::rdp::capability_sets::RailSupportLevel::empty(),
+        connection_type: ironrdp_pdu::gcc::ConnectionType::Lan,
+        support_dyn_vc_gfx_protocol: false,
+        rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
     };
 
     let drdynvc = DrdynvcClient::new()
@@ -160,7 +178,7 @@ async fn connect_and_finalize(
         .to_vec();
 
     let mut network_client = DarkyNetworkClient::new();
-    let connection_result = tokio::time::timeout(
+    let connection_outcome = tokio::time::timeout(
         CONNECT_TIMEOUT,
         connect_finalize(
             upgraded,
@@ -175,6 +193,9 @@ async fn connect_and_finalize(
     .await
     .map_err(|_| ConnectError("RDP finalization timed out".to_string()))?
     .map_err(|err| connect_err("RDP finalization", err))?;
+    let connection_result = connection_outcome
+        .into_connected()
+        .map_err(|err| connect_err("RDP finalization", err))?;
 
     Ok((connection_result, upgraded_framed))
 }
