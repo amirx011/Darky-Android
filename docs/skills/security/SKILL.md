@@ -90,8 +90,8 @@ rootfs staging, supply chain, release workflows or unsafe code.
   `session.json`. `CLIPRDR` is opt-in, text-only and foreground-gated. The
   custom `NetworkClient` rejects HTTP/HTTPS KDC proxies. `SshHost`/`RdpHost`
   parsing honors `--` option termination and validates `-L` forward specs.
-  The two documented transitive IronRDP ignores in `deny.toml` carry a review
-  expiry of `2027-06-30`.
+  IronRDP/sspi/picky are kept current enough to stay on patched `rsa` and
+  `curve25519-dalek` releases without advisory ignores in `deny.toml`.
 
 ## Unsafe code policy
 
@@ -119,12 +119,12 @@ rootfs staging, supply chain, release workflows or unsafe code.
   through Dependabot or deliberate lockfile changes.
 - `cargo deny check` enforces advisories, bans, licenses and sources; document
   exceptions in `deny.toml` with rationale and expiry/review date.
-- `cargo audit` runs on push/PR and weekly. It mirrors the two documented,
-  time-boxed transitive ignores from `deny.toml` (`RUSTSEC-2023-0071`,
-  `RUSTSEC-2026-0620`); remove the workflow `--ignore` flags when picky/IronRDP
-  update `rsa`/`curve25519-dalek`. `cargo-vet` (`supply-chain/config.toml`)
-  requires an audit or reviewed exemption for every new/changed crate version;
-  ratchet exemptions down over time.
+- `cargo audit` runs on push/PR and weekly without advisory ignores. The
+  IronRDP/sspi/picky upgrade resolved the former `RUSTSEC-2023-0071` (`rsa`
+  0.10.0) and `RUSTSEC-2026-0620` (`curve25519-dalek` 5.1.1) ignores.
+  `cargo-vet` (`supply-chain/config.toml`) requires an audit or reviewed
+  exemption for every new/changed crate version; ratchet exemptions down over
+  time.
 - `vendor/glyphon` patches `src/shader.wgsl` only to drop `@invariant` for
   naga/GLES compatibility; update steps are in `vendor/glyphon/PATCH.md`.
 - Third-party GitHub Actions are pinned to full commit SHAs; Dependabot opens
