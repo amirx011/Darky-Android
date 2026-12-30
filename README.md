@@ -40,18 +40,27 @@
 - `darky install-pack gui`: XWayland, xauth, XKB data and Mesa GL/Vulkan
   drivers for running Linux GUI apps on the embedded local display.
 
-### Embedded local display
+### Wayland / XWayland embedded local display
 - Pure-Rust in-process Wayland compositor (no external Weston/Android display
-  server) with a GPU display surface, lazy XWayland `:0`, and guest
-  `WAYLAND_DISPLAY=wayland-0` / `DISPLAY=:0` environment wiring.
+  server) with a GPU display surface, `xdg-shell`, `wl_shm`, pointer/keyboard/
+  touch, text-input, clipboard policy, and a lazy **XWayland** bridge on `:0`.
+- Guest environment wiring: while the compositor runs, new guest shells receive
+  `XDG_RUNTIME_DIR=/run/darky` and `WAYLAND_DISPLAY=wayland-0`; after
+  `darky xwayland start`, new shells also receive `DISPLAY=:0` and
+  `XAUTHORITY=/run/darky/Xauthority` (existing shells keep their old env).
 - Display tabs render the compositor surface with direct touch or trackpad
   input, pinch zoom/pan, physical keyboard/evdev + IME, and a collapsible
   floating mobile bar (Touch/Trackpad, Keyboard, Keybar, Right-Click, Reset
-  zoom, Close). Start/stop the compositor manually from Settings → Terminal or
-  enable auto-start at launch. The embedded Wayland/SHM/input/IME and rootful
-  Xwayland path are verified on device (e.g. `glxgears` renders in a display
-  tab); XWayland/GUI apps require `darky install-pack gui` (guest network
-  access for apt packages).
+  zoom, Close).
+- Start/stop the compositor manually from Settings → Terminal,
+  `darky display start|stop|status`, or enable auto-start at launch (auto-start
+  starts the Wayland compositor, not XWayland). Closing the last display tab or
+  exiting Android stops XWayland and the compositor and clears the runtime
+  sockets.
+- XWayland rootful `:0` requires the GUI pack: `darky install-pack gui` installs
+  XWayland, `xauth`, XKB data and Mesa GL/Vulkan drivers (guest network access
+  for apt packages). The embedded Wayland/SHM/input/IME and rootful XWayland
+  path are verified on device (e.g. `glxgears` renders in a display tab).
 
 ### Native terminal
 - Rust + `wgpu` (Vulkan/GLES fallback) + `glyphon`; bundled JetBrains Mono and
@@ -80,6 +89,20 @@ Android 8.0+ (API 26+). Sideloads may show Play Protect's prompt;
 4. Android file managers browse `/root` via the **Darky** storage provider;
    Share saves to `/root/Downloads`.
 
+### Linux GUI apps (Wayland / XWayland)
+1. Install the GUI dependencies once: `darky install-pack gui` (XWayland,
+   `xauth`, XKB data and Mesa GL/Vulkan drivers).
+2. Open a display pane from the command palette (**New local display**) or run
+   `darky display start`; open a new guest shell so it inherits
+   `XDG_RUNTIME_DIR=/run/darky` and `WAYLAND_DISPLAY=wayland-0`.
+3. For X11 apps, run `darky xwayland start` (starts the compositor if needed)
+   and open a new guest shell to get `DISPLAY=:0` and
+   `XAUTHORITY=/run/darky/Xauthority`. Then launch a Wayland or X11 app such as
+   `glxgears` and interact with it in the display pane.
+4. Check state with `darky display status`; stop with `darky xwayland stop` or
+   `darky display stop` (stops both). These helper commands require the app in
+   the foreground.
+
 ### Coding agents inside the guest
 - Run long-lived agents in `tmux` (`tmux new -A -s agent`) or on a remote
   host over `mosh`/`ssh` so a disconnected tab or network handoff does not kill
@@ -103,7 +126,7 @@ Guest `darky <cmd>` calls Android; each has a `darky-<cmd>` symlink
 | Notifications/UI | `notification <title> [body]`, `notification-cancel`, `toast`, `open-url` |
 | Storage/System | `setup-storage`, `wake-lock`, `wake-unlock`, `battery-status`, `network-info` |
 | Packages/Remote | `install-pack dev`, `install-pack agents`, `install-pack gui`, `rc-intent-enable`, `rc-intent-disable` |
-| Display | `display start`, `display stop`, `display status`, `xwayland start`, `xwayland stop` |
+| Display | `display start`, `display stop`, `display status`, `xwayland start`, `xwayland stop` (aliases `darky-display`, `darky-xwayland`; foreground-gated) |
 
 ## Controls
 
@@ -132,8 +155,11 @@ Guest `darky <cmd>` calls Android; each has a `darky-<cmd>` symlink
 - **Keyboard/IME:** hardware keys map to Linux evdev codes; soft-keyboard
   commit/preedit/deletion routes to Wayland text-input when the display pane is
   focused and no overlay is open.
-- **Settings → Terminal → Local display:** toggle auto-start at launch and
-  start/stop the compositor; the status line reports running/stopped.
+- **Settings → Terminal → Local display:** toggle auto-start at launch
+  (Wayland compositor only) and start/stop the compositor; the status line
+  reports running/stopped. Use `darky xwayland start|stop` for X11 apps, and
+  `darky display status` to inspect the socket, output size, client count and
+  XWayland state.
 
 ### Settings
 - **Appearance:** Light/Dark/System; six color families (12 palettes); reset.
@@ -216,7 +242,7 @@ newest `packaging/out` APK. Signing/CI:
   `$DARKY_ANDROID_CACHE` cache; `android-rootfs.py --offline` avoids network.
 
 ```text
-crates/     darky-app, darky-core, darky-display, darky-term, darky-render
+crates/     darky-app, darky-core, darky-display, darky-term, darky-render, darky-rdp
 assets/     fonts, icons, terminfo, presets
 packaging/  android, helper, runtime, fdroid, packs
 scripts/    build/install, android-rootfs.py
@@ -225,7 +251,8 @@ scripts/    build/install, android-rootfs.py
 
 ## Architecture
 Thin Java `NativeActivity` (15 classes, `javac`/`d8`) hosts Rust `libdarky_app.so`.
-Internals (GPU/IME/proot, guest, DKY1): [`DESIGN.md`](DESIGN.md). Signing/CI/
+Internals (GPU/IME/proot, embedded Wayland/XWayland display, RDP, guest, DKY1):
+[`DESIGN.md`](DESIGN.md). Signing/CI/
 F-Droid/Play: [`packaging/RELEASE.md`](packaging/RELEASE.md).
 
 ## License & Third-Party Notices

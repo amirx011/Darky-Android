@@ -75,10 +75,14 @@ rootfs staging, supply chain, release workflows or unsafe code.
   directory (`0700`) and Wayland socket (`0600`), caps `wl_shm` mappings at
   128 MiB, rejects dimension/stride arithmetic overflow and checks `fstat`
   truncation both before and after mapping. `display` and `xwayland` helper
-  commands are foreground-gated; the generated Xauthority file is `0600`.
-  Background guest children always set host `PROOT_NO_SECCOMP=1`, while the
-  foreground interactive shell launch wrapper sets it only when its one-time
-  seccomp probe fails.
+  commands (and `darky-display`/`darky-xwayland` symlinks) are
+  foreground-gated; the generated MIT-MAGIC-COOKIE-1 Xauthority file is
+  `0600`. XWayland is started only on explicit `xwayland start` as rootful
+  `:0 -noreset -auth`, writes no cookies outside the runtime directory, and
+  clears only Darky-owned stale guest `/tmp/.X0-lock` and
+  `/tmp/.X11-unix/X0` on start/stop. Background guest children always set host
+  `PROOT_NO_SECCOMP=1`, while the foreground interactive shell launch wrapper
+  sets it only when its one-time seccomp probe fails.
 - **`darky-rdp` (Phase 4):** crate is `#![forbid(unsafe_code)]`. Host keys use
   mandatory TOFU SHA-256 verification before `connect_finalize` and are stored
   atomically in `known_rdp_hosts.json`. `RdpCredentials` and `SecretBuffer`

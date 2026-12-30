@@ -187,6 +187,15 @@ live session survives.
 Darky embeds its own in-process Wayland compositor rather than bundling an
 external compositor process or using Android's display server:
 
+- **Guest usage.** Install `darky install-pack gui` once for XWayland/xauth/XKB/
+  Mesa, open **New local display** (or run `darky display start`), then open a
+  display tab. Wayland clients use the inherited `WAYLAND_DISPLAY=wayland-0`;
+  X11 clients require `darky xwayland start` (which starts the compositor when
+  stopped) and a **new** guest shell to inherit `DISPLAY=:0` and
+  `XAUTHORITY=/run/darky/Xauthority`. `darky display status` reports socket,
+  output size, client count and XWayland state; `darky display stop` stops both
+  and `darky xwayland stop` stops only XWayland. All helper display commands
+  are foreground-gated; CLI auto-start launches only the Wayland compositor.
 - **`crates/darky-display`** is a pure-Rust Wayland server (unsafe confined to
   audited `shm.rs`/wake-pipe helpers with `// SAFETY:` comments; the other
   crates retain `#![forbid(unsafe_code)]`) providing wire encoding/decoding,
@@ -263,9 +272,10 @@ external compositor process or using Android's display server:
   working. While running, guest env gains
   `XDG_RUNTIME_DIR=/run/darky` and `WAYLAND_DISPLAY=wayland-0`; only while
   XWayland is alive does it also gain `DISPLAY=:0` and
-  `XAUTHORITY=/run/darky/Xauthority`. XWayland is spawned lazily on `:0` as
-  rootful (`:0 -noreset -auth /run/darky/Xauthority`; host uses its runtime
-  `Xauthority` path) because rootless Xwayland 24.1.6 created no
+  `XAUTHORITY=/run/darky/Xauthority`. XWayland is spawned on demand on `:0` by
+  `darky xwayland start` as rootful (`:0 -noreset -auth
+  /run/darky/Xauthority`; host uses its runtime `Xauthority` path) because
+  rootless Xwayland 24.1.6 created no
   `xdg_toplevel` surface for mapped X windows, while rootful creates one
   fullscreen `xdg_toplevel` that follows compositor output resizes and renders
   X clients across the whole display. Android spawns it as a background guest

@@ -86,12 +86,26 @@ After changes to IME/input behavior, verify:
 
 ## Phase 3 and Phase 4 verification checklists
 
-Phase 3 (`darky-display`) manual checks:
+Phase 3 (`darky-display` / Wayland + XWayland) manual checks:
 
 - Wayland and XWayland sockets are `0600`; the runtime directory is `0700`.
-- `darky display start|stop` and `darky xwayland start|stop` work only from the
-  foreground session and reject background guest callers.
-- Touch, trackpad pointer and right-click behave correctly, including the
+- `darky display start|stop|status` and `darky xwayland start|stop` work only
+  from the foreground session and reject background guest callers. The
+  `darky-display`/`darky-xwayland` aliases behave identically.
+- After `darky display start`, only **new** guest shells inherit
+  `XDG_RUNTIME_DIR=/run/darky` and `WAYLAND_DISPLAY=wayland-0`; after
+  `darky xwayland start` (which starts Wayland if stopped), new shells also
+  inherit `DISPLAY=:0` and `XAUTHORITY=/run/darky/Xauthority`.
+- `darky install-pack gui` supplies XWayland/xauth/XKB/Mesa; missing
+  `/usr/bin/Xwayland` reports the `darky install-pack gui` hint. XWayland runs
+  rootful on `:0` with `-noreset -auth`, and stop/restart cleans stale guest
+  `/tmp/.X0-lock` and `/tmp/.X11-unix/X0`.
+- `darky display status` reports running/stopped, socket, output size, client
+  count and XWayland state. Stop with `darky xwayland stop` (keeps Wayland) or
+  `darky display stop` (stops both); closing the last display tab or exiting
+  Android also stops both.
+- Run a Wayland probe and (with GUI pack) `glxgears` in a display tab;
+  touch, trackpad pointer and right-click behave correctly, including the
   display IME path.
 - Guest helper binaries still run with `PT_TLS >= 64`.
 
