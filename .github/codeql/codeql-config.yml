@@ -9,6 +9,7 @@ paths-ignore:
   - "legacy/**"
   - "tests/**"
   - "crates/**/tests/**"
+  - "crates/**/tests.rs"
   - "**/*_test.rs"
   - "**/*_tests.rs"
 
