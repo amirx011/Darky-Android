@@ -25,3 +25,45 @@
         assert!(tabs[0].flow_paused, "focused pane must remain paused");
         assert!(!tabs[1].flow_paused, "inactive pane must resume");
     }
+
+    #[test]
+    fn settings_section_toggle_flips_only_the_selected_section() {
+        let mut app = App::new_for_test();
+        app.ui.settings_sections_open = SettingsSection::DEFAULT_OPEN;
+        let mut expected = SettingsSection::DEFAULT_OPEN;
+        app.toggle_settings_section(SettingsSection::TerminalBehavior);
+        expected[SettingsSection::TerminalBehavior.index()] =
+            !expected[SettingsSection::TerminalBehavior.index()];
+        assert_eq!(app.ui.settings_sections_open, expected);
+
+        app.toggle_settings_section(SettingsSection::Typography);
+        expected[SettingsSection::Typography.index()] =
+            !expected[SettingsSection::Typography.index()];
+        assert_eq!(app.ui.settings_sections_open, expected);
+    }
+
+    #[test]
+    fn reset_restores_defaults_and_collapsed_sections() {
+        let mut app = App::new_for_test();
+        app.config.font_size = 22.0;
+        app.ui.settings_sections_open = [true; SettingsSection::COUNT];
+        app.ui.settings_scroll = 140.0;
+        app.ui.dropdown_scroll = 7;
+        app.ui.android_reset_confirm = true;
+        app.ui.android_restore_confirm = true;
+        app.ui.drag_slider = Some(SliderKind::FontSize);
+        app.ui.settings_notice = Some(("notice".to_string(), true));
+
+        app.reset_configuration_defaults();
+
+        let defaults = Config::defaults(&app.presets);
+        assert_eq!(app.config.font_size, defaults.font_size);
+        assert_eq!(app.ui.settings_sections_open, SettingsSection::DEFAULT_OPEN);
+        assert_eq!(app.ui.settings_scroll, 0.0);
+        assert_eq!(app.ui.dropdown_scroll, 0);
+        assert!(!app.ui.android_reset_confirm);
+        assert!(!app.ui.android_restore_confirm);
+        assert!(app.ui.drag_slider.is_none());
+        assert!(app.ui.settings_notice.is_none());
+        assert!(app.save_dirty);
+    }

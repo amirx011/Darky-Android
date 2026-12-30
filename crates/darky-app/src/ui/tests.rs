@@ -691,6 +691,110 @@
     }
 
     #[test]
+    fn android_storage_prompt_renders_blocking_modal_with_actions() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+        let layout = headless_layout(360.0, 720.0);
+        let mut ui = UiState {
+            android_storage_prompt: true,
+            ..Default::default()
+        };
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        let builder = FrameBuilder::new_headless(
+            &mut scene,
+            &mut measure,
+            layout,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &keybar,
+            &[],
+            0,
+            &[],
+            false,
+            empty_overlays(),
+        );
+        builder.build();
+
+        let msg = messages(Lang::En);
+        let normalize = |value: &str| {
+            value
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let overlay_text = normalize(
+            &scene
+                .overlay_texts
+                .iter()
+                .flat_map(|item| item.spans.iter().map(|span| span.text.as_str()))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        for expected in [
+            msg.android_storage_title,
+            msg.android_storage_line1,
+            msg.android_storage_line2,
+            msg.android_storage_grant,
+            msg.android_storage_continue,
+        ] {
+            assert!(
+                overlay_text.contains(&normalize(expected)),
+                "missing storage prompt text {expected:?} in {overlay_text:?}"
+            );
+        }
+        assert!(!scene_text(&scene.ui_texts, msg.android_storage_title));
+
+        let grant = ui
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, HitAction::AndroidStorageGrant))
+            .expect("grant action")
+            .rect;
+        let proceed = ui
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, HitAction::AndroidStorageContinue))
+            .expect("limited-mode action")
+            .rect;
+        assert!(grant.w > 0.0 && grant.h >= 34.0);
+        assert!(proceed.w > 0.0 && proceed.h >= 34.0);
+        let grant_hit = ui
+            .hit_at(grant.x + grant.w * 0.5, grant.y + grant.h * 0.5)
+            .expect("grant hit");
+        assert!(matches!(grant_hit.action, HitAction::AndroidStorageGrant));
+        let proceed_hit = ui
+            .hit_at(proceed.x + proceed.w * 0.5, proceed.y + proceed.h * 0.5)
+            .expect("continue hit");
+        assert!(matches!(proceed_hit.action, HitAction::AndroidStorageContinue));
+        let corner = ui.hit_at(4.0, 4.0).expect("blocking backdrop");
+        assert!(
+            matches!(corner.action, HitAction::Noop),
+            "storage prompt backdrop must absorb clicks outside its buttons: {:?}",
+            corner.action
+        );
+    }
+
+    #[test]
+    fn android_storage_limited_mode_surfaces_status_text() {
+        let msg = messages(Lang::En);
+        let mut ui = UiState::default();
+        assert_eq!(ui.android_storage_status(msg), None);
+        ui.android_storage_limited = true;
+        assert_eq!(
+            ui.android_storage_status(msg),
+            Some(msg.android_storage_limited_status)
+        );
+    }
+
+    #[test]
     fn ime_preedit_routes_to_search_overlay_not_terminal() {
         let presets = crate::presets();
         let config = Config::defaults(&presets);

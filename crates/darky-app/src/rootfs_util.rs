@@ -428,13 +428,15 @@ mod tests {
         let storage = temp_root("aliases-storage");
         fs::create_dir_all(storage.join("Download")).unwrap();
         fs::create_dir_all(storage.join("DCIM")).unwrap();
+        fs::create_dir_all(storage.join("Pictures")).unwrap();
         // Missing real directories are not aliased.
         assert!(!storage.join("Music").exists());
 
-        // Existing guest directory and file must survive untouched.
+        // Existing guest directory, file, and custom symlink must survive untouched.
         fs::create_dir_all(rootfs.join("Music")).unwrap();
         fs::write(rootfs.join("Music/keep.txt"), b"user").unwrap();
         fs::write(rootfs.join("Download"), b"custom path").unwrap();
+        std::os::unix::fs::symlink("/custom/pictures", rootfs.join("Pictures")).unwrap();
 
         ensure_root_storage_aliases(&rootfs, &storage).unwrap();
         assert_eq!(
@@ -446,6 +448,10 @@ mod tests {
         assert!(rootfs.join("Music").is_dir());
         assert_eq!(fs::read(rootfs.join("Music/keep.txt")).unwrap(), b"user");
         assert_eq!(fs::read(rootfs.join("Download")).unwrap(), b"custom path");
+        assert_eq!(
+            fs::read_link(rootfs.join("Pictures")).unwrap(),
+            PathBuf::from("/custom/pictures")
+        );
 
         // Idempotent: a second run keeps the existing links.
         ensure_root_storage_aliases(&rootfs, &storage).unwrap();
@@ -453,6 +459,8 @@ mod tests {
             fs::read_link(rootfs.join("DCIM")).unwrap(),
             PathBuf::from("/sdcard/DCIM")
         );
+        // A missing rootfs is a harmless no-op.
+        assert!(ensure_root_storage_aliases(&rootfs.join("missing"), &storage).is_ok());
         let _ = fs::remove_dir_all(&rootfs);
         let _ = fs::remove_dir_all(&storage);
     }

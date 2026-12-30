@@ -127,7 +127,8 @@ jobs:
         run: |
           set -euo pipefail
           sdk="${ANDROID_HOME:-$HOME/Android/Sdk}"
-          ndk="${ANDROID_NDK_HOME:-$(find "$sdk/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)}"
+          ndk="$sdk/ndk/28.2.13676358"
+          test -d "$ndk"
           toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
           for target in aarch64-linux-android x86_64-linux-android; do
             arch="${target%%-*}"
@@ -197,6 +198,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build
+          # setup-android may leave ANDROID_NDK_HOME pointing at a runner's
+          # bundled older NDK, whose static helper has PT_TLS alignment 8.
+          export ANDROID_NDK_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/28.2.13676358"
+          test -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang"
           bash scripts/build-android.sh \
             --target x86_64-linux-android \
             --out build/darky-x86_64-debug.apk

@@ -384,6 +384,60 @@ class AndroidRootfsTests(unittest.TestCase):
         self.assertIn("if (size == -ENOENT)", c_section)
         self.assertIn("AT_REMOVEDIR", c_section)
 
+    def test_proot_link2symlink_patch_stages_symlinks_and_rolls_back(self) -> None:
+        patch = (
+            ROOT
+            / "packaging/android-runtime/patches/proot-android-seccomp.patch"
+        ).read_text(encoding="utf-8")
+        c_section = patch.split("+++ b/src/extension/link2symlink/link2symlink.c", 1)[1]
+        # Reconstruct the post-patch C text from context and added lines so
+        # removed pre-patch calls cannot satisfy the ordering assertions.
+        result_lines = []
+        for line in c_section.splitlines():
+            if line.startswith(("+++", "---", "@@")):
+                continue
+            if line.startswith("-"):
+                continue
+            if line.startswith(("+", " ")):
+                result_lines.append(line[1:])
+        c_section = "\n".join(result_lines)
+
+        # First link(): create the intermediate symlink before moving the
+        # original file, and undo both steps if a later step fails.
+        stage = c_section.index("status = symlink(final, intermediate);")
+        move = c_section.index("status = rename(original, final);")
+        self.assertLess(stage, move, "symlink must be staged before rename(original)")
+        move_failure = c_section.index(
+            "unlink(intermediate);",
+            move,
+        )
+        relink = c_section.index("status = symlink(intermediate, original);", move)
+        self.assertLess(move_failure, relink)
+        relink_failure = c_section.index("if (rename(final, original) == 0)", relink)
+        self.assertIn("unlink(intermediate);", c_section[relink_failure:relink_failure + 160])
+        self.assertIn("return -saved_errno;", c_section[move:relink])
+
+        # decrement_link_count(): stage the replacement symlink before
+        # renaming the data file, and restore/clean up on each failure.
+        decrement_start = c_section.index("link_count--;")
+        stage = c_section.index(
+            "status = symlink(new_final, new_intermediate);", decrement_start
+        )
+        move = c_section.index("status = rename(final, new_final);", stage)
+        replace = c_section.index(
+            "status = rename(new_intermediate, intermediate);", move
+        )
+        self.assertLess(stage, move)
+        self.assertLess(move, replace)
+        move_block = c_section[move:replace]
+        self.assertIn("unlink(new_intermediate);", move_block)
+        self.assertIn("if (saved_errno == ENOENT)", move_block)
+        self.assertIn("return 0;", move_block[move_block.index("if (saved_errno == ENOENT)"):])
+        replace_block = c_section[replace:replace + 260]
+        self.assertIn("unlink(new_intermediate);", replace_block)
+        self.assertIn("rename(new_final, final);", replace_block)
+        self.assertIn("return -saved_errno;", replace_block)
+
 
 if __name__ == "__main__":
     unittest.main()

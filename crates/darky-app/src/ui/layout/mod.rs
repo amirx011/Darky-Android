@@ -393,6 +393,22 @@ pub struct UiState {
     pub toast: Option<(String, bool)>,
 }
 
+#[cfg(any(target_os = "android", test))]
+impl UiState {
+    /// Status text shown in Android settings when shared storage is in
+    /// limited mode. Kept platform-independent so host tests can assert it.
+    pub(crate) fn android_storage_status(
+        &self,
+        msg: &crate::i18n::Msg,
+    ) -> Option<&'static str> {
+        if self.android_storage_limited {
+            Some(msg.android_storage_limited_status)
+        } else {
+            None
+        }
+    }
+}
+
 pub(crate) const PENDING_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
 #[derive(Clone, Debug)]

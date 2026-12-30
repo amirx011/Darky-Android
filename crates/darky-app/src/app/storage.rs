@@ -100,3 +100,38 @@ impl App {
         self.request_redraw();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decline_storage_dismisses_prompt_and_enters_limited_mode() {
+        let mut app = App::new_for_test();
+        assert!(!app.storage_prompt_blocking());
+
+        app.ui.android_storage_prompt = true;
+        assert!(app.storage_prompt_blocking());
+
+        // Opening settings keeps the prompt pending until the resume callback.
+        app.request_android_storage_grant();
+        assert!(app.ui.android_storage_prompt);
+
+        app.decline_android_storage();
+        assert!(!app.ui.android_storage_prompt);
+        assert!(app.ui.android_storage_checked);
+        assert!(app.ui.android_storage_limited);
+        assert!(!app.storage_prompt_blocking());
+        let msg = messages(app.lang);
+        assert_eq!(
+            app.ui.toast.as_ref(),
+            Some(&(msg.android_storage_limited_notice.to_string(), true))
+        );
+
+        // Declining again is a no-op and does not replay the toast.
+        app.ui.toast = None;
+        app.decline_android_storage();
+        assert!(app.ui.toast.is_none());
+        assert!(app.ui.android_storage_limited);
+    }
+}

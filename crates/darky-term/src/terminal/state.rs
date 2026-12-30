@@ -621,3 +621,51 @@ impl Terminal {
         self.dirty_rows.fill(true);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_text(term: &Terminal, row: usize) -> String {
+        term.screen_lines()[row]
+            .cells
+            .iter()
+            .map(|cell| cell.ch)
+            .collect()
+    }
+
+    #[test]
+    fn cursor_wrap_pending_defers_wrap_until_next_glyph() {
+        let mut term = Terminal::new(4, 3, 10);
+        term.feed(b"abcd");
+        assert_eq!(term.cursor_position(), (3, 0));
+        assert!(term.cursor_wrap_pending());
+        assert!(!term.screen_lines()[0].wrapped);
+        assert_eq!(row_text(&term, 0), "abcd");
+
+        term.feed(b"e");
+        assert_eq!(term.cursor_position(), (1, 1));
+        assert!(!term.cursor_wrap_pending());
+        assert!(term.screen_lines()[0].wrapped);
+        assert_eq!(row_text(&term, 0), "abcd");
+        assert_eq!(row_text(&term, 1), "e   ");
+    }
+
+    #[test]
+    fn cursor_wrap_pending_clears_on_cursor_move_and_with_autowrap_off() {
+        let mut moved = Terminal::new(4, 3, 10);
+        moved.feed(b"abcd");
+        assert!(moved.cursor_wrap_pending());
+        moved.feed(b"\x1b[D");
+        assert_eq!(moved.cursor_position(), (2, 0));
+        assert!(!moved.cursor_wrap_pending());
+
+        let mut nowrap = Terminal::new(4, 3, 10);
+        nowrap.feed(b"\x1b[?7labcd");
+        assert_eq!(nowrap.cursor_position(), (3, 0));
+        assert!(!nowrap.cursor_wrap_pending());
+        nowrap.feed(b"e");
+        assert_eq!(nowrap.cursor_position(), (3, 0));
+        assert_eq!(row_text(&nowrap, 0), "abce");
+    }
+}

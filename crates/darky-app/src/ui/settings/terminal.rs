@@ -550,9 +550,9 @@ impl<'a> FrameBuilder<'a> {
             let btn_h = 34.0 * s;
             let btn_gap = 6.0 * s;
             let card_w = (inner_w - 24.0 * s).max(10.0);
-            let status_h = if self.ui.android_storage_limited {
-                self.settings_hint_height(msg.android_storage_limited_status, small_size, card_w)
-                    + 8.0 * s
+            let storage_status = self.ui.android_storage_status(msg);
+            let status_h = if let Some(status) = storage_status {
+                self.settings_hint_height(status, small_size, card_w) + 8.0 * s
             } else {
                 0.0
             };
@@ -579,13 +579,13 @@ impl<'a> FrameBuilder<'a> {
             if expanded {
                 let tx = if rtl { card.x + card.w } else { card.x };
                 let mut cy = body_y;
-                if self.ui.android_storage_limited {
+                if let Some(status) = storage_status {
                     cy += self.draw_settings_hint(
                         tx,
                         cy,
                         card.w,
                         rtl,
-                        msg.android_storage_limited_status,
+                        status,
                         small_size,
                         clip,
                     );

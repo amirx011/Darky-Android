@@ -311,6 +311,29 @@ impl App {
         self.schedule_save();
     }
 
+    pub(crate) fn toggle_settings_section(&mut self, section: SettingsSection) {
+        let open = &mut self.ui.settings_sections_open[section.index()];
+        *open = !*open;
+        self.request_redraw();
+    }
+
+    pub(crate) fn reset_configuration_defaults(&mut self) {
+        self.config = Config::defaults(&self.presets);
+        darky_core::pty::set_android_guest_shell(None);
+        self.ui.theme_menu_open = false;
+        self.ui.starship_menu_open = false;
+        self.ui.settings_sections_open = SettingsSection::DEFAULT_OPEN;
+        self.ui.settings_notice = None;
+        self.ui.shell_notice = None;
+        self.ui.android_reset_confirm = false;
+        self.ui.android_restore_confirm = false;
+        self.ui.drag_slider = None;
+        self.ui.settings_scroll = 0.0;
+        self.ui.dropdown_scroll = 0;
+        self.apply_config();
+        self.schedule_save();
+    }
+
     pub(crate) fn handle_hit(
         &mut self,
         hit: HitBox,
@@ -671,9 +694,7 @@ impl App {
                 self.request_redraw();
             }
             HitAction::SettingsSectionToggle(section) => {
-                let open = &mut self.ui.settings_sections_open[section.index()];
-                *open = !*open;
-                self.request_redraw();
+                self.toggle_settings_section(section);
             }
             HitAction::WinMin => {
                 if let Some(window) = &self.window {
@@ -745,29 +766,15 @@ impl App {
                 self.request_redraw();
             }
             HitAction::Reset => {
-                let defaults = Config::defaults(&self.presets);
-                self.config = defaults;
-                darky_core::pty::set_android_guest_shell(None);
                 if let Err(err) = app_config::remove_session() {
                     eprintln!("darky: could not clear session: {err}");
                 }
+                self.reset_configuration_defaults();
                 // Reset also restores the active Starship palette on disk.
                 let _ = integrations::apply_starship_palette(
                     &integrations::starship_config_path(),
                     &self.config.starship_theme,
                 );
-                self.ui.theme_menu_open = false;
-                self.ui.starship_menu_open = false;
-                self.ui.settings_sections_open = SettingsSection::DEFAULT_OPEN;
-                self.ui.settings_notice = None;
-                self.ui.shell_notice = None;
-                self.ui.android_reset_confirm = false;
-                self.ui.android_restore_confirm = false;
-                self.ui.drag_slider = None;
-                self.ui.settings_scroll = 0.0;
-                self.ui.dropdown_scroll = 0;
-                self.apply_config();
-                self.schedule_save();
                 self.request_redraw();
             }
             HitAction::CopySelection => self.copy_selection(),

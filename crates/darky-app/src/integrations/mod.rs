@@ -8,7 +8,7 @@ use darky_core::config as app_config;
 use darky_render::theme::STARSHIP_THEMES;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -154,6 +154,14 @@ fn set_starship_palette_line(text: &str, palette: &str) -> String {
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    write_atomic_with_mode(path, content, None)
+}
+
+fn write_private_atomic(path: &Path, content: &str) -> Result<(), String> {
+    write_atomic_with_mode(path, content, Some(0o600))
+}
+
+fn write_atomic_with_mode(path: &Path, content: &str, mode: Option<u32>) -> Result<(), String> {
     // Follow dotfile symlinks so Stow/chezmoi/Nix-managed files keep their
     // symlink instead of being replaced by a regular file.
     let resolved;
@@ -173,8 +181,18 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
         .unwrap_or("starship.toml");
     let tmp = path.with_file_name(format!("{name}.{}.darky-tmp", std::process::id()));
     {
-        let mut file = fs::File::create(&tmp)
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        if let Some(mode) = mode {
+            options.mode(mode);
+        }
+        let mut file = options
+            .open(&tmp)
             .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
+        if let Some(mode) = mode {
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
+                .map_err(|err| format!("could not secure {}: {err}", tmp.display()))?;
+        }
         file.write_all(content.as_bytes())
             .and_then(|_| file.sync_all())
             .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
@@ -678,7 +696,7 @@ pub(crate) fn seed_fastfetch_config_at(path: &Path) -> Result<bool, String> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(format!("could not read {}: {err}", path.display())),
     }
-    write_atomic(path, FASTFETCH_CONFIG)?;
+    write_private_atomic(path, FASTFETCH_CONFIG)?;
     Ok(true)
 }
 
@@ -698,7 +716,7 @@ pub(crate) fn sync_fastfetch_config_at(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(format!("could not read {}: {err}", path.display())),
     }
-    write_atomic(path, &target)?;
+    write_private_atomic(path, &target)?;
     Ok(true)
 }
 
