@@ -300,6 +300,8 @@ fn helper_policy_denies_clipboard_reads_unless_on_and_foreground() {
         "dialog",
         "rc-intent-enable",
         "rc-intent-disable",
+        "display",
+        "xwayland",
     ] {
         assert!(
             crate::helper_proto::helper_requires_foreground(command),
@@ -523,4 +525,259 @@ fn zmodem_failed_bridge_sends_cancel_and_suppresses_headers() {
     );
     let _ = app.pty.close(pty_id);
     let _ = fs::remove_dir_all(&sandbox);
+}
+
+#[test]
+fn url_allowlists_accept_oauth_handoff_urls_and_keep_local_schemes_rejected() {
+    let oauth = "https://accounts.example.com/oauth/authorize?client_id=cli-agent&redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2Fcallback&response_type=code&scope=openid%20profile%20email%20offline_access&state=0123456789abcdef0123456789abcdef&code_challenge=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_&code_challenge_method=S256&prompt=select_account";
+    for url in [
+        oauth,
+        "http://127.0.0.1:53682/callback?code=abc123&state=xyz",
+        "http://localhost:1455/auth/callback?code=abc123",
+        "http://[::1]:53682/callback?code=abc123",
+    ] {
+        assert!(url_allowed(url), "url_allowed rejected OAuth URL {url:?}");
+        assert!(
+            terminal_url_allowed(url),
+            "terminal_url_allowed rejected OAuth URL {url:?}"
+        );
+    }
+    for url in [
+        "file:///etc/passwd",
+        "javascript:alert(document.cookie)",
+        "intent:#Intent;action=android.intent.action.VIEW;end",
+        "content://dev.darky.darky.documents/document/root%2F.ssh%2Fid_ed25519",
+    ] {
+        assert!(!url_allowed(url), "url_allowed accepted dangerous URL {url:?}");
+        assert!(
+            !terminal_url_allowed(url),
+            "terminal_url_allowed accepted dangerous URL {url:?}"
+        );
+    }
+}
+
+#[test]
+fn ssh_host_argv_keeps_option_termination_and_rejects_unsafe_specs() {
+    use darky_core::snippets::SshHost;
+
+    let host = SshHost {
+        name: "agent".into(),
+        hostname: Some("agent.example.com".into()),
+        user: Some("ops".into()),
+        port: Some(2222),
+        identity_file: Some("~/.ssh/agent".into()),
+        use_mosh: true,
+        local_forwards: vec![
+            "8080:127.0.0.1:80".into(),
+            "-oProxyCommand=evil".into(),
+        ],
+        dynamic_port: Some(1080),
+        remote_command: Some("tmux new-session -A -s darky".into()),
+        ..SshHost::default()
+    };
+    assert!(host.validate().is_err(), "unsafe forward must fail validation");
+    let argv = host.argv();
+    assert_eq!(argv[0], "mosh");
+    assert!(argv[1].starts_with("--ssh=ssh -p 2222 -i ~/.ssh/agent -L 8080:127.0.0.1:80 -D 1080"));
+    assert_eq!(&argv[2..5], &["--", "ops@agent.example.com", "--"]);
+    assert_eq!(argv[5], "tmux new-session -A -s darky");
+    assert!(!argv.iter().any(|arg| arg.contains("ProxyCommand")));
+
+    let safe_host = SshHost {
+        name: "prod".into(),
+        hostname: Some("prod.example.com".into()),
+        user: Some("deploy".into()),
+        port: Some(2222),
+        identity_file: Some("~/.ssh/prod".into()),
+        local_forwards: vec!["8443:localhost:443".into()],
+        dynamic_port: Some(1080),
+        remote_command: Some("tmux new-session -A -s darky".into()),
+        ..SshHost::default()
+    };
+    safe_host.validate().expect("safe host");
+    assert_eq!(
+        safe_host.argv(),
+        vec![
+            "ssh",
+            "-p",
+            "2222",
+            "-i",
+            "~/.ssh/prod",
+            "-L",
+            "8443:localhost:443",
+            "-D",
+            "1080",
+            "-t",
+            "--",
+            "deploy@prod.example.com",
+            "tmux new-session -A -s darky",
+        ]
+    );
+
+    for bad in [
+        "fd00::1:8080:host:80",
+        "-D 1080",
+        "8080:host:0",
+        "8080:host:99999",
+        "bad:host:80",
+        "8080:host:80\u{0}",
+        "8080:host:80\n",
+    ] {
+        let dirty = SshHost {
+            name: "prod".into(),
+            local_forwards: vec![bad.into()],
+            ..SshHost::default()
+        };
+        assert!(dirty.validate().is_err(), "accepted forward {bad:?}");
+        assert!(!dirty.argv().contains(&bad.to_string()));
+    }
+    for bad in [
+        SshHost {
+            name: "prod".into(),
+            dynamic_port: Some(0),
+            ..SshHost::default()
+        },
+        SshHost {
+            name: "prod".into(),
+            remote_command: Some("tmux\nrm -rf /".into()),
+            ..SshHost::default()
+        },
+        SshHost {
+            name: "prod".into(),
+            hostname: Some("-oProxyCommand=evil".into()),
+            ..SshHost::default()
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+}
+
+#[test]
+fn rdp_cli_and_tunnel_reject_unsafe_targets() {
+    use darky_core::snippets::{RdpHost, SshHost};
+
+    let jump = SshHost {
+        name: "jump".into(),
+        hostname: Some("jump.example.com".into()),
+        user: Some("ops".into()),
+        port: Some(2222),
+        ..SshHost::default()
+    };
+    let host = RdpHost {
+        name: "desk".into(),
+        hostname: Some("10.0.0.20".into()),
+        ssh_host: Some("jump".into()),
+        ssh_remote_host: Some("rdp.internal".into()),
+        ..RdpHost::default()
+    };
+    host.validate().expect("valid RDP host");
+    assert_eq!(
+        host.connect_endpoint(),
+        ("127.0.0.1".to_string(), 3389)
+    );
+    let (port, argv) =
+        crate::app::rdp::plan_rdp_tunnel(&host, std::slice::from_ref(&jump), Some(41000))
+            .expect("tunnel plan")
+            .expect("some tunnel");
+    assert_eq!(port, 41000);
+    assert!(argv
+        .iter()
+        .any(|arg| arg == "127.0.0.1:41000:rdp.internal:3389"));
+    assert!(argv.iter().any(|arg| arg == "--"));
+    assert!(crate::app::rdp::plan_rdp_tunnel(
+        &RdpHost {
+            ssh_remote_host: Some("-oProxyCommand=evil".into()),
+            ..host.clone()
+        },
+        std::slice::from_ref(&jump),
+        Some(41000)
+    )
+    .is_err());
+    assert!(crate::app::rdp::plan_rdp_tunnel(&host, &[], Some(41000)).is_err());
+
+    for bad in [
+        RdpHost {
+            ssh_local_port: Some(0),
+            ..host.clone()
+        },
+        RdpHost {
+            hostname: Some("-oProxyCommand=evil".into()),
+            ..host.clone()
+        },
+        RdpHost {
+            width: Some(0),
+            ..host.clone()
+        },
+        RdpHost {
+            height: Some(9000),
+            ..host.clone()
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+    assert!(crate::app::rdp::allocate_ephemeral_local_port().unwrap() > 0);
+
+    let dir = temp_dir("rdp-cli");
+    let snippets_file = dir.join("snippets.json");
+    let outcome = crate::cli::dispatch_cli(
+        &[
+            "rdp".to_string(),
+            "add".to_string(),
+            "evil".to_string(),
+            "--ssh-remote-host".to_string(),
+            "-oProxyCommand=evil".to_string(),
+        ],
+        &snippets_file,
+        None,
+    )
+    .unwrap();
+    assert_ne!(outcome.code, 0);
+    assert!(!snippets_file.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agents_and_dev_packs_parse_for_guest_install() {
+    let dev = crate::helper_proto::pack_packages("dev").unwrap();
+    assert!(dev.contains(&"mosh"));
+    assert!(dev.contains(&"tmux"));
+    let agents = crate::helper_proto::pack_packages("agents").unwrap();
+    for package in [
+        "nodejs",
+        "npm",
+        "python3",
+        "python3-venv",
+        "ripgrep",
+        "fd-find",
+        "jq",
+        "tmux",
+        "mosh",
+        "git",
+        "openssh-client",
+        "curl",
+        "ca-certificates",
+    ] {
+        assert!(
+            agents.contains(&package),
+            "agents pack missing {package}"
+        );
+    }
+    assert!(agents.iter().all(|line| !line.starts_with('#')));
+    let gui = crate::helper_proto::pack_packages("gui").unwrap();
+    for package in [
+        "xwayland",
+        "xauth",
+        "xkb-data",
+        "libxkbcommon0",
+        "mesa-utils",
+        "libgl1-mesa-dri",
+        "libvulkan1",
+        "mesa-vulkan-drivers",
+    ] {
+        assert!(gui.contains(&package), "gui pack missing {package}");
+    }
+    assert!(gui.iter().all(|line| !line.starts_with('#')));
+    assert!(crate::helper_proto::pack_packages("agents ").is_some());
+    assert!(crate::helper_proto::pack_packages("gui ").is_some());
+    assert!(crate::helper_proto::pack_packages("missing").is_none());
 }

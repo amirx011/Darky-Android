@@ -25,9 +25,33 @@
 
 ### Debian 13 without root
 - Debian 13 (trixie) via `proot`: `apt`, `git`, `openssh-client`, `curl`,
-  `starship`, `lrzsz`, `/sdcard`, persistent rootfs, backup/restore.
-- `darky install-pack dev`: `rg`, `fd`, `bat`, `tmux`, `zsh`, `nano`, `less`,
-  `htop`, `jq`, `fastfetch`.
+  `mosh`, `starship`, `lrzsz`, `/sdcard`, persistent rootfs, backup/restore.
+- OAuth-ready browser handoff: the guest exports
+  `BROWSER=/usr/local/bin/darky-open-url`, which opens `http://`, `https://`
+  and `mailto:` URLs in Android while rejecting `file://`, `javascript:`,
+  `intent:` and `content://`.
+- SSH defaults in `/etc/ssh/ssh_config.d/10-darky.conf` (keepalive 30s ×3,
+  `ControlMaster auto`, 60s persist) without touching `~/.ssh/config`.
+- `darky install-pack dev`: `rg`, `fd`, `bat`, `tmux`, `mosh`, `zsh`, `nano`,
+  `less`, `htop`, `jq`, `fastfetch`.
+- `darky install-pack agents`: `nodejs`, `npm`, `python3`, `python3-venv`,
+  `ripgrep`, `fd-find`, `jq`, `tmux`, `mosh`, `git`, `openssh-client`, `curl`,
+  `ca-certificates`.
+- `darky install-pack gui`: XWayland, xauth, XKB data and Mesa GL/Vulkan
+  drivers for running Linux GUI apps on the embedded local display.
+
+### Embedded local display
+- Pure-Rust in-process Wayland compositor (no external Weston/Android display
+  server) with a GPU display surface, lazy XWayland `:0`, and guest
+  `WAYLAND_DISPLAY=wayland-0` / `DISPLAY=:0` environment wiring.
+- Display tabs render the compositor surface with direct touch or trackpad
+  input, pinch zoom/pan, physical keyboard/evdev + IME, and a collapsible
+  floating mobile bar (Touch/Trackpad, Keyboard, Keybar, Right-Click, Reset
+  zoom, Close). Start/stop the compositor manually from Settings → Terminal or
+  enable auto-start at launch. The embedded Wayland/SHM/input/IME and rootful
+  Xwayland path are verified on device (e.g. `glxgears` renders in a display
+  tab); XWayland/GUI apps require `darky install-pack gui` (guest network
+  access for apt packages).
 
 ### Native terminal
 - Rust + `wgpu` (Vulkan/GLES fallback) + `glyphon`; bundled JetBrains Mono and
@@ -51,9 +75,22 @@ Android 8.0+ (API 26+). Sideloads may show Play Protect's prompt;
 1. First launch extracts Debian (progress modal); updates preserve rootfs.
 2. For `/sdcard`: `darky setup-storage` or Settings → Terminal → **Grant
    storage access**.
-3. Optional: `darky install-pack dev` or `apt update && apt install ...`.
+3. Optional: `darky install-pack dev`, `darky install-pack agents`, or
+   `darky install-pack gui` for Linux GUI apps (or `apt update && apt install ...`).
 4. Android file managers browse `/root` via the **Darky** storage provider;
    Share saves to `/root/Downloads`.
+
+### Coding agents inside the guest
+- Run long-lived agents in `tmux` (`tmux new -A -s agent`) or on a remote
+  host over `mosh`/`ssh` so a disconnected tab or network handoff does not kill
+  the session.
+- `proot` intercepts syscalls with `ptrace`; avoid guest tools that spawn
+  background daemons, privilege-separated helpers or nested sandboxes (for
+  example local browser/daemon auto-start). Prefer foreground CLIs and remote
+  ssh/mosh sessions.
+- Expose a local agent server (such as `opencode serve`) from a remote machine
+  with `ssh -L 4096:127.0.0.1:4096 -N user@host`, or save it as a Darky
+  bookmark with `darky ssh add host -L 4096:127.0.0.1:4096`.
 
 ## Helper CLI
 Guest `darky <cmd>` calls Android; each has a `darky-<cmd>` symlink
@@ -65,7 +102,8 @@ Guest `darky <cmd>` calls Android; each has a `darky-<cmd>` symlink
 | Share/Pick | `share <file\|--text TEXT>`, `pick-file` |
 | Notifications/UI | `notification <title> [body]`, `notification-cancel`, `toast`, `open-url` |
 | Storage/System | `setup-storage`, `wake-lock`, `wake-unlock`, `battery-status`, `network-info` |
-| Packages/Remote | `install-pack dev`, `rc-intent-enable`, `rc-intent-disable` |
+| Packages/Remote | `install-pack dev`, `install-pack agents`, `install-pack gui`, `rc-intent-enable`, `rc-intent-disable` |
+| Display | `display start`, `display stop`, `display status`, `xwayland start`, `xwayland stop` |
 
 ## Controls
 
@@ -81,18 +119,37 @@ Guest `darky <cmd>` calls Android; each has a `darky-<cmd>` symlink
   (`extra-keys`, Termux-style, 1–4 rows/page, plus optional `extra-keys-2`,
   `extra-keys-3`, … pages switched by horizontal swipe) customizes keys.
 
+### Local display
+- Open **New local display** from the command palette; the pane shows the
+  compositor surface or a tap-to-start placeholder while stopped.
+- **Mobile display bar** floats inside the pane and can collapse to **Show**:
+  **Hide/Show** collapse, **Touch**/**Trackpad** mode, **Keyboard** (soft IME),
+  **Keybar** show/hide, **Right click**, **Reset zoom**, **Close**.
+- **Direct touch** maps taps/drags to compositor touch events; **Trackpad**
+  mode moves the pointer relatively (tap = left click, two-finger tap = right
+  click, two-finger drag = scroll). Pinch zooms/pans the viewport in Direct
+  Touch mode.
+- **Keyboard/IME:** hardware keys map to Linux evdev codes; soft-keyboard
+  commit/preedit/deletion routes to Wayland text-input when the display pane is
+  focused and no overlay is open.
+- **Settings → Terminal → Local display:** toggle auto-start at launch and
+  start/stop the compositor; the status line reports running/stopped.
+
 ### Settings
 - **Appearance:** Light/Dark/System; six color families (12 palettes); reset.
 - **Terminal:** typography, cursor style/blink, close-on-exit, paste guard,
-  OSC 52, session restore, Bash/Zsh/Fish, Starship palettes, rootfs
-  usage/backup/restore/reset, background guide, start on boot, diagnostics,
-  battery, remote-control token.
+  OSC 52, session restore, Bash/Zsh/Fish, Starship palettes, local display
+  start/stop + auto-start, rootfs usage/backup/restore/reset, background guide,
+  start on boot, diagnostics, battery, remote-control token.
 
 <details><summary><strong>Desktop/host CLI: SSH/SFTP</strong></summary>
 
 Host `darky` binary (not guest helper): `darky ssh` / `darky sftp`
 (`list`, `add`, `remove`, `import`, `command`, `connect`); bookmarks in
-`~/.config/darky/snippets.json`.
+`~/.config/darky/snippets.json`. Bookmarks and `add` accept `--mosh`,
+`--local-forward SPEC` / `-L SPEC` (`bind_port:host:host_port` or
+`bind_addr:port:host:port`), `--dynamic-port PORT` / `-D PORT`, and
+`--remote-command CMD` (launched with `ssh -t`).
 </details>
 
 ## Security & Privacy
@@ -114,6 +171,9 @@ Host `darky` binary (not guest helper): `darky ssh` / `darky sftp`
 - **Terminal hardening:** OSC 52 writes opt-in, reads Off/Ask/On and honored by
   the guest helper; unsafe paste confirms; ZModem confirms transfers with
   `rz -R` restricted mode; Kitty/Sixel/URI size caps; strict URL allowlists.
+  The embedded display compositor binds its guest socket under a `0700`
+  runtime directory with mode `0600`, writes a `0600` Xauthority cookie, caps
+  `wl_shm` pools at 128 MiB and follows the OSC 52 clipboard policy.
   `darky clipboard-get` and other sensitive helper commands require the app
   in the foreground and the relevant policy; notification/toast/vibration are
   rate-limited.
@@ -156,7 +216,7 @@ newest `packaging/out` APK. Signing/CI:
   `$DARKY_ANDROID_CACHE` cache; `android-rootfs.py --offline` avoids network.
 
 ```text
-crates/     darky-app, darky-core, darky-term, darky-render
+crates/     darky-app, darky-core, darky-display, darky-term, darky-render
 assets/     fonts, icons, terminfo, presets
 packaging/  android, helper, runtime, fdroid, packs
 scripts/    build/install, android-rootfs.py
@@ -164,7 +224,7 @@ scripts/    build/install, android-rootfs.py
 </details>
 
 ## Architecture
-Thin Java `NativeActivity` (8 classes, `javac`/`d8`) hosts Rust `libdarky_app.so`.
+Thin Java `NativeActivity` (15 classes, `javac`/`d8`) hosts Rust `libdarky_app.so`.
 Internals (GPU/IME/proot, guest, DKY1): [`DESIGN.md`](DESIGN.md). Signing/CI/
 F-Droid/Play: [`packaging/RELEASE.md`](packaging/RELEASE.md).
 

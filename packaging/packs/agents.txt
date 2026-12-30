@@ -1,0 +1,15 @@
+# Darky guest coding-agent pack, installed with: darky install-pack agents
+# proot-safe agent toolchain: no background daemons required.
+ca-certificates
+curl
+fd-find
+git
+jq
+mosh
+nodejs
+npm
+openssh-client
+python3
+python3-venv
+ripgrep
+tmux

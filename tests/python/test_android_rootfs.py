@@ -172,14 +172,19 @@ class AndroidRootfsTests(unittest.TestCase):
         source = directory / "packaging" / "android-helper" / "darky.c"
         source.parent.mkdir(parents=True)
         source.write_text("/* first */\n", encoding="utf-8")
+        script = directory / "scripts" / "build-android-helper.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
 
         with mock.patch.object(rootfs, "ROOT", directory):
             first = rootfs.helper_cache_stamp()
             expected_digest = hashlib.sha256(b"/* first */\n").hexdigest()
+            expected_script_digest = hashlib.sha256(b"#!/bin/sh\n").hexdigest()
             self.assertEqual(
                 first,
                 f"helper_revision={rootfs.HELPER_REVISION}\n"
-                f"helper_source_sha256={expected_digest}\n",
+                f"helper_source_sha256={expected_digest}\n"
+                f"helper_script_sha256={expected_script_digest}\n",
             )
 
             source.write_text("/* second */\n", encoding="utf-8")
@@ -187,10 +192,18 @@ class AndroidRootfsTests(unittest.TestCase):
             self.assertNotEqual(first, second)
             self.assertIn(hashlib.sha256(b"/* second */\n").hexdigest(), second)
 
+            script.write_text("#!/bin/sh\n# changed\n", encoding="utf-8")
+            script_changed = rootfs.helper_cache_stamp()
+            self.assertNotEqual(second, script_changed)
+            self.assertIn(
+                hashlib.sha256(b"#!/bin/sh\n# changed\n").hexdigest(),
+                script_changed,
+            )
+
             bumped = rootfs.HELPER_REVISION + 1
             with mock.patch.object(rootfs, "HELPER_REVISION", bumped):
                 third = rootfs.helper_cache_stamp()
-                self.assertNotEqual(second, third)
+                self.assertNotEqual(script_changed, third)
                 self.assertIn(f"helper_revision={bumped}\n", third)
 
     def test_ensure_helper_tree_invalidates_on_stamp_and_magic_changes(self) -> None:
@@ -204,6 +217,7 @@ class AndroidRootfsTests(unittest.TestCase):
         build_script = directory / "scripts" / "build-android-helper.sh"
         build_script.parent.mkdir(parents=True)
         build_script.write_text("#!/bin/sh\n", encoding="utf-8")
+        script_digest = hashlib.sha256(b"#!/bin/sh\n").hexdigest()
         cache = directory / "cache"
         binary = cache / "helper" / "x86_64" / "darky"
         stamp = binary.with_suffix(".stamp")
@@ -211,7 +225,8 @@ class AndroidRootfsTests(unittest.TestCase):
         binary.write_bytes(b"\x7fELFrest")
         stamp.write_text(
             f"helper_revision={rootfs.HELPER_REVISION}\n"
-            f"helper_source_sha256={expected_v1_digest}\n",
+            f"helper_source_sha256={expected_v1_digest}\n"
+            f"helper_script_sha256={script_digest}\n",
             encoding="utf-8",
         )
 

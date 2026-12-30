@@ -37,9 +37,13 @@ impl App {
         if !crate::android::guest_setup_view().ready {
             return;
         }
+        if self.config.local_display_auto_start {
+            self.ensure_display_started();
+        }
         if !self.restore_session() {
             self.add_tab();
         }
+        self.sync_display_foreground();
     }
 
     pub(crate) fn save_session(&self) {
@@ -75,11 +79,19 @@ impl App {
             let panes: Vec<serde_json::Value> = pane_indices
                 .iter()
                 .map(|&i| {
-                    serde_json::json!({
-                        "cwd": self.tabs[i].cwd,
-                        "title": self.tabs[i].title,
-                        "customTitle": self.tabs[i].custom_title,
-                    })
+                    let kind = self.tabs[i].kind;
+                    if kind.is_rdp() {
+                        // RDP tabs are restored credential-free; only the
+                        // pane kind is persisted.
+                        serde_json::json!({ "kind": kind })
+                    } else {
+                        serde_json::json!({
+                            "cwd": self.tabs[i].cwd,
+                            "title": self.tabs[i].title,
+                            "customTitle": self.tabs[i].custom_title,
+                            "kind": kind,
+                        })
+                    }
                 })
                 .collect();
             let active_id = self.group_focus.get(&group).copied().unwrap_or(tab_ids[0]);
@@ -149,6 +161,15 @@ impl App {
                         .map(str::to_string)
                 })
                 .collect();
+            let kinds: Vec<TabKind> = panes
+                .iter()
+                .map(|pane| {
+                    pane.get("kind")
+                        .cloned()
+                        .and_then(|value| serde_json::from_value::<TabKind>(value).ok())
+                        .unwrap_or(TabKind::Terminal)
+                })
+                .collect();
             total_panes += cwds.len();
             if total_panes > 32 {
                 return false;
@@ -158,6 +179,7 @@ impl App {
             specs.push(PendingGroup {
                 cwds,
                 custom_titles,
+                kinds,
                 active,
                 split,
             });
@@ -174,19 +196,24 @@ impl App {
             let PendingGroup {
                 cwds,
                 custom_titles,
+                kinds,
                 active: saved_active,
                 split,
             } = group_spec;
             let group = self.next_group_id;
             self.next_group_id += 1;
             let mut tab_ids = Vec::new();
-            for (cwd, custom_title) in cwds.iter().zip(custom_titles) {
-                self.add_tab_at(
+            for ((cwd, custom_title), kind) in
+                cwds.iter().zip(custom_titles).zip(kinds)
+            {
+                self.add_tab_at_kind(
                     cwd.as_deref(),
                     self.last_cols.max(2),
                     self.last_rows.max(2),
                     group,
                     false,
+                    None,
+                    kind,
                 );
                 if let Some(tab) = self.tabs.last_mut() {
                     if custom_title.is_some() {

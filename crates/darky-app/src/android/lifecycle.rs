@@ -113,6 +113,9 @@ pub fn exit_requested() -> bool {
 
 /// Register the event-loop proxy used to deliver notification clicks.
 pub fn set_event_proxy(proxy: winit::event_loop::EventLoopProxy) {
+    if let Ok(mut slot) = NOTIFICATION_PROXY.write() {
+        *slot = Some(proxy.clone());
+    }
     let pending = NOTIFICATION_CLICKS
         .lock()
         .map(|queue| !queue.is_empty())
@@ -133,9 +136,6 @@ pub fn set_event_proxy(proxy: winit::event_loop::EventLoopProxy) {
             .map(|slot| slot.is_some())
             .unwrap_or(false)
         || EXIT_REQUESTED.load(Ordering::SeqCst);
-    if let Ok(mut slot) = NOTIFICATION_PROXY.write() {
-        *slot = Some(proxy.clone());
-    }
     if pending {
         proxy.wake_up();
     }
@@ -515,6 +515,7 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnActivityDestro
 pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnFilePicked<'local>(
     mut unowned_env: jni::EnvUnowned<'local>,
     _this: JObject<'local>,
+    request_id: jni::sys::jlong,
     name: JString<'local>,
 ) {
     unowned_env
@@ -530,7 +531,7 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnFilePicked<'lo
                     Some(text)
                 }
             };
-            deliver_pick_result(result);
+            deliver_pick_result(request_id as u64, result);
             Ok(())
         })
         .resolve::<jni::errors::LogErrorAndDefault>();

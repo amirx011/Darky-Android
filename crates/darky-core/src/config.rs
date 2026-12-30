@@ -22,7 +22,7 @@ pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), String> {
 
 /// Write `bytes` to `path` through a uniquely named sibling temp file, flush
 /// it to disk, and atomically rename it into place.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     ensure_parent_dir(path)?;
     let tmp = temp_path_for(path);
     {

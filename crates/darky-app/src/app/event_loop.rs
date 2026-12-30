@@ -8,6 +8,10 @@ impl ApplicationHandler for App {
             if crate::android::take_exit_requested() {
                 self.flush_save();
                 self.save_session();
+                crate::display::stop();
+                for tab in &mut self.tabs {
+                    crate::app::rdp::close_rdp_tab_state(&mut tab.rdp);
+                }
                 self.pty.close_all();
                 crate::android::stop_session_service();
                 event_loop.exit();
@@ -25,6 +29,7 @@ impl ApplicationHandler for App {
         {
             self.suspended_background = true;
             self.focused = false;
+            self.sync_rdp_clipboard_foreground();
             self.cancel_touch_gesture();
             self.ui.preedit.clear();
             self.ui.mobile_keyboard = false;
@@ -202,9 +207,9 @@ impl ApplicationHandler for App {
                 let scale = window.scale_factor() as f32;
                 let rtl = i18n::is_rtl(self.lang);
                 let insets = self.surface_insets(size.width, size.height);
+                let keybar_rows = self.effective_keybar_rows();
                 let layout = {
                     let renderer = self.renderer.as_mut().unwrap();
-                    let keybar_rows = self.keybar.max_rows();
                     compute_layout(
                         renderer,
                         size.width as f32,
@@ -250,6 +255,10 @@ impl ApplicationHandler for App {
             if crate::android::take_exit_requested() {
                 self.flush_save();
                 self.save_session();
+                crate::display::stop();
+                for tab in &mut self.tabs {
+                    crate::app::rdp::close_rdp_tab_state(&mut tab.rdp);
+                }
                 self.pty.close_all();
                 crate::android::stop_session_service();
                 event_loop.exit();
@@ -299,6 +308,9 @@ impl ApplicationHandler for App {
             }
         }
         self.drain_rc_requests(event_loop);
+        if self.drain_rdp_events() {
+            self.request_redraw();
+        }
         self.poll_zmodem_pick();
         self.drain_pty_events();
         #[cfg(target_os = "android")]
@@ -365,6 +377,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
+                self.sync_display_foreground();
                 if focused {
                     #[cfg(target_os = "android")]
                     self.refresh_system_light_from_system();
@@ -388,6 +401,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
+                self.sync_display_modifiers();
                 if let Some((x, y)) = self.ui.hover {
                     self.handle_pointer_moved(x, y);
                 }
@@ -470,6 +484,7 @@ impl ApplicationHandler for App {
                     self.pinch = None;
                     self.keybar_repeat = None;
                 }
+                self.display_buttons_down = 0;
                 if self.ui.hover.take().is_some() {
                     self.request_redraw();
                 }
@@ -558,6 +573,9 @@ impl ApplicationHandler for App {
             return;
         }
         self.drain_rc_requests(event_loop);
+        if self.drain_rdp_events() {
+            self.request_redraw();
+        }
         self.poll_zmodem_pick();
         self.finish_zmodem_if_done();
         self.poll_starship_install();

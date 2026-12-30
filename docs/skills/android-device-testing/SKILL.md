@@ -84,6 +84,25 @@ After changes to IME/input behavior, verify:
    the compact config without wrapping. Do not overwrite an existing or empty
    user config.
 
+## Phase 3 and Phase 4 verification checklists
+
+Phase 3 (`darky-display`) manual checks:
+
+- Wayland and XWayland sockets are `0600`; the runtime directory is `0700`.
+- `darky display start|stop` and `darky xwayland start|stop` work only from the
+  foreground session and reject background guest callers.
+- Touch, trackpad pointer and right-click behave correctly, including the
+  display IME path.
+- Guest helper binaries still run with `PT_TLS >= 64`.
+
+Phase 4 (RDP) manual checks:
+
+- Unknown host key shows the TOFU modal; a mismatched key is rejected; closing
+  the app/dialog during TOFU does not deadlock.
+- RDP credentials are zeroized after use and never appear in `session.json`.
+- RDP pinch zoom and the `Alt+Tab` / `Ctrl+Alt+Del` keybar combos work.
+- Clipboard `CLIPRDR` is disabled by default and only active while foregrounded.
+
 ## ADB and long-press testing
 
 Target the device with `ANDROID_SERIAL` or `adb -s <serial>`; use plain `adb`
@@ -136,8 +155,3 @@ before relying on them):
 - **Hardware modifiers:** `Ctrl+Shift+P` types `p` instead of opening the
   palette, and `Ctrl+A` emits `0x61` instead of `0x01`. Inspect
   `dispatchKeyEvent` / winit native input queue and `metaState` delivery.
-- **HUP-orphan:** closing a tab whose shell ignores `SIGHUP` can orphan the
-  guest loop.
-- **ZModem:** a queued header can re-prompt after cancelling an upload.
-- **RTL overlay:** with a Persian/RTL locale, Latin text behind the Settings
-  overlay may be clipped.

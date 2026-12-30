@@ -56,16 +56,52 @@ rootfs staging, supply chain, release workflows or unsafe code.
   confirmation with `rz -R`; notification/toast/vibration actions are
   rate-limited and honor focus/occasion filters.
 
+## Phase 2–4 boundaries
+
+- **URL/helper handoff (Phase 2):** the guest opens links through
+  `BROWSER=/usr/local/bin/darky-open-url`. The OAuth-capable allowlist accepts
+  `http://`, `https://`, `mailto:` and loopback callbacks; it rejects
+  `file://`, `javascript:`, `intent:` and `content://`. Sensitive helper
+  commands (`open-url`, `setup-storage`, `share`, `pick-file`, `storage-get`,
+  `dialog`, `rc-intent-enable`, `rc-intent-disable`, `display`, `xwayland`)
+  are foreground-gated, while non-sensitive commands (`toast`, `notification`,
+  `battery-status`, `network-info`, `version`, `help`) remain allowed in the
+  background. Background guest children spawned via
+  `spawn_android_guest_background` (XWayland and Android RDP SSH tunnels)
+  always set host `PROOT_NO_SECCOMP=1`; the foreground interactive shell
+  launch wrapper only sets `PROOT_NO_SECCOMP=1` if its one-time seccomp probe
+  fails.
+- **`darky-display` (Phase 3):** the compositor uses a private runtime
+  directory (`0700`) and Wayland socket (`0600`), caps `wl_shm` mappings at
+  128 MiB, rejects dimension/stride arithmetic overflow and checks `fstat`
+  truncation both before and after mapping. `display` and `xwayland` helper
+  commands are foreground-gated; the generated Xauthority file is `0600`.
+  Background guest children always set host `PROOT_NO_SECCOMP=1`, while the
+  foreground interactive shell launch wrapper sets it only when its one-time
+  seccomp probe fails.
+- **`darky-rdp` (Phase 4):** crate is `#![forbid(unsafe_code)]`. Host keys use
+  mandatory TOFU SHA-256 verification before `connect_finalize` and are stored
+  atomically in `known_rdp_hosts.json`. `RdpCredentials` and `SecretBuffer`
+  use `Zeroizing` buffers with redacted `Debug` and are never saved to
+  `session.json`. `CLIPRDR` is opt-in, text-only and foreground-gated. The
+  custom `NetworkClient` rejects HTTP/HTTPS KDC proxies. `SshHost`/`RdpHost`
+  parsing honors `--` option termination and validates `-L` forward specs.
+  The two documented transitive IronRDP ignores in `deny.toml` carry a review
+  expiry of `2027-06-30`.
+
 ## Unsafe code policy
 
-- `#![forbid(unsafe_code)]` in `darky-term` and `darky-render`;
+- `#![forbid(unsafe_code)]` in `darky-term`, `darky-render` and `darky-rdp`;
   `darky-app` forbids unsafe on non-Android targets.
 - Every `unsafe` block needs a nearby `// SAFETY:` comment with preconditions,
   bounds/lifetime argument and why the preconditions hold. Add the site to the
   audit inventory when introducing one.
 - First-party Android unsafe sites are limited to the JNI bridge, helper socket
-  `recv` peek and libc PTY/process-group calls. Vendored `glyphon` keeps two
-  documented upstream unsafe blocks (`viewport.rs`, `text_render.rs`).
+  `recv` peek and libc PTY/process-group calls. `darky-display`'s audited
+  unsafe sites are confined to `shm.rs` (memfd/shared-memory syscalls and
+  SCM_RIGHTS fd passing) and the poll/wake-pipe helper in `server/`. Vendored
+  `glyphon` keeps two documented upstream unsafe blocks (`viewport.rs`,
+  `text_render.rs`).
 - CI runs Miri for `darky-term`
   (`cargo miri test -p darky-term --lib --locked`); filesystem tests there are
   marked `#[cfg_attr(miri, ignore)]`. JNI/libc/C-helper paths are covered by

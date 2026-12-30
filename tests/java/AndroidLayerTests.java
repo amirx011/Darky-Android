@@ -41,6 +41,11 @@ public final class AndroidLayerTests {
         run("DocumentsProvider path safety", AndroidLayerTests::testDocumentsProviderPaths);
         run("DocumentsProvider symlink escape", AndroidLayerTests::testDocumentsProviderSymlinkEscape);
         run("IME UTF-16 surrogate deletion", AndroidLayerTests::testUtf16TrailingCodePoints);
+        run("IME deleteSurroundingText backspace", AndroidLayerTests::testImeDeleteSurrounding);
+        run("pick-file request id guard", AndroidLayerTests::testPickRequestIdGuards);
+        run("clipboard MIME coercion guard", AndroidLayerTests::testClipboardMimeCoercion);
+        run("relaunch teardown timing", AndroidLayerTests::testRelaunchTiming);
+        run("relaunch notification cleanup", AndroidLayerTests::testRelaunchNotificationCleanup);
         run("IME commit-confirm pacing", AndroidLayerTests::testImeCommitConfirmPacing);
         run("hardware metaState normalization", AndroidLayerTests::testHardwareMetaState);
         run("share import size cap", AndroidLayerTests::testShareImportSizeCap);
@@ -170,6 +175,161 @@ public final class AndroidLayerTests {
         return (Long) method.invoke(null, now, lastCommit);
     }
 
+    static final class RecordingImeActivity extends DarkyActivity {
+        int before = -1;
+        int after = -1;
+
+        @Override
+        void notifyImeDelete(int beforeLength, int afterLength) {
+            before = beforeLength;
+            after = afterLength;
+        }
+    }
+
+    private static Object allocateInstance(Class<?> type) throws Exception {
+        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+        Field field = unsafeClass.getDeclaredField("theUnsafe");
+        field.setAccessible(true);
+        Object unsafe = field.get(null);
+        Method allocate = unsafeClass.getMethod("allocateInstance", Class.class);
+        return allocate.invoke(unsafe, type);
+    }
+
+    private static DarkyInputConnectionBase imeConnection(
+            DarkyActivity activity, String composing) throws Exception {
+        DarkyInputConnectionBase connection =
+                (DarkyInputConnectionBase) allocateInstance(DarkyInputConnectionBase.class);
+        Field activityField = DarkyInputConnectionBase.class.getDeclaredField("activity");
+        activityField.setAccessible(true);
+        activityField.set(connection, activity);
+        Field composingField = DarkyInputConnectionBase.class.getDeclaredField("composing");
+        composingField.setAccessible(true);
+        composingField.set(connection, composing);
+        return connection;
+    }
+
+    private static String composingOf(DarkyInputConnectionBase connection) throws Exception {
+        Field composingField = DarkyInputConnectionBase.class.getDeclaredField("composing");
+        composingField.setAccessible(true);
+        return (String) composingField.get(connection);
+    }
+
+    private static void testImeDeleteSurrounding() throws Exception {
+        RecordingImeActivity emptyActivity =
+                (RecordingImeActivity) allocateInstance(RecordingImeActivity.class);
+        DarkyInputConnectionBase empty = imeConnection(emptyActivity, "");
+        empty.deleteSurroundingText(1, 0);
+        check(emptyActivity.before == 1 && emptyActivity.after == 0,
+                "empty composing must forward delete(1, 0), got ("
+                        + emptyActivity.before + ", " + emptyActivity.after + ")");
+
+        RecordingImeActivity composingActivity =
+                (RecordingImeActivity) allocateInstance(RecordingImeActivity.class);
+        DarkyInputConnectionBase withComposing = imeConnection(composingActivity, "a");
+        withComposing.deleteSurroundingText(3, 0);
+        check(composingOf(withComposing).isEmpty(), "composing text must be trimmed");
+        check(composingActivity.before == 2 && composingActivity.after == 0,
+                "one composing char must leave delete(2, 0), got ("
+                        + composingActivity.before + ", " + composingActivity.after + ")");
+
+        int[] negativeBefore = DarkyInputConnectionBase.deleteSurroundingPlan(-2, 1, 0);
+        check(negativeBefore[0] == 0 && negativeBefore[1] == 0 && negativeBefore[2] == 1,
+                "negative beforeLength must clamp to (0, 0, 1)");
+        int[] negativeAfter = DarkyInputConnectionBase.deleteSurroundingPlan(1, -3, 0);
+        check(negativeAfter[0] == 0 && negativeAfter[1] == 1 && negativeAfter[2] == 0,
+                "negative afterLength must clamp to (0, 1, 0)");
+    }
+
+    static final class RecordingPickActivity extends DarkyActivity {
+        boolean notified;
+        long notifiedRequestId;
+        String notifiedName;
+
+        @Override
+        void notifyPickResult(long requestId, String name) {
+            notified = true;
+            notifiedRequestId = requestId;
+            notifiedName = name;
+        }
+    }
+
+    private static void testPickRequestIdGuards() throws Exception {
+        RecordingPickActivity activity =
+                (RecordingPickActivity) allocateInstance(RecordingPickActivity.class);
+        Field activeField =
+                DarkyActivity.class.getDeclaredField("activePick");
+        activeField.setAccessible(true);
+        java.util.concurrent.atomic.AtomicReference<DarkyShareBridge.PickSession> active =
+                new java.util.concurrent.atomic.AtomicReference<DarkyShareBridge.PickSession>();
+        activeField.set(activity, active);
+
+        check(DarkyShareBridge.pickActivityRequestCode(1L) == 5103,
+                "request id 1 must use first safe code");
+        check(DarkyShareBridge.pickActivityRequestCode(2L) == 5104,
+                "distinct request ids must use distinct activity codes");
+        long huge = DarkyShareBridge.pickActivityRequestCode(Long.MAX_VALUE);
+        check(huge >= 5103L && huge <= 5358L,
+                "wrapped request codes must stay in safe slice, got " + huge);
+
+        DarkyShareBridge.PickSession session7 = new DarkyShareBridge.PickSession(
+                7L, DarkyShareBridge.pickActivityRequestCode(7L), "/tmp/pick");
+        active.set(session7);
+        DarkyShareBridge.completePick(activity, 6L, "stale");
+        check(!activity.notified, "stale completion must not notify");
+        check(active.get() == session7,
+                "stale completion must not clear newer picker session");
+        DarkyShareBridge.cancelPick(activity, 6L);
+        check(active.get() == session7,
+                "stale cancel must not clear newer picker session");
+
+        DarkyShareBridge.onActivityResult(
+                activity, session7.activityRequestCode + 1,
+                DarkyActivity.RESULT_OK, null);
+        check(!activity.notified && active.get() == session7,
+                "mismatched requestCode must not complete or clear active session");
+        check("/tmp/pick".equals(session7.destinationDir),
+                "session destination must remain immutable until completion");
+
+        DarkyShareBridge.onActivityResult(
+                activity, session7.activityRequestCode,
+                DarkyActivity.RESULT_CANCELED, null);
+        check(activity.notified && activity.notifiedRequestId == 7L
+                        && activity.notifiedName == null,
+                "matching cancel result must notify its request id with null name");
+        check(active.get() == null,
+                "matching result must atomically clear active session and destination");
+        activity.notified = false;
+        activity.notifiedRequestId = -1L;
+        activity.notifiedName = null;
+
+        DarkyShareBridge.PickSession session8 = new DarkyShareBridge.PickSession(
+                8L, DarkyShareBridge.pickActivityRequestCode(8L), "/tmp/new");
+        active.set(session8);
+        DarkyShareBridge.onActivityResult(
+                activity, session7.activityRequestCode,
+                DarkyActivity.RESULT_OK, null);
+        check(!activity.notified && active.get() == session8,
+                "late result from timed-out picker must not clear newer session");
+        DarkyShareBridge.completePick(activity, 7L, "late.txt");
+        check(!activity.notified && active.get() == session8,
+                "late completion must not clear newer session");
+
+        DarkyShareBridge.completePick(activity, 8L, "picked.txt");
+        check(activity.notified && activity.notifiedRequestId == 8L,
+                "matching completion must notify its request id");
+        check("picked.txt".equals(activity.notifiedName),
+                "matching completion must deliver its file name");
+        check(active.get() == null,
+                "matching completion must atomically clear active session");
+
+        DarkyShareBridge.PickSession session9 = new DarkyShareBridge.PickSession(
+                9L, DarkyShareBridge.pickActivityRequestCode(9L), "/tmp/cancel");
+        active.set(session9);
+        DarkyShareBridge.cancelPick(activity, 9L);
+        check(active.get() == null,
+                "matching cancel must clear active session and destination");
+    }
+
     private static void testImeCommitConfirmPacing() throws Exception {
         check(confirmActionDelay(1000L, -1L) == 0L, "no commit must not delay");
         check(confirmActionDelay(1000L, 1000L) == 80L, "same-tick commit must wait full gap");
@@ -190,25 +350,95 @@ public final class AndroidLayerTests {
         return (Integer) method.invoke(null, keyCode, action, metaState);
     }
 
+    private static void testClipboardMimeCoercion() throws Exception {
+        Method method = DarkyClipboardBridge.class.getDeclaredMethod(
+                "shouldCoerceClipMimeTypes", String[].class);
+        method.setAccessible(true);
+        check(!(Boolean) method.invoke(null, (Object) new String[] {"image/png"}),
+                "image/png must not be coerced to text");
+        check(!(Boolean) method.invoke(null, (Object) new String[0]),
+                "empty MIME list must not be coerced to text");
+        check(!(Boolean) method.invoke(null, (Object) null),
+                "null MIME list must not be coerced to text");
+        check((Boolean) method.invoke(null, (Object) new String[] {"text/plain"}),
+                "text/plain must be coerced to text");
+        check((Boolean) method.invoke(null, (Object) new String[] {"text/html"}),
+                "text/html must be coerced to text");
+        check((Boolean) method.invoke(null, (Object) new String[] {"image/png", "text/uri-list"}),
+                "mixed MIME list with text/ must be coerced");
+    }
+
+    private static void testRelaunchTiming() throws Exception {
+        Class<?> bridge = Class.forName("dev.darky.darky.DarkySessionBridge");
+        Method method = bridge.getDeclaredMethod(
+                "relaunchKillReached", boolean.class, long.class, long.class);
+        method.setAccessible(true);
+        check(!(Boolean) method.invoke(null, false, 0L, 600L),
+                "kill must wait until teardown completes or timeout");
+        check(!(Boolean) method.invoke(null, false, 599L, 600L),
+                "kill must still wait just before timeout");
+        check((Boolean) method.invoke(null, false, 600L, 600L),
+                "kill must proceed at timeout");
+        check((Boolean) method.invoke(null, true, 0L, 600L),
+                "kill must proceed once teardown complete");
+        Field maxWait = bridge.getDeclaredField("RELAUNCH_TEARDOWN_MAX_WAIT_MS");
+        maxWait.setAccessible(true);
+        Field alarmDelay = bridge.getDeclaredField("RELAUNCH_ALARM_DELAY_MS");
+        alarmDelay.setAccessible(true);
+        long maxWaitMs = maxWait.getLong(null);
+        long alarmDelayMs = alarmDelay.getLong(null);
+        check(alarmDelayMs > maxWaitMs,
+                "alarm offset must strictly exceed teardown wait");
+    }
+
+    private static void testRelaunchNotificationCleanup() throws Exception {
+        check(DarkyNotifications.NOTIFICATION_RELAUNCH == 1002,
+                "relaunch notification id must stay 1002");
+        DarkyNotifications.cancelRelaunch(null);
+    }
+
     private static void testHardwareMetaState() throws Exception {
         final int actionDown = 0;
         final int actionUp = 1;
-        final int shiftMask = 0x1 | 0x40 | 0x80;
-        final int ctrlMask = 0x1000 | 0x2000 | 0x4000;
-        final int metaMask = 0x10000 | 0x20000 | 0x40000;
+        final int shiftAgg = 0x1;
+        final int shiftLeft = 0x40;
+        final int shiftRight = 0x80;
+        final int shiftMask = shiftAgg | shiftLeft | shiftRight;
+        final int ctrlAgg = 0x1000;
+        final int ctrlLeft = 0x2000;
+        final int ctrlRight = 0x4000;
+        final int ctrlMask = ctrlAgg | ctrlLeft | ctrlRight;
+        final int metaAgg = 0x10000;
+        final int metaLeft = 0x20000;
+        final int metaRight = 0x40000;
+        final int metaMask = metaAgg | metaLeft | metaRight;
 
-        check(normalizeHardwareMeta(59, actionDown, 0) == shiftMask,
-                "Shift down must ensure shift bits even if metaState omitted them");
-        check(normalizeHardwareMeta(60, actionUp, shiftMask | 0x1000) == 0x1000,
-                "Shift up must clear every shift alias and keep Ctrl");
-        check(normalizeHardwareMeta(113, actionDown, 0) == ctrlMask,
-                "Ctrl down must set Ctrl aliases");
-        check(normalizeHardwareMeta(114, actionUp, ctrlMask | 0x1) == 0x1,
-                "Ctrl up must clear Ctrl and keep Shift");
-        check(normalizeHardwareMeta(117, actionDown, 0) == metaMask,
-                "Meta down must set Meta aliases");
-        check(normalizeHardwareMeta(118, actionUp, metaMask) == 0,
-                "Meta up must clear Meta aliases");
+        check(normalizeHardwareMeta(59, actionDown, 0) == (shiftAgg | shiftLeft),
+                "Shift Left down must set aggregate and its side bit");
+        check(normalizeHardwareMeta(60, actionDown, 0) == (shiftAgg | shiftRight),
+                "Shift Right down must set aggregate and its side bit");
+        int bothShift = normalizeHardwareMeta(60, actionDown, shiftMask);
+        check(bothShift == shiftMask, "holding both shifts keeps both side bits");
+        int afterLeftUp = normalizeHardwareMeta(59, actionUp, bothShift);
+        check(afterLeftUp == (shiftAgg | shiftRight),
+                "releasing Left keeps Right side and aggregate, got " + afterLeftUp);
+        int afterRightUp = normalizeHardwareMeta(60, actionUp, afterLeftUp);
+        check(afterRightUp == 0,
+                "releasing Right clears aggregate when no side remains");
+        check(normalizeHardwareMeta(59, actionUp, shiftAgg) == 0,
+                "releasing Left when only aggregate is set clears it");
+        check(normalizeHardwareMeta(60, actionUp, shiftMask | ctrlAgg)
+                        == (shiftAgg | shiftLeft | ctrlAgg),
+                "shift right up keeps remaining left shift and Ctrl");
+        check(normalizeHardwareMeta(113, actionDown, 0) == (ctrlAgg | ctrlLeft),
+                "Ctrl Left down must set aggregate and left bit");
+        check(normalizeHardwareMeta(114, actionUp, ctrlMask | shiftAgg)
+                        == (ctrlAgg | ctrlLeft | shiftAgg),
+                "Ctrl Right up must keep remaining left Ctrl and Shift");
+        check(normalizeHardwareMeta(117, actionDown, 0) == (metaAgg | metaLeft),
+                "Meta Left down must set aggregate and left bit");
+        check(normalizeHardwareMeta(118, actionUp, metaMask) == (metaAgg | metaLeft),
+                "Meta Right up must keep remaining left Meta");
         check(normalizeHardwareMeta(29, actionDown, 0x1 | 0x2 | 0x10000 | 0x8 | 0x800000)
                         == (0x1 | 0x2 | 0x10000),
                 "non-modifier keys keep known modifier bits and drop unknown bits");

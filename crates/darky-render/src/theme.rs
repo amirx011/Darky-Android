@@ -114,9 +114,14 @@ pub struct Config {
     /// User-overridable shortcuts, keyed by action name.
     pub keybindings: std::collections::BTreeMap<String, String>,
     pub restore_session: bool,
+    /// Automatically start the embedded local Wayland display on launch.
+    pub local_display_auto_start: bool,
     pub confirm_paste: bool,
     /// OSC 52 clipboard writes are opt-in because terminal output is untrusted.
     pub allow_osc52: bool,
+    /// Opt-in for RDP CLIPRDR text clipboard sync (also requires a host policy
+    /// that enables clipboard redirection and Darky being in the foreground).
+    pub rdp_clipboard_enabled: bool,
     /// Whether programs may read the clipboard via OSC 52 `?` queries:
     /// `off` (default), `ask` (confirmation modal) or `on`.
     pub osc52_read_policy: String,
@@ -300,8 +305,10 @@ impl Config {
             close_on_exit: false,
             keybindings: default_keybindings(),
             restore_session: false,
+            local_display_auto_start: false,
             confirm_paste: true,
             allow_osc52: false,
+            rdp_clipboard_enabled: false,
             osc52_read_policy: "off".to_string(),
             background_image: String::new(),
             background_blur: 0.0,
@@ -401,11 +408,20 @@ impl Config {
         if let Some(v) = obj.get("restoreSession").and_then(|v| v.as_bool()) {
             cfg.restore_session = v;
         }
+        if let Some(v) = obj
+            .get("localDisplayAutoStart")
+            .and_then(|v| v.as_bool())
+        {
+            cfg.local_display_auto_start = v;
+        }
         if let Some(v) = obj.get("confirmPaste").and_then(|v| v.as_bool()) {
             cfg.confirm_paste = v;
         }
         if let Some(v) = obj.get("allowOsc52").and_then(|v| v.as_bool()) {
             cfg.allow_osc52 = v;
+        }
+        if let Some(v) = obj.get("rdpClipboardEnabled").and_then(|v| v.as_bool()) {
+            cfg.rdp_clipboard_enabled = v;
         }
         if let Some(v) = obj.get("osc52ReadPolicy").and_then(|v| v.as_str()) {
             if is_valid_osc52_read_policy(v) {
@@ -474,8 +490,10 @@ impl Config {
             "starshipTheme": self.starship_theme,
             "closeOnExit": self.close_on_exit,
             "restoreSession": self.restore_session,
+            "localDisplayAutoStart": self.local_display_auto_start,
             "confirmPaste": self.confirm_paste,
             "allowOsc52": self.allow_osc52,
+            "rdpClipboardEnabled": self.rdp_clipboard_enabled,
             "osc52ReadPolicy": self.osc52_read_policy,
             "backgroundImage": self.background_image,
             "backgroundBlur": round(self.background_blur, 2),
@@ -686,6 +704,41 @@ mod tests {
         let roundtrip = Config::from_json(&parsed.to_json(), &p);
         assert_eq!(roundtrip.keybindings["copy"], "");
         assert_eq!(roundtrip.keybindings["new_tab"], "Ctrl+Shift+T");
+    }
+
+    #[test]
+    fn local_display_auto_start_roundtrips_and_defaults_false() {
+        let p = presets();
+        let cfg = Config::defaults(&p);
+        assert!(!cfg.local_display_auto_start);
+        let enabled = Config::from_json(r#"{"localDisplayAutoStart":true}"#, &p);
+        assert!(enabled.local_display_auto_start);
+        let raw = enabled.to_json();
+        assert!(raw.contains("\"localDisplayAutoStart\":true"), "{raw}");
+        let roundtrip = Config::from_json(&raw, &p);
+        assert!(roundtrip.local_display_auto_start);
+        let disabled = Config::from_json(
+            &enabled
+                .to_json()
+                .replace("\"localDisplayAutoStart\":true", "\"localDisplayAutoStart\":false"),
+            &p,
+        );
+        assert!(!disabled.local_display_auto_start);
+    }
+
+    #[test]
+    fn rdp_clipboard_enabled_roundtrips_and_defaults_false() {
+        let p = presets();
+        let cfg = Config::defaults(&p);
+        assert!(!cfg.rdp_clipboard_enabled);
+        let enabled = Config::from_json(r#"{"rdpClipboardEnabled":true}"#, &p);
+        assert!(enabled.rdp_clipboard_enabled);
+        let raw = enabled.to_json();
+        assert!(raw.contains("\"rdpClipboardEnabled\":true"), "{raw}");
+        let roundtrip = Config::from_json(&raw, &p);
+        assert!(roundtrip.rdp_clipboard_enabled);
+        let disabled = Config::from_json(r#"{"rdpClipboardEnabled":false}"#, &p);
+        assert!(!disabled.rdp_clipboard_enabled);
     }
 
     #[test]

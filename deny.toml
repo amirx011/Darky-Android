@@ -14,7 +14,19 @@ yanked = "deny"
 # Accepted upstream notice: ttf-parser is unmaintained (RUSTSEC-2026-0192, no
 # known vulnerability) as a transitive dependency of cosmic-text/fontdb and
 # ab_glyph via winit's Wayland decorations; migrate when upstreams adopt skrifa.
-ignore = []
+ignore = [
+    # Transitive via darky-rdp -> ironrdp-connector -> sspi/picky/winscard.
+    # Darky uses username/password TLS auth; KDC/PKINIT and HTTP signature
+    # paths (the reachable RSA decrypt surfaces) are disabled, so the Marvin
+    # timing oracle is not exposed. Upgrade when picky/IronRDP move to
+    # rsa >= 0.10 stable.
+    { id = "RUSTSEC-2023-0071", reason = "Transitive via ironrdp-connector/sspi/picky/winscard; KDC/HTTP disabled; upgrade with IronRDP/picky to rsa >= 0.10 stable.", expiry = "2027-06-30" },
+    # Transitive via darky-rdp -> ironrdp-connector -> picky -> ed25519/x25519-dalek.
+    # Advisory only affects the AVX-512 backend (unstable cfg or +avx512
+    # target features), which Darky does not enable; x25519 x-only math is
+    # unaffected. Upgrade when picky pins curve25519-dalek >= 5.1.0.
+    { id = "RUSTSEC-2026-0620", reason = "Transitive via ironrdp-connector/picky; AVX-512 backend not enabled, x25519 unaffected; upgrade via picky to curve25519-dalek >= 5.1.0.", expiry = "2027-06-30" },
+]
 
 [bans]
 multiple-versions = "warn"

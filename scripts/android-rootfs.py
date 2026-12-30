@@ -60,7 +60,7 @@ BASE_IMAGE = (
 )
 ROOTFS_FORMAT_REVISION = 5
 RUNTIME_REVISION = 14
-HELPER_REVISION = 2
+HELPER_REVISION = 3
 # The host-side proot used to prepare a freshly exported Debian base is built
 # from the same pinned sources as the Android runtime. Ubuntu 24.04's proot
 # 5.1.0 does not translate faccessat2(2), which dpkg and newer glibc call on
@@ -291,6 +291,8 @@ HELPER_SYMLINKS = (
     "darky-reload-settings",
     "darky-rc-intent-enable",
     "darky-rc-intent-disable",
+    "darky-display",
+    "darky-xwayland",
 )
 
 # Native host binaries are unpacked from the APK's lib/<abi>/ directory by
@@ -1082,13 +1084,24 @@ def ensure_runtime_tree(cache: pathlib.Path, abi: str, offline: bool) -> pathlib
 
 def helper_cache_stamp() -> str:
     source = ROOT / "packaging/android-helper/darky.c"
+    script = ROOT / "scripts" / "build-android-helper.sh"
     try:
         digest = sha256_file(source)
     except OSError as err:
         raise SystemExit(
             f"android-rootfs: cannot read helper source {source}: {err}"
         ) from err
-    return f"helper_revision={HELPER_REVISION}\nhelper_source_sha256={digest}\n"
+    try:
+        script_digest = sha256_file(script)
+    except OSError as err:
+        raise SystemExit(
+            f"android-rootfs: cannot read helper build script {script}: {err}"
+        ) from err
+    return (
+        f"helper_revision={HELPER_REVISION}\n"
+        f"helper_source_sha256={digest}\n"
+        f"helper_script_sha256={script_digest}\n"
+    )
 
 
 def ensure_helper_tree(cache: pathlib.Path, abi: str, offline: bool) -> pathlib.Path:

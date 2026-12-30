@@ -7,9 +7,133 @@
 //! cursor placement, selection highlights and pointer hit-testing agree.
 
 use darky_term::{Cell, Pen, UnderlineStyle};
+use std::collections::HashMap;
+use std::sync::Arc;
 use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+/// Default number of terminal rows kept in the per-row BiDi layout cache.
+/// Covers a typical viewport plus scrollback/tab context without growing
+/// without bound.
+pub(crate) const ROW_LAYOUT_CACHE_CAPACITY: usize = 256;
+
+/// Stable identity of one row's BiDi inputs. Line generations are globally
+/// unique and bump on every content mutation, so unchanged rows (including
+/// scrollback rows that merely move on screen) reuse their layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RowLayoutKey {
+    pub(crate) line_generation: u64,
+    pub(crate) cols: usize,
+}
+
+impl RowLayoutKey {
+    pub(crate) fn new(line_generation: u64, cols: usize) -> Self {
+        Self {
+            line_generation,
+            cols,
+        }
+    }
+}
+
+struct CachedRowLayout {
+    layout: Arc<RowLayout>,
+    last_used: u64,
+}
+
+/// Small LRU cache of computed row layouts owned by the persistent UI state.
+/// Keeping the cache outside the per-frame builder avoids recomputing BiDi
+/// analysis and visual maps for every visible row on every frame.
+pub(crate) struct RowLayoutCache {
+    entries: HashMap<RowLayoutKey, CachedRowLayout>,
+    tick: u64,
+    capacity: usize,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl Default for RowLayoutCache {
+    fn default() -> Self {
+        Self::with_capacity(ROW_LAYOUT_CACHE_CAPACITY)
+    }
+}
+
+impl RowLayoutCache {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            capacity,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    /// Look up or compute the layout for a terminal row. Returns a shared
+    /// handle so the caller can keep using it while borrowing other UI state.
+    pub(crate) fn layout(
+        &mut self,
+        key: RowLayoutKey,
+        cells: &[Cell],
+        cols: usize,
+    ) -> Arc<RowLayout> {
+        debug_assert_eq!(key.cols, cols);
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = self.tick;
+            let layout = Arc::clone(&entry.layout);
+            #[cfg(test)]
+            {
+                self.hits = self.hits.saturating_add(1);
+            }
+            return layout;
+        }
+        #[cfg(test)]
+        {
+            self.misses = self.misses.saturating_add(1);
+        }
+        let layout = Arc::new(RowLayout::new(cells, cols));
+        if self.capacity > 0 {
+            if self.entries.len() >= self.capacity {
+                if let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| *key)
+                {
+                    self.entries.remove(&oldest);
+                }
+            }
+            self.entries.insert(
+                key,
+                CachedRowLayout {
+                    layout: Arc::clone(&layout),
+                    last_used: self.tick,
+                },
+            );
+        }
+        layout
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn misses(&self) -> u64 {
+        self.misses
+    }
+}
 
 /// Logical/visual column mapping for one visible row. Empty vectors mean the
 /// row is pure LTR and maps to itself.
@@ -510,5 +634,44 @@ mod tests {
         let visual = layout.logical_to_visual(head);
         assert_eq!(layout.visual_to_logical[visual], head);
         assert_eq!(layout.visual_to_logical[visual + 1], head + 1);
+    }
+
+    #[test]
+    fn row_layout_cache_reuses_unchanged_rows_and_invalidates_on_inputs() {
+        let cells = cells_from("› سلام 1404", 16);
+        let mut cache = RowLayoutCache::with_capacity(2);
+        let key = RowLayoutKey::new(7, 16);
+        let first = cache.layout(key, &cells, 16);
+        let second = cache.layout(key, &cells, 16);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.misses(), 1);
+        assert!(first.has_rtl);
+        assert_eq!(visual_text(&first, &cells, 16), "› 1404 مالس");
+
+        // A resize changes the column count, so it must compute a new layout.
+        let resized = cache.layout(RowLayoutKey::new(7, 12), &cells, 12);
+        assert!(!Arc::ptr_eq(&first, &resized));
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.len(), 2);
+
+        // A line mutation bumps its generation and invalidates the old entry.
+        let changed = RowLayoutKey::new(8, 16);
+        let mutated = cache.layout(changed, &cells, 16);
+        assert!(!Arc::ptr_eq(&first, &mutated));
+        assert_eq!(cache.len(), 2);
+        // The least-recently-used entry was evicted while the fresh one stays.
+        let hit = cache.layout(changed, &cells, 16);
+        assert!(Arc::ptr_eq(&hit, &mutated));
+        assert_eq!(cache.hits(), 2);
+    }
+
+    #[test]
+    fn row_layout_cache_can_be_disabled_without_touching_cells() {
+        let cells = cells_from("plain", 8);
+        let mut cache = RowLayoutCache::with_capacity(0);
+        let layout = cache.layout(RowLayoutKey::new(1, 8), &cells, 8);
+        assert!(!layout.has_rtl);
+        assert_eq!(cache.len(), 0);
     }
 }

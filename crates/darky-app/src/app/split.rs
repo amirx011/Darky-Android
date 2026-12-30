@@ -256,6 +256,7 @@ impl SplitNode {
 pub(crate) struct PendingGroup<'a> {
     pub(crate) cwds: Vec<Option<String>>,
     pub(crate) custom_titles: Vec<Option<String>>,
+    pub(crate) kinds: Vec<TabKind>,
     pub(crate) active: usize,
     pub(crate) split: Option<&'a serde_json::Value>,
 }

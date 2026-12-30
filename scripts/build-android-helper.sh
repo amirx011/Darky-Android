@@ -105,6 +105,23 @@ check_page_alignment() {
     done <<< "$aligns"
 }
 
+# Android's Bionic dynamic linker rejects static arm64 executables whose
+# PT_TLS segment is underaligned (older NDKs emit alignment 8). Require NDK 28+
+# or fail at build time instead of shipping a helper that aborts on device.
+check_tls_alignment() {
+    local elf="$1"
+    local readelf="$2"
+    local aligns
+    aligns="$("$readelf" -l "$elf" | awk '$1 == "TLS" { print $NF }')"
+    while IFS= read -r align; do
+        [ -n "$align" ] || continue
+        if [ $((align)) -lt 64 ]; then
+            echo "build-android-helper: $elf has PT_TLS alignment $align (< 64); use NDK 28 or newer" >&2
+            exit 1
+        fi
+    done <<< "$aligns"
+}
+
 for abi in "${ABIS[@]}"; do
     case "$abi" in
         aarch64) clang_prefix="aarch64-linux-android" ;;
@@ -131,6 +148,7 @@ for abi in "${ABIS[@]}"; do
     echo "==> [$abi] compiling static Darky guest helper"
     "$cc" -static -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=16384 -o "$work/darky" "$SOURCE"
     check_page_alignment "$work/darky" "$readelf"
+    check_tls_alignment "$work/darky" "$readelf"
     if "$readelf" -l "$work/darky" | grep -q 'INTERP'; then
         echo "build-android-helper: helper for $abi is not statically linked" >&2
         exit 1
