@@ -144,9 +144,9 @@ pub fn refresh_storage_access_state() {
     darky_core::pty::set_android_storage_access(has_all_files_access());
 }
 
-/// Ask once per process for shared-storage access on API <= 29. On API 30+
-/// the guest stays at `/root` until the user grants All files access from
-/// Settings or `darky setup-storage`.
+/// Refresh shared-storage access at startup. The event loop shows a prompt on
+/// Android 11+ when All files access is missing; older releases still get the
+/// legacy runtime permission dialog once per process.
 pub fn ensure_storage_access() {
     refresh_storage_access_state();
     if android_sdk_int() >= 30 {
@@ -156,6 +156,33 @@ pub fn ensure_storage_access() {
         return;
     }
     request_runtime_storage_permission();
+}
+
+/// Whether the last permission refresh reported shared-storage access.
+pub(crate) fn storage_access_granted() -> bool {
+    darky_core::pty::android_storage_access()
+}
+
+/// API 30+ uses a custom startup prompt instead of a system runtime dialog.
+pub(crate) fn storage_prompt_required() -> bool {
+    android_sdk_int() >= 30 && !storage_access_granted()
+}
+
+/// Create the root-level shared-storage aliases (`/Download`,
+/// `/Documents`, ...) in the live guest rootfs while access is available.
+pub(crate) fn ensure_android_storage_aliases_current() {
+    let Some(paths) = ANDROID_GUEST_PATHS
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+    else {
+        return;
+    };
+    if let Err(err) =
+        crate::rootfs_util::ensure_root_storage_aliases(&paths.rootfs, Path::new("/sdcard"))
+    {
+        log::warn!("could not prepare root storage aliases: {err}");
+    }
 }
 
 /// Open Android's All files access page (or legacy permission prompt).

@@ -530,6 +530,9 @@ impl<'a> FrameBuilder<'a> {
         if self.ui.android_help {
             self.with_overlay_layer(|fb| fb.draw_android_help_modal(full));
         }
+        if self.ui.android_storage_prompt {
+            self.with_overlay_layer(|fb| fb.draw_android_storage_modal());
+        }
         #[cfg(target_os = "android")]
         {
             let setup = crate::android::guest_setup_view();

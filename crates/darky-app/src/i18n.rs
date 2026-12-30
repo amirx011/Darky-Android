@@ -84,6 +84,22 @@ pub struct Msg {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_grant_storage: &'static str,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_storage_title: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_storage_line1: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_storage_line2: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_storage_grant: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_storage_continue: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_storage_limited_notice: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_storage_limited_status: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_storage_granted: &'static str,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_reset_rootfs: &'static str,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_reset_rootfs_confirm: &'static str,
@@ -385,6 +401,14 @@ static EN: Msg = Msg {
     android_guide_allow_notifications: "Allow notifications",
     android_guide_close: "Close",
     android_grant_storage: "Grant storage access",
+    android_storage_title: "Shared storage access",
+    android_storage_line1: "Darky needs All files access to use /sdcard folders such as Download, DCIM, and Pictures.",
+    android_storage_line2: "Without it, Linux starts in /root in limited mode. You can grant access later in Settings.",
+    android_storage_grant: "Open settings",
+    android_storage_continue: "Continue limited",
+    android_storage_limited_notice: "Limited mode: shared storage unavailable; starting in /root",
+    android_storage_limited_status: "Limited mode: shared storage is unavailable. Linux starts in /root and cannot open /sdcard; grant access to use Download, DCIM, and other folders.",
+    android_storage_granted: "Shared storage access granted",
     android_reset_rootfs: "Reset Linux rootfs",
     android_reset_rootfs_confirm: "Tap again to erase Linux rootfs",
     android_reset_requested: "Linux rootfs will be reinstalled on next launch",
@@ -634,6 +658,14 @@ static FA: Msg = Msg {
     android_guide_allow_notifications: "مجاز کردن اعلان‌ها",
     android_guide_close: "بستن",
     android_grant_storage: "اعطای دسترسی حافظه",
+    android_storage_title: "دسترسی به حافظهٔ مشترک",
+    android_storage_line1: "دارکی برای استفاده از پوشه‌های ‎/sdcard مثل Download، DCIM و Pictures به دسترسی «همهٔ فایل‌ها» نیاز دارد.",
+    android_storage_line2: "بدون این دسترسی، لینوکس در حالت محدود از ‎/root شروع می‌شود. بعداً هم می‌توانید از تنظیمات دسترسی را فعال کنید.",
+    android_storage_grant: "باز کردن تنظیمات",
+    android_storage_continue: "ادامه در حالت محدود",
+    android_storage_limited_notice: "حالت محدود: حافظهٔ مشترک در دسترس نیست؛ شروع در ‎/root",
+    android_storage_limited_status: "حالت محدود: حافظهٔ مشترک در دسترس نیست. لینوکس از ‎/root شروع می‌شود و به ‎/sdcard دسترسی ندارد؛ برای استفاده از Download، DCIM و پوشه‌های دیگر دسترسی را فعال کنید.",
+    android_storage_granted: "دسترسی به حافظهٔ مشترک فعال شد",
     android_reset_rootfs: "بازنشانی روت‌اف‌اس لینوکس",
     android_reset_rootfs_confirm: "دوباره بزنید تا روت‌اف‌اس لینوکس پاک شود",
     android_reset_requested: "روت‌اف‌اس لینوکس در اجرای بعدی دوباره نصب می‌شود",

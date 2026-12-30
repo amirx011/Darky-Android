@@ -157,6 +157,16 @@ impl App {
 
         match state {
             ElementState::Pressed => {
+                if self.storage_prompt_blocking() {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        match hit.action {
+                            HitAction::AndroidStorageGrant => self.request_android_storage_grant(),
+                            HitAction::AndroidStorageContinue => self.decline_android_storage(),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
                 if self.has_rdp_modal() {
                     if let Some(hit) = self.ui.hit_at(x, y).cloned() {
                         match hit.action {
@@ -300,6 +310,7 @@ impl App {
                 if self.ui.settings_open
                     && !self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
                     && !self.ui.android_help
+                    && !self.ui.android_storage_prompt
                 {
                     self.close_settings();
                     return;
@@ -477,6 +488,9 @@ impl App {
                 }
             }
             ElementState::Released => {
+                if self.storage_prompt_blocking() {
+                    return;
+                }
                 if self.has_rdp_modal() {
                     return;
                 }
@@ -674,6 +688,9 @@ impl App {
     }
 
     pub(crate) fn handle_wheel(&mut self, delta: MouseScrollDelta, x: f32, y: f32) {
+        if self.storage_prompt_blocking() {
+            return;
+        }
         if (self.ui.theme_menu_open || self.ui.starship_menu_open)
             && self
                 .ui

@@ -11,6 +11,11 @@
         dir
     }
 
+    fn assert_private_mode(path: &Path) {
+        let mode = fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{} must stay mode 0600", path.display());
+    }
+
     #[test]
     fn starship_palette_rewrites_only_palette_line() {
         let text = starship_config_with_palette(None, "darky-purple");
@@ -299,13 +304,129 @@
 
     #[test]
     fn fastfetch_config_uses_compact_mobile_layout() {
-        assert!(FASTFETCH_CONFIG.contains("\"type\": \"small\""));
+        assert!(FASTFETCH_CONFIG.contains("\"logo\": {\n    \"type\": \"small\""));
+        assert!(FASTFETCH_CONFIG.contains("\"position\": \"left\""));
+        assert!(!FASTFETCH_CONFIG.contains("\"type\": \"none\""));
+        assert!(FASTFETCH_CONFIG.contains(
+            "\"color\": {\n      \"1\": \"38;2;148;185;248\"\n    }"
+        ));
+        assert!(FASTFETCH_CONFIG.contains("\"keys\": \"38;2;148;185;248\""));
+        assert!(FASTFETCH_CONFIG.contains("\"title\": \"38;2;148;185;248\""));
+        assert!(FASTFETCH_CONFIG.contains("\"separator\": \"38;2;197;218;255\""));
         assert!(FASTFETCH_CONFIG.contains("\"separator\": \": \""));
         assert!(FASTFETCH_CONFIG.contains("\"ndigits\": 1"));
-        assert!(FASTFETCH_CONFIG.contains("\"left\": 1"));
-        assert!(FASTFETCH_CONFIG.contains("\"right\": 2"));
+        assert!(FASTFETCH_CONFIG.contains("\"type\": \"command\""));
+        assert!(FASTFETCH_CONFIG.contains("\"text\": \"uname -r\""));
+        assert!(FASTFETCH_CONFIG.contains("\"format\": \"{~0,30}…\""));
+        assert!(FASTFETCH_CONFIG.contains(
+            "\"type\": \"cpu\",\n      \"format\": \"{name}\""
+        ));
+        assert!(FASTFETCH_CONFIG.contains(
+            "\"format\": \"{size-used} / {size-total} ({size-percentage})\""
+        ));
+        assert!(FASTFETCH_CONFIG.contains("\"paddingLeft\": 0"));
         assert!(FASTFETCH_CONFIG.contains("\"symbol\": \"circle\""));
         assert!(FASTFETCH_CONFIG.contains("\"modules\""));
+        assert!(!FASTFETCH_CONFIG.contains("\"host\""));
+        assert!(!FASTFETCH_CONFIG.contains("\"position\": \"top\""));
+        assert!(!FASTFETCH_CONFIG.contains("\"paddingLeft\": 2"));
+        assert!(!FASTFETCH_CONFIG.contains("\"right\": 2"));
+    }
+
+    #[test]
+    fn fastfetch_config_parses_as_schema_valid_left_logo_json() {
+        let value: serde_json::Value =
+            serde_json::from_str(FASTFETCH_CONFIG).expect("fastfetch config must be valid JSON");
+        assert_eq!(value["logo"]["type"], "small");
+        assert_eq!(value["logo"]["position"], "left");
+        assert_eq!(value["logo"]["padding"]["left"], 1);
+        assert_eq!(value["logo"]["padding"]["right"], 1);
+        assert_eq!(value["logo"]["padding"]["top"], 0);
+        assert_eq!(value["logo"]["color"]["1"], "38;2;148;185;248");
+        assert_eq!(value["display"]["separator"], ": ");
+        assert_eq!(value["display"]["color"]["keys"], "38;2;148;185;248");
+        assert_eq!(value["display"]["color"]["title"], "38;2;148;185;248");
+        assert_eq!(value["display"]["color"]["separator"], "38;2;197;218;255");
+
+        let modules = value["modules"].as_array().expect("modules array");
+        assert!(!modules.iter().any(|module| module == "host"));
+        assert!(modules.iter().any(|module| {
+            module.get("type").and_then(|kind| kind.as_str()) == Some("command")
+                && module.get("text").and_then(|text| text.as_str()) == Some("uname -r")
+        }));
+        assert!(modules.iter().any(|module| {
+            module.get("type").and_then(|kind| kind.as_str()) == Some("disk")
+                && module.get("format").and_then(|format| format.as_str())
+                    == Some("{size-used} / {size-total} ({size-percentage})")
+        }));
+
+        for (accent, secondary) in [("#5FE0D0", "#A9F3E8"), ("#E95420", "#FFB489")] {
+            let themed: serde_json::Value =
+                serde_json::from_str(&fastfetch_config_for(accent, secondary))
+                    .expect("themed config must be valid JSON");
+            assert_eq!(themed["logo"]["position"], "left");
+            assert!(!themed.to_string().contains(accent));
+            assert!(!themed.to_string().contains(secondary));
+        }
+    }
+
+    #[test]
+    fn fastfetch_config_tracks_theme_colors() {
+        let teal = fastfetch_config_for("#5fe0d0", "#a9f3e8");
+        assert!(teal.contains("\"1\": \"38;2;95;224;208\""));
+        assert!(teal.contains("\"keys\": \"38;2;95;224;208\""));
+        assert!(teal.contains("\"title\": \"38;2;95;224;208\""));
+        assert!(teal.contains("\"separator\": \"38;2;169;243;232\""));
+        assert!(!teal.contains("38;2;148;185;248"));
+        assert!(!teal.contains("38;2;197;218;255"));
+
+        let fallback = fastfetch_config_for("bad", "also-bad");
+        assert_eq!(fallback, FASTFETCH_CONFIG);
+    }
+
+    #[test]
+    fn fastfetch_config_sync_updates_only_managed_files() {
+        let dir = temp_dir("fastfetch-sync");
+        let path = dir.join(".config/fastfetch/config.jsonc");
+
+        // Missing file gets the active theme.
+        assert!(sync_fastfetch_config_at(&path, "#E95420", "#FFB489").unwrap());
+        assert_private_mode(&path);
+        let orange = fs::read_to_string(&path).unwrap();
+        assert_eq!(orange, fastfetch_config_for("#E95420", "#FFB489"));
+        assert!(!sync_fastfetch_config_at(&path, "#E95420", "#FFB489").unwrap());
+
+        // A generated file follows later theme changes.
+        assert!(sync_fastfetch_config_at(&path, "#BD93F9", "#D6ACFF").unwrap());
+        assert_private_mode(&path);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            fastfetch_config_for("#BD93F9", "#D6ACFF")
+        );
+        // Seeding default blue must not clobber a generated theme config.
+        assert!(!seed_fastfetch_config_at(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), fastfetch_config_for("#BD93F9", "#D6ACFF"));
+
+        // Untouched legacy defaults are migrated by sync too.
+        fs::write(&path, FASTFETCH_LEGACY_CONFIGS[0]).unwrap();
+        assert!(sync_fastfetch_config_at(&path, "#5FE0D0", "#A9F3E8").unwrap());
+        assert_private_mode(&path);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            fastfetch_config_for("#5FE0D0", "#A9F3E8")
+        );
+
+        // Custom and empty files are preserved.
+        let custom = "{\"logo\": {\"type\": \"none\"}}\n";
+        fs::write(&path, custom).unwrap();
+        assert!(!sync_fastfetch_config_at(&path, "#9DD6A4", "#C5F0C8").unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+
+        fs::write(&path, "").unwrap();
+        assert!(!sync_fastfetch_config_at(&path, "#9DD6A4", "#C5F0C8").unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -315,12 +436,41 @@
         assert!(!path.exists());
 
         assert!(seed_fastfetch_config_at(&path).unwrap());
+        assert_private_mode(&path);
         assert_eq!(fs::read_to_string(&path).unwrap(), FASTFETCH_CONFIG);
+        assert!(!seed_fastfetch_config_at(&path).unwrap());
 
         let custom = "{\"logo\": {\"type\": \"none\"}}\n";
         fs::write(&path, custom).unwrap();
         assert!(!seed_fastfetch_config_at(&path).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+
+        fs::write(&path, "").unwrap();
+        assert!(!seed_fastfetch_config_at(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fastfetch_config_migrates_only_untouched_legacy_defaults() {
+        let dir = temp_dir("fastfetch-migrate");
+        let path = dir.join(".config/fastfetch/config.jsonc");
+
+        for legacy in FASTFETCH_LEGACY_CONFIGS {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, legacy).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(seed_fastfetch_config_at(&path).unwrap());
+            assert_private_mode(&path);
+            assert_eq!(fs::read_to_string(&path).unwrap(), FASTFETCH_CONFIG);
+        }
+
+        // A single edit to an old default keeps the user's file intact.
+        let edited = FASTFETCH_LEGACY_CONFIGS[1].replace("paddingLeft\": 2", "paddingLeft\": 4");
+        fs::write(&path, &edited).unwrap();
+        assert!(!seed_fastfetch_config_at(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
 
         let _ = fs::remove_dir_all(&dir);
     }

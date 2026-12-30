@@ -60,6 +60,7 @@ impl App {
             && self.pending_clipboard_read.is_none()
             && self.pending_zmodem.is_none()
             && !self.has_rdp_modal()
+            && !self.storage_prompt_blocking()
     }
 
     pub(super) fn pinch_second_finger_in_terminal(&self) -> bool {
@@ -141,6 +142,7 @@ impl App {
             || self.pending_clipboard_read.is_some()
             || self.pending_zmodem.is_some()
             || self.has_rdp_modal()
+            || self.storage_prompt_blocking()
             || self.hints_open
         {
             return false;
@@ -200,6 +202,7 @@ impl App {
                 if self.ui.settings_open
                     && !self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
                     && !self.ui.android_help
+                    && !self.ui.android_storage_prompt
                 {
                     self.close_settings();
                     return true;

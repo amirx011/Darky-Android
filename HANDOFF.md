@@ -1,47 +1,70 @@
 # Darky-Android — Agent Handoff Log
 
-**Current Task:** Final Cleanup & Bugfix Slice (5 Remaining Bugs + 10 Backlog Items) — **ALL 15 DONE**
-**Next Action:** None — stop here.
+**Current Task:** Device-recording bugfix slice (5 reported bugs on `dev.darky.darky` v1.0.2, reference device `RF8YA05Q1YY`, Android 17/API 37, 1080×2340) — **COMPLETE**
+**Next Action:** Await owner review / commit permission. No commits or pushes were made.
 
-**Constraints held:** `--offline --locked` only; no network/downloads; no `cargo fmt --all`; no `git commit`; `AGENTS.md` untouched; `#![forbid(unsafe_code)]` preserved on applicable crates; `unsafe` annotated with nearby `// SAFETY:`; targeted regression tests added; touched production `.rs` files `<= 850` lines; existing dirty refactor preserved.
+**Constraints held:** source edits authorized by owner; no commit/push without permission; no downloads/uploads over 50 MB (and ask before any new download); `cargo fmt --all` not run; `PATH="$HOME/.cargo/bin:$PATH"` used; temporary build/review artifacts under `/tmp/opencode` cleaned before final report; report remains untracked.
 
----
-
-## Part A — 5 Remaining Bugs (DONE)
-
-1. **Raw IPv6 RDP SSH Tunnel** — `crates/darky-core/src/snippets/ssh.rs` + `rdp.rs`: extracted `format_forward_host`, used by both `SshHost::rdp_tunnel_argv` and `RdpHost::ssh_forward_spec`; regression test `ssh_tunnel_accepts_bare_ipv6_forward_target` (asserts `-L 127.0.0.1:41001:[::1]:3389`).
-2. **Picker `requestCode` Collision & `destinationDir` Race** — `DarkyShareBridge.java` + `DarkyActivity.java`: immutable `PickSession` in `AtomicReference<PickSession> activePick`; safe per-request `pickActivityRequestCode` (`5103..=5358`); `onActivityResult` checks session/request code and clears via `compareAndSet(session, null)`; updated `testPickRequestIdGuards` covers distinct codes, stale ids, mismatched request codes, and atomic destination clearing.
-3. **Wayland `MAX_CLIPBOARD_WRITERS` Exhaustion** — `crates/darky-display/src/shm.rs` + `server/mod.rs`: added `write_owned_fd_timeout` (`O_NONBLOCK` + `poll` deadline) and used 5s timeout in `spawn_clipboard_write`; regression test `write_owned_fd_timeout_times_out_on_unread_pipe`.
-4. **Wayland Burst Client Drop** — `crates/darky-display/src/server/client.rs`: `read_client` processes messages inside each read chunk before enforcing `MAX_CLIENT_READ_BUF` / `MAX_CLIENT_FD_QUEUE`; tests `valid_sync_burst_over_buffer_limit_keeps_client` and `unparseable_client_data_drops_client`.
-5. **Lingering Relaunch Notification** — `DarkyNotifications.java` (`cancelRelaunch`, null-safe) + `DarkyActivity.java` (`onCreate` calls it); Java test `testRelaunchNotificationCleanup` verifies null no-op and id `1002`.
-
-## Part B — Non-Critical Backlog (DONE)
-
-6. **D-State `wait()` & `POLLNVAL`** — `android_guest.rs`: non-Unix `kill/wait` strictly behind `#[cfg(not(unix))]`; `dispatch.rs`: bounded `wait_after_termination` in interrupted branch returns `"package command did not exit after termination"`, disconnect mask includes `POLLNVAL`; test `disconnect_mask_includes_pollnval`, `half_closed_client_is_not_treated_as_disconnected` retained.
-7. **Dedicated PNG Clipboard Executor** — `DarkyActivity.java` adds `imageClipboardExecutor` (shutdown in `onDestroy`); `DarkyClipboardBridge.clipboardStoreImage` uses it.
-8. **Negative `deleteSurroundingPlan` Lengths** — `DarkyInputConnectionBase.java` clamps before/after to `>=0`; `testImeDeleteSurrounding` asserts `(-2,1,0)->{0,0,1}` and `(1,-3,0)->{0,1,0}`.
-9. **Temp SHM Cleanup on Fallback Error** — `shm.rs` `create_file_backed_shm` removes path on write/flush/seek error.
-10. **Kerberos UDP Tries All Addresses** — `crates/darky-rdp/src/network.rs`: `send_udp` resolves all addresses and tries each via `send_udp_to`, returning first success or last error; existing UDP transport test passes.
-11. **`strip_non_code` URL Comment Bug** — `tests/python/test_unsafe_audit.py`: strips double-quoted strings before `//`; regression test `test_string_url_does_not_hide_unsafe`.
-12. **Dangling Symlink Storage Check** — `storage.rs` `setup_android_storage_links` uses `symlink_metadata().is_ok()`.
-13. **Runtime Package Name** — `jni_bridge/mod.rs` adds `android_package_uri()` with fallback `package:dev.darky.darky`; reused by `request_storage_permission` (`storage.rs`) and `open_app_settings`.
-14. **Unique `share_file` Staging Name** — `jni_bridge/mod.rs` adds `unique_share_file_name(seq, name)` using `ATOMIC_FILE_SEQUENCE`, flat `shared/<seq>-<name>` bounded to 255 bytes without separators; test `unique_share_names_are_flat_and_bounded`.
-15. **Repair Shutdown Gating** — `helper_server/mod.rs` exposes `helper_shutdown_requested()`; `environment.rs` `spawn_guest_package_repair` gates steps on `guest_setup_cancelled() || exit_requested() || helper_shutdown_requested()`.
+**Recording:** `/home/RooTx/Desktop/darky-test-recording-2026-12-30.mp4` (614.8 s). Work artifacts under `/tmp/opencode/review*`, `/tmp/opencode/work/` were removed after verification. `photos.7z` remains restored at `/sdcard/Download/photos.7z` (1,975,956,819 bytes).
 
 ---
 
-## Previous Slices (still DONE)
-- 9-bug slice (`darky-display`, `darky-rdp`, `darky-core`, `darky-term`).
-- 10-bug Android slice (`darky-core`, `darky-app`, Java packaging).
+## Completed Fixes
+
+1. **`git clone` into `/sdcard` fails with `invalid index-pack output`**
+   - Root cause: proot `--link2symlink` renamed the original file before `symlink()` on `/sdcard` FUSE failed, losing/corrupting source files; git's pack finalization `link(tmp_pack, pack)` then failed.
+   - Fixed `proot-5.4.0/src/extension/link2symlink/link2symlink.c` to preflight/stage symlink creation before renaming/moving originals and to roll back on failure, while preserving errno. Regenerated `packaging/android-runtime/patches/proot-android-seccomp.patch` and verified byte-identical build from pristine source.
+   - Bumped Android runtime revision `14` → `15` in `scripts/build-android-runtime.sh` and `scripts/android-rootfs.py`; cached aarch64 runtime rebuilt at `~/.cache/darky/android/runtime/aarch64`.
+
+2. **IME text rollback/duplication typing URLs**
+   - Added `DarkyImeTextModel.java` rolling keyboard-visible context model; `getTextBeforeCursor`/`getExtractedText` now return committed tail + composing suffix with accurate selection offsets; composing state is cleared on all other live `InputConnection`s.
+   - Handled Gboard's `setComposingRegion()` URL re-composition: when a replacement composing region covers already-committed text, the stale committed suffix is backspaced once before showing the replacement (fixes `github.github.com` duplication while keeping normal backspace/retype/commit clean).
+   - Added wrapped IME preedit/pending overlay planning in `ui/bidi.rs` and terminal rendering/cursor support in `ui/terminal_view/terminal.rs` + `crates/darky-term/src/terminal/state.rs`; overlay wraps across rows, honors pending-wrap cursor, and updates row style generations/caches.
+   - Added Java/Rust unit tests for context model, stale connections, recompose regions, and wrapped overlay plans/cursors.
+
+3. **`mv photos.7z /Download` lost file**
+   - Added `ANDROID_ROOT_STORAGE_ALIASES` and `ensure_root_storage_aliases()` in `rootfs_util.rs`: creates absolute guest root aliases (`/Download -> /sdcard/Download`, `/DCIM`, `/Music`, etc.) only when absent and never overwriting existing guest paths or user files.
+   - Wired aliases into runtime overrides, fresh install/update/restore paths, environment preparation, and storage-permission grant refresh. Added unit test `root_storage_aliases_are_created_without_clobbering_guest_entries`.
+
+4. **Startup storage prompt / graceful limited mode**
+   - Added API 30+ startup storage prompt (`AndroidStorageGrant` / `AndroidStorageContinue`), EN/FA strings, modal draw above/below guest setup rules, and input guards across IME/keyboard/pointer/touch/settings.
+   - Grant opens Android All-files settings and keeps prompt visible until resume; on grant/resume the prompt closes, limited state clears, root aliases refresh, and the initial tab opens at `/sdcard`. Decline closes prompt, keeps `/root` cwd, shows limited-mode notice/status/toast, and does not re-prompt that launch.
+   - Added JNI storage-state refresh/wake (`take_storage_state_changed`) on `onResume`/permission result and initial-tab deferral while prompt is unanswered.
+
+5. **Fastfetch messy/unwrapped output + theme-colored left logo**
+   - Redesigned `legacy/fastfetch.jsonc` compactly: small logo on the **left**, short kernel (`uname -r` truncated to 30 chars + `…`), CPU name only, compact disk `used / total (pct)`, circles color row; all lines fit unwrapped at ~52 columns.
+   - Logo, title, keys and separator colors are generated from the active theme accent/secondary using 24-bit SGR colors (`38;2;r;g;b`) because guest fastfetch 2.40.4 rejects hex color literals. `apply_config()` syncs the generated config whenever the theme/mode changes, so colors follow dark/light variants live.
+   - Seeding still only when missing and keeps mode `-rw-------`; exact-match migration upgrades untouched legacy defaults (`FASTFETCH_LEGACY_CONFIGS`, including the earlier logo-top/no-logo defaults) and preserves custom edits, comment changes, and empty files. Tests added in `integrations/tests.rs`.
+
+6. **Settings polish: Starship theme placement + collapsible Terminal sections**
+   - Moved the Starship theme selector from the Terminal tab to the Appearance tab directly below the Color theme selector, including its swatches, hint, install/save notice, dropdown overlay, and hit testing.
+   - Added a shared collapsible settings card header (`SettingsSectionToggle`) with title, compact value/status summary, chevron, 36 dp+ hit target, and RTL-aware layout.
+   - Terminal sections now collapse: Typography and Local display open by default; Terminal behavior, Rootfs & storage, Keep Darky alive in the background, and Remote control start collapsed. `UiState.settings_sections_open` persists while the panel is open and resets to defaults with "Reset to defaults"; content height/scroll/hit rects follow expansion state.
+   - Added UI tests covering Starship selector placement/dropdown and Terminal section collapse/expand + scroll height.
 
 ---
 
-## Verification (Final Cleanup Slice)
-- `cargo test --workspace --offline --locked` — PASS.
-- `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` — PASS.
-- `cargo check -p darky --target aarch64-linux-android --offline --locked` (and `--tests`) — PASS.
-- `cargo check -p darky --target x86_64-linux-android --offline --locked` (and `--tests`) — PASS.
-- `python3 -m unittest discover -s tests/python` — PASS (27 tests, `test_unsafe_audit.py` included).
-- `bash tests/java/run-java-tests.sh` — PASS (17 passed, 0 failed).
-- `git diff --check` — PASS.
-- Line cap: touched production `.rs` files all `<= 850` (`shm.rs` 836, `jni_bridge/mod.rs` 821, `dispatch.rs` 736, `environment.rs` 550, `client.rs` 403, `network.rs` 258, `ssh.rs` 436, `rdp.rs` 195, `android_guest.rs` 819). Pre-existing dirty `crates/darky-app/src/i18n.rs` (1038) was not touched by this slice.
+## Verification (final state)
+
+- `PATH="$HOME/.cargo/bin:$PATH" cargo test --workspace --locked` — passed.
+- `PATH="$HOME/.cargo/bin:$PATH" cargo clippy --workspace --all-targets --locked -- -D warnings` — passed.
+- `bash tests/java/run-java-tests.sh` — 20 passed, 0 failed (including new IME tests).
+- `git diff --check` — passed (`.gitattributes` keeps `*.patch` context whitespace exempt).
+- Release APK rebuilt with runtime rev 15 and installed:
+  `packaging/out/darky-android-release.apk` (`scripts/build-android-release.sh --target aarch64-linux-android`).
+- Device checks on `RF8YA05Q1YY`:
+  - Storage prompt appeared in limited state on launch; decline showed limited mode/settings status and `/root`; grant opened All-files settings; returning after grant closed prompt, created `/sdcard` initial tab, and refreshed root aliases (`ls -ld /Download /DCIM /Music` resolve to shared storage).
+  - `touch /root/<probe> && mv /root/<probe> /Download/` landed in `/sdcard/Download/`.
+  - `git clone file:///root/src /sdcard/<probe>` succeeded and source tree remained intact (probe cleaned).
+  - Gboard URL typing: `echo github.com` rendered once (no `github.github.com`), backspace/delete/retype and Done committed cleanly; long 55-char preedit wrapped across two rows with cursor at wrapped end and collapsed correctly after backspaces.
+  - `fastfetch` rendered compact, unwrapped output at ~52 columns with the logo on the left; guest config is mode `-rw-------` and seeded/synced from active theme. Switched Darky Blue Dark → Darky Teal Dark → Darky Teal Light → dark follow-system and verified logo/title/key/separator colors updated live (`#94B9F8` → `#5FE0D0` → teal-light `#0B7F75`/`#0F766E`); restored Follow system + Darky Blue Dark afterwards. Existing custom/empty preservation and legacy migration covered by Rust tests.
+  - Settings polish verified on device: Appearance shows Starship theme directly below Color theme and its dropdown opens/scrolls with all palettes; Terminal shows Typography + Local display open and Terminal behavior/Rootfs & storage/Background/Remote control collapsed with summaries; expanding Terminal behavior and Rootfs & storage, then scrolling, rendered controls/buttons cleanly without overlap.
+
+## Cleanup / Notes
+
+- Removed device probes from `/sdcard`, `/sdcard/Download`, and guest `/root` visible tree (`/root/src` probe removed from `/root`; its hidden proot `.l2s` cache entries were moved to guest `/tmp/darky-probe-leftover` because proot hides internal `.l2s` entries from guest readdir/rm).
+- Removed `/tmp/opencode/work`, `/tmp/opencode/review*`, and temporary build logs.
+- Working tree changes remain uncommitted for owner review (33 modified files + new `.gitattributes`, `DarkyImeTextModel.java`, `app/storage.rs`).
+
+## Previous Slices
+- Earlier completed slices (15-item cleanup/backlog, Phase 3/4 display/RDP checks) are unchanged; see repository history for prior details.

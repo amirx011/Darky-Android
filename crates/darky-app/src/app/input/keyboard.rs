@@ -498,6 +498,18 @@ impl App {
         if crate::android::guest_setup_modal_active() {
             return;
         }
+        if self.storage_prompt_blocking() {
+            if event.state == ElementState::Pressed {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Escape) | Key::Named(NamedKey::BrowserBack) => {
+                        self.decline_android_storage();
+                    }
+                    Key::Named(NamedKey::Enter) => self.request_android_storage_grant(),
+                    _ => {}
+                }
+            }
+            return;
+        }
         if self.has_rdp_modal() {
             self.handle_rdp_modal_key(&event);
             return;

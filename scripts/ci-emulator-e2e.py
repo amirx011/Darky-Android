@@ -564,6 +564,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         app.probe()
         app_mode = True
 
+        # `install -g` grants runtime permissions but not the special
+        # MANAGE_EXTERNAL_STORAGE appop. Without it Android 11+ shows the
+        # blocking startup storage prompt and defers the initial shell, so
+        # remote commands that need a tab never get one. Grant shared storage
+        # before launch to exercise the normal terminal flow.
+        adb.shell(
+            f"appops set {shlex.quote(args.package)} "
+            "MANAGE_EXTERNAL_STORAGE allow\n",
+            timeout=30,
+        )
+        log("shared storage access granted for E2E")
+
         # Keep the headless emulator display awake so Android does not revoke
         # window focus while guest setup runs, and unlock/dismiss keyguard
         # before launching the activity.

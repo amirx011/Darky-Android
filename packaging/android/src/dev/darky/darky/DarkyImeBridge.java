@@ -121,12 +121,17 @@ final class DarkyImeBridge {
     }
 
     void clearAllImeComposing() {
+        clearOtherImeComposing(null);
+    }
+
+    /** Discard composing text on every connection except {@code keep}. */
+    void clearOtherImeComposing(DarkyInputConnectionBase keep) {
         synchronized (inputConnections) {
             for (int i = inputConnections.size() - 1; i >= 0; i--) {
                 DarkyInputConnectionBase connection = inputConnections.get(i).get();
                 if (connection == null) {
                     inputConnections.remove(i);
-                } else {
+                } else if (connection != keep) {
                     connection.clearComposingSilently();
                 }
             }
@@ -307,8 +312,8 @@ final class DarkyImeBridge {
             outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
                     | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                     | EditorInfo.IME_FLAG_NO_FULLSCREEN;
-            outAttrs.initialSelStart = 0;
-            outAttrs.initialSelEnd = 0;
+            outAttrs.initialSelStart = activity.imeContextLength();
+            outAttrs.initialSelEnd = activity.imeContextLength();
             outAttrs.initialCapsMode = 0;
             DarkyInputConnectionBase connection =
                     DarkyActivity.newInputConnection(activity, this);

@@ -198,7 +198,10 @@ impl ApplicationHandler for App {
 
         self.apply_config();
         #[cfg(target_os = "android")]
-        crate::android::ensure_storage_access();
+        {
+            crate::android::ensure_storage_access();
+            self.sync_android_storage_startup();
+        }
         // Size the first terminal to the real surface before spawning a shell
         // so the child never sees a startup SIGWINCH/clear-prompt race.
         if let Some(window) = self.window.as_ref() {
@@ -263,6 +266,9 @@ impl ApplicationHandler for App {
                 crate::android::stop_session_service();
                 event_loop.exit();
                 return;
+            }
+            if crate::android::take_storage_state_changed() {
+                self.handle_android_storage_state_changed();
             }
             if !self.background_suspended() {
                 self.ensure_initial_tab();

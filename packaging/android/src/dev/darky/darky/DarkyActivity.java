@@ -80,6 +80,7 @@ public class DarkyActivity extends NativeActivity {
     volatile boolean windowFocused;
     volatile boolean systemBarsLight;
     private final DarkyImeBridge imeBridge = new DarkyImeBridge(this);
+    private final DarkyImeTextModel imeTextModel = new DarkyImeTextModel();
 
     private native void nativeOnNotificationClicked(String id);
     private native void nativeOnFilePicked(long requestId, String name);
@@ -630,6 +631,22 @@ public class DarkyActivity extends NativeActivity {
     /** Called from Rust through JNI to discard any active IME composing text. */
     public void resetImeInput() {
         imeBridge.resetImeInput();
+    }
+
+    DarkyImeTextModel imeTextModel() {
+        return imeTextModel;
+    }
+
+    int imeContextLength() {
+        DarkyImeTextModel model = imeTextModel;
+        return model != null ? model.length(null) : 0;
+    }
+
+    void clearOtherImeComposing(DarkyInputConnectionBase keep) {
+        DarkyImeBridge bridge = imeBridge;
+        if (bridge != null) {
+            bridge.clearOtherImeComposing(keep);
+        }
     }
 
     /** Called from Rust through JNI to hide the soft keyboard. */

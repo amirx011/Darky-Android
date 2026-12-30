@@ -101,6 +101,7 @@ pub enum HitAction {
     SettingsToggle,
     SettingsClose,
     SettingsTab(SettingsTab),
+    SettingsSectionToggle(SettingsSection),
     RestoreSessionToggle,
     WinMin,
     WinMax,
@@ -148,6 +149,10 @@ pub enum HitAction {
     AndroidOpenDeveloperSettings,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     AndroidGrantStorage,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AndroidStorageGrant,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AndroidStorageContinue,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     AndroidResetRootfs,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -244,12 +249,45 @@ pub enum SettingsTab {
     Terminal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsSection {
+    Typography,
+    TerminalBehavior,
+    LocalDisplay,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AndroidStorage,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AndroidMaintenance,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    AndroidRemoteControl,
+}
+
+impl SettingsSection {
+    pub const COUNT: usize = 6;
+    /// Typography and Local display stay visible by default; the denser
+    /// sections start collapsed so the Terminal tab opens uncluttered.
+    pub const DEFAULT_OPEN: [bool; Self::COUNT] = [true, false, true, false, false, false];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Typography => 0,
+            Self::TerminalBehavior => 1,
+            Self::LocalDisplay => 2,
+            Self::AndroidStorage => 3,
+            Self::AndroidMaintenance => 4,
+            Self::AndroidRemoteControl => 5,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct UiState {
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
     pub settings_scroll: f32,
     pub max_settings_scroll: f32,
+    /// Expanded state for collapsible Terminal settings sections.
+    pub settings_sections_open: [bool; SettingsSection::COUNT],
     pub theme_menu_open: bool,
     pub starship_menu_open: bool,
     /// First visible row and viewport size of the open dropdown menu.
@@ -266,6 +304,15 @@ pub struct UiState {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub shell_installing: bool,
     pub android_help: bool,
+    /// Startup prompt asking for shared-storage access on Android 11+.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_storage_prompt: bool,
+    /// Shared storage is unavailable; the guest runs in limited mode (`/root`).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_storage_limited: bool,
+    /// Whether the initial storage-access check has run this launch.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_storage_checked: bool,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_reset_confirm: bool,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -344,6 +391,22 @@ pub struct UiState {
     pub transparent: bool,
     /// Short-lived status message: `(text, is_error)`.
     pub toast: Option<(String, bool)>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl UiState {
+    /// Status text shown in Android settings when shared storage is in
+    /// limited mode. Kept platform-independent so host tests can assert it.
+    pub(crate) fn android_storage_status(
+        &self,
+        msg: &crate::i18n::Msg,
+    ) -> Option<&'static str> {
+        if self.android_storage_limited {
+            Some(msg.android_storage_limited_status)
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) const PENDING_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);

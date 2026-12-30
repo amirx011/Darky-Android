@@ -43,6 +43,9 @@ impl App {
     }
 
     pub(crate) fn toggle_settings(&mut self) {
+        if self.storage_prompt_blocking() {
+            return;
+        }
         self.ui.settings_open = !self.ui.settings_open;
         if self.ui.settings_open {
             #[cfg(target_os = "android")]
@@ -308,6 +311,29 @@ impl App {
         self.schedule_save();
     }
 
+    pub(crate) fn toggle_settings_section(&mut self, section: SettingsSection) {
+        let open = &mut self.ui.settings_sections_open[section.index()];
+        *open = !*open;
+        self.request_redraw();
+    }
+
+    pub(crate) fn reset_configuration_defaults(&mut self) {
+        self.config = Config::defaults(&self.presets);
+        darky_core::pty::set_android_guest_shell(None);
+        self.ui.theme_menu_open = false;
+        self.ui.starship_menu_open = false;
+        self.ui.settings_sections_open = SettingsSection::DEFAULT_OPEN;
+        self.ui.settings_notice = None;
+        self.ui.shell_notice = None;
+        self.ui.android_reset_confirm = false;
+        self.ui.android_restore_confirm = false;
+        self.ui.drag_slider = None;
+        self.ui.settings_scroll = 0.0;
+        self.ui.dropdown_scroll = 0;
+        self.apply_config();
+        self.schedule_save();
+    }
+
     pub(crate) fn handle_hit(
         &mut self,
         hit: HitBox,
@@ -477,8 +503,13 @@ impl App {
                 crate::android::open_developer_settings();
             }
             HitAction::AndroidGrantStorage => {
-                #[cfg(target_os = "android")]
-                crate::android::request_storage_access_settings();
+                self.request_android_storage_grant();
+            }
+            HitAction::AndroidStorageGrant => {
+                self.request_android_storage_grant();
+            }
+            HitAction::AndroidStorageContinue => {
+                self.decline_android_storage();
             }
             HitAction::AndroidResetRootfs => {
                 #[cfg(target_os = "android")]
@@ -662,6 +693,9 @@ impl App {
                 self.ui.drag_slider = None;
                 self.request_redraw();
             }
+            HitAction::SettingsSectionToggle(section) => {
+                self.toggle_settings_section(section);
+            }
             HitAction::WinMin => {
                 if let Some(window) = &self.window {
                     window.set_minimized(true);
@@ -732,28 +766,15 @@ impl App {
                 self.request_redraw();
             }
             HitAction::Reset => {
-                let defaults = Config::defaults(&self.presets);
-                self.config = defaults;
-                darky_core::pty::set_android_guest_shell(None);
                 if let Err(err) = app_config::remove_session() {
                     eprintln!("darky: could not clear session: {err}");
                 }
+                self.reset_configuration_defaults();
                 // Reset also restores the active Starship palette on disk.
                 let _ = integrations::apply_starship_palette(
                     &integrations::starship_config_path(),
                     &self.config.starship_theme,
                 );
-                self.ui.theme_menu_open = false;
-                self.ui.starship_menu_open = false;
-                self.ui.settings_notice = None;
-                self.ui.shell_notice = None;
-                self.ui.android_reset_confirm = false;
-                self.ui.android_restore_confirm = false;
-                self.ui.drag_slider = None;
-                self.ui.settings_scroll = 0.0;
-                self.ui.dropdown_scroll = 0;
-                self.apply_config();
-                self.schedule_save();
                 self.request_redraw();
             }
             HitAction::CopySelection => self.copy_selection(),

@@ -56,7 +56,6 @@ impl<'a> FrameBuilder<'a> {
         let sel = selection;
         let scroll = term.scroll_offset;
         let term_cursor = term.cursor_position();
-        let cursor = term_cursor;
         let cursor_color = term.theme_cursor();
         let preedit_active = focused
             && scroll == 0
@@ -67,6 +66,58 @@ impl<'a> FrameBuilder<'a> {
         } else {
             None
         };
+        let cursor_line_generation = term
+            .view_line_with_generation(term_cursor.1, scroll)
+            .map(|(generation, _)| generation);
+        let valid_pending = pending.as_ref().filter(|pending| {
+            pending.row == term_cursor.1
+                && pending.col == term_cursor.0
+                && cursor_line_generation == Some(pending.line_generation)
+                && std::time::Instant::now() < pending.expires
+        });
+        let overlay = if preedit_active {
+            let text = if let Some(pending) = valid_pending {
+                format!("{}{}", pending.text, self.ui.preedit)
+            } else {
+                self.ui.preedit.clone()
+            };
+            Some((text, true))
+        } else {
+            valid_pending.map(|pending| (pending.text.clone(), false))
+        };
+        let overlay_hash = overlay.as_ref().map(|(text, underline)| {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for byte in text.bytes() {
+                hash = mix_style(hash, byte as u64 + 1);
+            }
+            mix_style(hash, *underline as u64 + 1)
+        });
+        let overlay_plan = overlay.as_ref().and_then(|(text, _)| {
+            if text.is_empty() {
+                return None;
+            }
+            let plan = plan_overlay(
+                term_cursor.1,
+                term_cursor.0,
+                term.cursor_wrap_pending(),
+                text,
+                cols,
+                rows,
+            );
+            if plan.segments.is_empty() {
+                None
+            } else {
+                Some(plan)
+            }
+        });
+        let effective_cursor_row = overlay_plan
+            .as_ref()
+            .map(|plan| plan.cursor_row)
+            .unwrap_or(term_cursor.1);
+        let effective_cursor_col = overlay_plan
+            .as_ref()
+            .map(|plan| plan.cursor_col)
+            .unwrap_or(term_cursor.0);
         let mut cursor_visual: Option<(usize, usize)> = None;
         if focused {
             self.ui.row_maps.clear();
@@ -170,53 +221,21 @@ impl<'a> FrameBuilder<'a> {
                 &line.cells,
                 cols,
             );
-            if focused && row < self.ui.row_maps.len() {
-                self.ui.row_maps[row] = RowMap::from_layout(&base_layout);
-            }
-            let valid_pending = pending.as_ref().filter(|pending| {
-                pending.row == row
-                    && pending.col == term_cursor.0
-                    && pending.line_generation == line_generation
-                    && std::time::Instant::now() < pending.expires
-            });
-            let mut overlay_key: Option<(String, bool, u64, usize)> = None;
-            if preedit_active && row == term_cursor.1 {
-                let preedit = self.ui.preedit.clone();
-                let (text, underline, start_col) = if let Some(pending) = valid_pending {
-                    (
-                        format!("{}{}", pending.text, preedit),
-                        true,
-                        pending.col,
-                    )
-                } else {
-                    (preedit, true, term_cursor.0)
-                };
-                let mut hash = 0xcbf2_9ce4_8422_2325u64;
-                for byte in text.bytes() {
-                    hash = mix_style(hash, byte as u64 + 1);
-                }
-                overlay_key = Some((text, underline, hash, start_col));
-            } else if let Some(pending) = valid_pending {
-                let mut hash = 0xcbf2_9ce4_8422_2325u64;
-                for byte in pending.text.bytes() {
-                    hash = mix_style(hash, byte as u64 + 1);
-                }
-                overlay_key = Some((pending.text.clone(), false, hash, pending.col));
-            }
+            let overlay_segment = overlay_plan.as_ref().and_then(|plan| plan.segment(row));
             let mut synthetic: Option<Vec<darky_term::Cell>> = None;
             let mut overlay_width = 0usize;
-            let mut overlay_start_col = term_cursor.0;
-            if let Some((text, underline, _, start_col)) = &overlay_key {
+            if let Some(segment) = overlay_segment {
+                let underline = overlay.as_ref().is_some_and(|(_, underline)| *underline);
                 let pen = darky_term::Pen {
                     fg: Color::Default,
                     bg: Color::Default,
-                    underline_color: if *underline {
+                    underline_color: if underline {
                         Color::rgb(cursor_color)
                     } else {
                         Color::Default
                     },
                     attrs: darky_term::Attrs {
-                        underline: if *underline {
+                        underline: if underline {
                             darky_term::UnderlineStyle::Single
                         } else {
                             darky_term::UnderlineStyle::None
@@ -228,14 +247,13 @@ impl<'a> FrameBuilder<'a> {
                 let (cells, width) = overlay_cells(
                     &line.cells,
                     cols,
-                    *start_col,
-                    text,
+                    segment.start_col,
+                    &segment.text,
                     &pen,
-                    *underline,
+                    underline,
                 );
                 synthetic = Some(cells);
                 overlay_width = width;
-                overlay_start_col = *start_col;
             }
             let cells: &[darky_term::Cell] = synthetic.as_deref().unwrap_or(&line.cells);
             let synthetic_layout;
@@ -245,16 +263,17 @@ impl<'a> FrameBuilder<'a> {
             } else {
                 base_layout.as_ref()
             };
-            let row_cursor_col = if synthetic.is_some() {
-                overlay_start_col
-                    .saturating_add(overlay_width)
-                    .min(cols)
+            if focused && row < self.ui.row_maps.len() {
+                self.ui.row_maps[row] = RowMap::from_layout(layout);
+            }
+            let cursor_boundary = if row == effective_cursor_row {
+                effective_cursor_col.min(cols)
             } else {
-                term_cursor.0
+                term_cursor.0.min(cols)
             };
-            let cursor_target = layout.cursor_target_logical(row_cursor_col, cols);
-            if focused && row == term_cursor.1 {
-                cursor_visual = Some(layout.cursor_visual(row_cursor_col, cols));
+            let cursor_target = layout.cursor_target_logical(cursor_boundary, cols);
+            if focused && row == effective_cursor_row && row < rows {
+                cursor_visual = Some(layout.cursor_visual(effective_cursor_col, cols));
             }
             let doubled = line.size_attr != LineSize::Normal;
             let advance = if doubled { cell_w * 2.0 } else { cell_w };
@@ -285,13 +304,15 @@ impl<'a> FrameBuilder<'a> {
                 glyph_px,
                 line_height,
                 advance,
-                cursor,
+                (effective_cursor_col, effective_cursor_row),
                 focused,
                 self.blink_on,
                 scroll,
             );
-            if let Some((_, _, hash, _)) = &overlay_key {
-                row_generation = mix_style(row_generation, *hash);
+            if overlay_segment.is_some() {
+                if let Some(hash) = overlay_hash {
+                    row_generation = mix_style(row_generation, hash);
+                }
                 row_generation = mix_style(row_generation, overlay_width as u64);
             }
             row_style_generation.set(row_generation);
@@ -565,7 +586,7 @@ impl<'a> FrameBuilder<'a> {
                     term.cursor_visible,
                     row,
                     col_i,
-                    (cursor_target, cursor.1),
+                    (cursor_target, effective_cursor_row),
                     term.cursor_shape,
                 );
                 if cursor_here && self.blink_on {
@@ -701,14 +722,21 @@ impl<'a> FrameBuilder<'a> {
         }
         // Cursor. IME preedit and the short-lived pending commit are folded
         // into the row layout above, so the cursor uses the same visual map.
-        if scroll == 0 && term.cursor_visible && self.blink_on {
-            let (cursor_col, cursor_span) = cursor_visual.unwrap_or((cursor.0, 1));
+        if scroll == 0
+            && term.cursor_visible
+            && self.blink_on
+            && effective_cursor_row < rows
+        {
+            let (cursor_col, cursor_span) = cursor_visual.unwrap_or((
+                effective_cursor_col.min(cols.saturating_sub(1)),
+                1,
+            ));
             let cx = ox + cursor_col as f32 * cell_w;
-            let cy = oy + cursor.1 as f32 * cell_h;
+            let cy = oy + effective_cursor_row as f32 * cell_h;
             let cursor_w = cell_w * cursor_span as f32;
             let rect = Rect::new(cx, cy, cursor_w, cell_h);
             let visible = rect.intersects(&var_clip);
-            if visible && cursor.0 < cols && cursor.1 < rows {
+            if visible && effective_cursor_col <= cols {
                 let cursor_col = col(cursor_color, 0.9);
                 match term.cursor_shape {
                     CursorShape::Block => {

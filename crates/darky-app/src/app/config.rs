@@ -240,6 +240,11 @@ impl App {
                 }
             }
             self.refresh_window_icons(fg, bg);
+            if let Err(err) =
+                crate::integrations::sync_fastfetch_config_for_theme(&theme.accent, &theme.secondary)
+            {
+                eprintln!("darky: could not sync fastfetch config: {err}");
+            }
         }
         for index in 0..self.tabs.len() {
             self.process_tab_effects(index);

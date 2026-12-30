@@ -130,6 +130,7 @@ pub fn set_event_proxy(proxy: winit::event_loop::EventLoopProxy) {
             .unwrap_or(false)
         || crate::rc::has_pending_requests()
         || NETWORK_CHANGED.load(Ordering::SeqCst)
+        || STORAGE_STATE_CHANGED.load(Ordering::SeqCst)
         || RELOAD_SETTINGS.load(Ordering::SeqCst)
         || PENDING_LOCALE
             .lock()
@@ -317,7 +318,13 @@ pub extern "system" fn Java_dev_darky_darky_DarkyActivity_nativeOnStorageStateCh
     _this: JObject<'local>,
 ) {
     refresh_storage_access_state();
+    STORAGE_STATE_CHANGED.store(true, Ordering::SeqCst);
     wake_event_loop();
+}
+
+/// Whether shared-storage permission changed since the last event-loop check.
+pub(crate) fn take_storage_state_changed() -> bool {
+    STORAGE_STATE_CHANGED.swap(false, Ordering::SeqCst)
 }
 
 /// JNI entry point called by `DarkyActivity.nativeOnNetworkChanged`.

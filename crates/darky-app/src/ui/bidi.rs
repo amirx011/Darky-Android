@@ -422,6 +422,102 @@ fn detect_phrases(units: &[Unit]) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// One visible row worth of a wrapped IME preedit/pending overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OverlaySegment {
+    pub(crate) row: usize,
+    pub(crate) start_col: usize,
+    pub(crate) text: String,
+}
+
+/// Precomputed wrapped overlay placement. `cursor_row`/`cursor_col` describe
+/// the insertion point after the overlay text; `cursor_col` may equal `cols`
+/// when the text ends exactly at the right edge (terminal pending wrap).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OverlayPlan {
+    pub(crate) segments: Vec<OverlaySegment>,
+    pub(crate) cursor_row: usize,
+    pub(crate) cursor_col: usize,
+}
+
+impl OverlayPlan {
+    pub(crate) fn segment(&self, row: usize) -> Option<&OverlaySegment> {
+        self.segments.iter().find(|segment| segment.row == row)
+    }
+}
+
+/// Split IME overlay text into terminal rows using the same wrapping rules as
+/// `Terminal::print_char`: a glyph that does not fit wraps before being drawn,
+/// wide glyphs consume two cells (or one in a one-column terminal), and
+/// combining marks attach to the previous grapheme.
+pub(crate) fn plan_overlay(
+    cursor_row: usize,
+    cursor_col: usize,
+    wrap_pending: bool,
+    text: &str,
+    cols: usize,
+    rows: usize,
+) -> OverlayPlan {
+    if cols == 0 {
+        return OverlayPlan {
+            segments: Vec::new(),
+            cursor_row,
+            cursor_col: 0,
+        };
+    }
+    let mut row = cursor_row;
+    let mut col = if wrap_pending {
+        cols
+    } else {
+        cursor_col.min(cols)
+    };
+    if col >= cols {
+        row += 1;
+        col = 0;
+    }
+    let mut segments: Vec<OverlaySegment> = Vec::new();
+    let mut cursor_row = row;
+    let mut cursor_col = col;
+    for grapheme in text.graphemes(true) {
+        let raw_width = UnicodeWidthStr::width(grapheme);
+        if raw_width == 0 {
+            if let Some(segment) = segments.last_mut() {
+                if segment.row == row && !segment.text.is_empty() {
+                    segment.text.push_str(grapheme);
+                }
+            }
+            continue;
+        }
+        let width = if cols < 2 { 1 } else { raw_width.min(2) };
+        if col + width > cols {
+            row += 1;
+            col = 0;
+        }
+        if row < rows {
+            if segments.last().is_none_or(|segment| segment.row != row) {
+                segments.push(OverlaySegment {
+                    row,
+                    start_col: col,
+                    text: String::new(),
+                });
+            }
+            if let Some(segment) = segments.last_mut() {
+                if segment.row == row {
+                    segment.text.push_str(grapheme);
+                }
+            }
+        }
+        col += width;
+        cursor_row = row;
+        cursor_col = col;
+    }
+    OverlayPlan {
+        segments,
+        cursor_row,
+        cursor_col,
+    }
+}
+
 /// Build synthetic cells for IME preedit/pending text inserted at `cursor_col`.
 /// The returned vector starts as a copy of `cells` with the composed glyphs
 /// overwriting the cells they cover, matching the grid terminal echo will
@@ -634,6 +730,129 @@ mod tests {
         let visual = layout.logical_to_visual(head);
         assert_eq!(layout.visual_to_logical[visual], head);
         assert_eq!(layout.visual_to_logical[visual + 1], head + 1);
+    }
+
+    #[test]
+    fn overlay_plan_wraps_at_column_edge_like_terminal_echo() {
+        // 52-column terminal, cursor at col 50: two glyphs fill the row and
+        // the next 9 wrap to the following row. Cursor ends on row 1 at col 9.
+        let plan = plan_overlay(3, 50, false, "github.com/", 52, 24);
+        assert_eq!(
+            plan.segments,
+            vec![
+                OverlaySegment {
+                    row: 3,
+                    start_col: 50,
+                    text: "gi".to_string(),
+                },
+                OverlaySegment {
+                    row: 4,
+                    start_col: 0,
+                    text: "thub.com/".to_string(),
+                },
+            ]
+        );
+        assert_eq!((plan.cursor_row, plan.cursor_col), (4, 9));
+
+        // Ending exactly at the right edge keeps the pending-wrap cursor on
+        // the same row at the column boundary (visual cursor on last cell).
+        let exact = plan_overlay(0, 50, false, "ab", 52, 24);
+        assert_eq!(
+            exact.segments,
+            vec![OverlaySegment {
+                row: 0,
+                start_col: 50,
+                text: "ab".to_string(),
+            }]
+        );
+        assert_eq!((exact.cursor_row, exact.cursor_col), (0, 52));
+        let cells = cells_from("", 52);
+        let layout = RowLayout::new(&cells, 52);
+        assert_eq!(layout.cursor_visual(exact.cursor_col, 52).0, 51);
+    }
+
+    #[test]
+    fn overlay_plan_respects_pending_wrap_and_wide_glyphs() {
+        // Base cursor is parked at the last cell with wrap_next set; the first
+        // overlay glyph starts on the next row instead of overwriting col 51.
+        let pending = plan_overlay(1, 51, true, "github", 52, 24);
+        assert_eq!(
+            pending.segments,
+            vec![OverlaySegment {
+                row: 2,
+                start_col: 0,
+                text: "github".to_string(),
+            }]
+        );
+        assert_eq!((pending.cursor_row, pending.cursor_col), (2, 6));
+
+        // A wide glyph that would only half-fit wraps to the next row intact.
+        let wide = plan_overlay(0, 50, false, "a界b", 52, 24);
+        assert_eq!(
+            wide.segments,
+            vec![
+                OverlaySegment {
+                    row: 0,
+                    start_col: 50,
+                    text: "a".to_string(),
+                },
+                OverlaySegment {
+                    row: 1,
+                    start_col: 0,
+                    text: "界b".to_string(),
+                },
+            ]
+        );
+        assert_eq!((wide.cursor_row, wide.cursor_col), (1, 3));
+
+        // Combining marks stay attached to the preceding grapheme.
+        let combining = plan_overlay(0, 10, false, "e\u{0301}x", 20, 4);
+        assert_eq!(
+            combining.segments,
+            vec![OverlaySegment {
+                row: 0,
+                start_col: 10,
+                text: "e\u{0301}x".to_string(),
+            }]
+        );
+        assert_eq!((combining.cursor_row, combining.cursor_col), (0, 12));
+    }
+
+    #[test]
+    fn wrapped_overlay_keeps_rtl_cursor_at_visual_end() {
+        // First row fills up at col 10; the Persian word wraps to row 1 col 0.
+        let plan = plan_overlay(0, 6, false, "abcdسلام", 10, 6);
+        assert_eq!(
+            plan.segments,
+            vec![
+                OverlaySegment {
+                    row: 0,
+                    start_col: 6,
+                    text: "abcd".to_string(),
+                },
+                OverlaySegment {
+                    row: 1,
+                    start_col: 0,
+                    text: "سلام".to_string(),
+                },
+            ]
+        );
+        assert_eq!((plan.cursor_row, plan.cursor_col), (1, 4));
+        let pen = Pen::default();
+        let row_cells = cells_from("", 10);
+        let second = &plan.segments[1];
+        let (composed, _) = overlay_cells(
+            &row_cells,
+            10,
+            second.start_col,
+            &second.text,
+            &pen,
+            true,
+        );
+        let layout = RowLayout::new(&composed, 10);
+        // RTL phrase spans logical cols 0..4, so its logical end sits at the
+        // left edge (visual col 0) rather than the far right of the row.
+        assert_eq!(layout.cursor_visual(plan.cursor_col, 10).0, 0);
     }
 
     #[test]

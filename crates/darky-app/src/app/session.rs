@@ -19,7 +19,8 @@ impl App {
     pub(crate) fn initial_tab_deferred(&self) -> bool {
         #[cfg(target_os = "android")]
         {
-            self.tabs.is_empty() && !crate::android::guest_setup_view().ready
+            self.tabs.is_empty()
+                && (!crate::android::guest_setup_view().ready || self.ui.android_storage_prompt)
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -34,7 +35,7 @@ impl App {
             return;
         }
         #[cfg(target_os = "android")]
-        if !crate::android::guest_setup_view().ready {
+        if !crate::android::guest_setup_view().ready || self.ui.android_storage_prompt {
             return;
         }
         if self.config.local_display_auto_start {

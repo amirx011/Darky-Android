@@ -146,6 +146,11 @@ pub(crate) fn apply_runtime_overrides(
         &format!("{version}\n"),
         0o600,
     )?;
+    if let Err(err) =
+        crate::rootfs_util::ensure_root_storage_aliases(staging, Path::new("/sdcard"))
+    {
+        log::warn!("could not prepare root storage aliases: {err}");
+    }
     Ok(())
 }
 
@@ -341,6 +346,11 @@ pub(crate) fn extract_android_assets(
     if action == GuestUpdate::UpToDate {
         ensure_helper_symlinks(&paths.rootfs)?;
         install_darky_terminfo(&paths.rootfs)?;
+        if let Err(err) =
+            crate::rootfs_util::ensure_root_storage_aliases(&paths.rootfs, Path::new("/sdcard"))
+        {
+            log::warn!("could not prepare root storage aliases: {err}");
+        }
         seed_guest_home(paths);
         let _ = write_guest_network_config(paths);
         let _ = write_guest_ssh_config(&paths.rootfs);

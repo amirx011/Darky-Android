@@ -22,8 +22,20 @@ class DarkyInputConnectionBase extends BaseInputConnection {
     private final View targetView;
     /** Current composing (preedit) text, not yet sent to the terminal. */
     private String composing = "";
+    /**
+     * Some IMEs (Gboard URL/word handling) call setComposingRegion() over
+     * text that was already committed to the terminal, then send a
+     * setComposingText() that replaces that region. Remember the marked
+     * range so the stale committed suffix can be removed once before the
+     * replacement composing text is shown.
+     */
+    private boolean hasPendingRegion = false;
+    private int pendingRegionStart = -1;
+    private int pendingRegionEnd = -1;
     /** Uptime of the last locally committed IME text, or -1 if none yet. */
     private long lastCommitUptimeMs = -1L;
+    /** Fallback context model for host tests that allocate without a bridge. */
+    private DarkyImeTextModel localTextModel;
     /**
      * Minimum gap between an IME commit and a following confirm action
      * (Enter/Done). Some IMEs call finishComposingText() and then
@@ -42,6 +54,43 @@ class DarkyInputConnectionBase extends BaseInputConnection {
 
     void clearComposingSilently() {
         composing = "";
+        clearPendingRegion();
+    }
+
+    private void clearPendingRegion() {
+        hasPendingRegion = false;
+        pendingRegionStart = -1;
+        pendingRegionEnd = -1;
+    }
+
+    private DarkyImeTextModel textModel() {
+        DarkyImeTextModel shared = activity.imeTextModel();
+        if (shared != null) {
+            return shared;
+        }
+        if (localTextModel == null) {
+            localTextModel = new DarkyImeTextModel();
+        }
+        return localTextModel;
+    }
+
+    private void clearOtherConnections() {
+        activity.clearOtherImeComposing(this);
+    }
+
+    private void setComposingState(String text) {
+        composing = text == null ? "" : text;
+        clearOtherConnections();
+        activity.notifyImePreedit(composing);
+    }
+
+    private static long uptimeMillis() {
+        try {
+            return SystemClock.uptimeMillis();
+        } catch (RuntimeException | LinkageError ignored) {
+            // Host-side unit tests run against Android stub classes.
+            return 0L;
+        }
     }
 
     /** Remaining delay so a confirm action lands at least the gap after a commit. */
@@ -60,7 +109,9 @@ class DarkyInputConnectionBase extends BaseInputConnection {
     }
 
     private void notifyCommit(String text) {
-        lastCommitUptimeMs = SystemClock.uptimeMillis();
+        lastCommitUptimeMs = uptimeMillis();
+        textModel().appendCommitted(text);
+        clearOtherConnections();
         activity.notifyImeCommit(text);
     }
 
@@ -89,11 +140,72 @@ class DarkyInputConnectionBase extends BaseInputConnection {
         notifyCommit(text);
     }
 
+    /** Delete a committed suffix of the text model (and its terminal echo). */
+    private void deleteCommittedSuffix(int keepUtf16) {
+        String tail = textModel().snapshot("");
+        int modelLen = tail.length();
+        int keep = Math.max(0, Math.min(keepUtf16, modelLen));
+        int deleteUtf16 = modelLen - keep;
+        if (deleteUtf16 <= 0) {
+            return;
+        }
+        int deleteCodePoints = utf16CharsToTrailingCodePoints(tail, deleteUtf16);
+        textModel().deleteBeforeUtf16(deleteUtf16);
+        clearOtherConnections();
+        activity.notifyImeDelete(deleteCodePoints, 0);
+    }
+
+    /** Resolve a pending setComposingRegion() range before replacing it. */
+    private void preparePendingRegionReplacement() {
+        if (!hasPendingRegion) {
+            return;
+        }
+        String buffer = textModel().snapshot(composing);
+        int modelLen = textModel().length("");
+        int bufferLen = buffer.length();
+        int start = Math.max(0, Math.min(pendingRegionStart, bufferLen));
+        int end = Math.max(start, Math.min(pendingRegionEnd, bufferLen));
+        clearPendingRegion();
+        if (end != bufferLen) {
+            // Region not ending at the cursor: leave the committed text alone.
+            return;
+        }
+        if (start < modelLen) {
+            deleteCommittedSuffix(start);
+        } else if (start > modelLen) {
+            int prefixLen = Math.min(start - modelLen, composing.length());
+            if (prefixLen > 0) {
+                String prefix = composing.substring(0, prefixLen);
+                composing = "";
+                notifyCommit(prefix);
+            }
+        }
+    }
+
     private void commitReplacingComposing(String text) {
+        String next = text == null ? "" : text;
+        if (hasPendingRegion) {
+            String buffer = textModel().snapshot(composing);
+            int modelLen = textModel().length("");
+            int bufferLen = buffer.length();
+            int start = Math.max(0, Math.min(pendingRegionStart, bufferLen));
+            int end = Math.max(start, Math.min(pendingRegionEnd, bufferLen));
+            boolean endsAtCursor = end == bufferLen;
+            clearPendingRegion();
+            if (endsAtCursor) {
+                if (start < modelLen) {
+                    deleteCommittedSuffix(start);
+                } else if (start > modelLen) {
+                    int prefixLen = Math.min(start - modelLen, composing.length());
+                    next = composing.substring(0, prefixLen) + next;
+                }
+            }
+        }
         composing = "";
-        if (text != null && !text.isEmpty()) {
-            notifyCommit(text);
+        if (!next.isEmpty()) {
+            notifyCommit(next);
         } else {
+            clearOtherConnections();
             activity.notifyImePreedit("");
         }
     }
@@ -123,8 +235,7 @@ class DarkyInputConnectionBase extends BaseInputConnection {
             end -= Character.charCount(cp);
             removed++;
         }
-        composing = composing.substring(0, end);
-        activity.notifyImePreedit(composing);
+        setComposingState(composing.substring(0, end));
         return count - removed;
     }
 
@@ -136,13 +247,17 @@ class DarkyInputConnectionBase extends BaseInputConnection {
 
     @Override
     public boolean setComposingText(CharSequence text, int newCursorPosition) {
-        composing = text == null ? "" : text.toString();
-        activity.notifyImePreedit(composing);
+        String next = text == null ? "" : text.toString();
+        if (hasPendingRegion) {
+            preparePendingRegionReplacement();
+        }
+        setComposingState(next);
         return true;
     }
 
     @Override
     public boolean finishComposingText() {
+        clearPendingRegion();
         // Android keeps composing text in the editor when composition ends;
         // the terminal has no editor buffer, so commit it instead of dropping it.
         flushComposing();
@@ -151,6 +266,9 @@ class DarkyInputConnectionBase extends BaseInputConnection {
 
     @Override
     public boolean setComposingRegion(int start, int end) {
+        hasPendingRegion = true;
+        pendingRegionStart = Math.min(start, end);
+        pendingRegionEnd = Math.max(start, end);
         return true;
     }
 
@@ -166,6 +284,7 @@ class DarkyInputConnectionBase extends BaseInputConnection {
 
     @Override
     public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+        clearPendingRegion();
         if (beforeLength > 0 || afterLength > 0) {
             int[] plan = deleteSurroundingPlan(beforeLength, afterLength, composing.length());
             int consumedUtf16 = plan[0];
@@ -175,7 +294,11 @@ class DarkyInputConnectionBase extends BaseInputConnection {
                 trimComposingCodePoints(
                         utf16CharsToTrailingCodePoints(composing, consumedUtf16));
             }
+            if (remaining > 0) {
+                textModel().deleteBeforeUtf16(remaining);
+            }
             if (remaining > 0 || trailing > 0) {
+                clearOtherConnections();
                 activity.notifyImeDelete(remaining, trailing);
             }
         }
@@ -184,11 +307,16 @@ class DarkyInputConnectionBase extends BaseInputConnection {
 
     @Override
     public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+        clearPendingRegion();
         if (beforeLength > 0 || afterLength > 0) {
             int before = beforeLength > 0
                     ? trimComposingCodePoints(beforeLength)
                     : beforeLength;
+            if (before > 0) {
+                textModel().deleteBeforeCodePoints(before);
+            }
             if (before > 0 || afterLength > 0) {
+                clearOtherConnections();
                 activity.notifyImeDelete(before, afterLength);
             }
         }
@@ -219,6 +347,7 @@ class DarkyInputConnectionBase extends BaseInputConnection {
         if (event == null) {
             return true;
         }
+        clearPendingRegion();
         int action = event.getAction();
         if (action == KeyEvent.ACTION_MULTIPLE) {
             String chars = event.getCharacters();
@@ -260,8 +389,18 @@ class DarkyInputConnectionBase extends BaseInputConnection {
             boolean confirmKey = keyCode == KeyEvent.KEYCODE_ENTER
                     || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER;
             flushComposing();
+            if (keyCode == KeyEvent.KEYCODE_DEL) {
+                textModel().deleteBeforeCodePoints(1);
+            } else if (keyCode != KeyEvent.KEYCODE_FORWARD_DEL) {
+                // Enter, Escape, Tab, cursor/navigation keys and meta
+                // shortcuts leave the shell line at an unknown position.
+                textModel().clear();
+            } else if (event.isCtrlPressed() || event.isAltPressed()
+                    || event.isMetaPressed()) {
+                textModel().clear();
+            }
             long delayMs = confirmKey
-                    ? confirmActionDelayMs(SystemClock.uptimeMillis(), lastCommitUptimeMs)
+                    ? confirmActionDelayMs(uptimeMillis(), lastCommitUptimeMs)
                     : 0L;
             if (delayMs > 0L) {
                 final int delayedKey = keyCode;
@@ -287,11 +426,13 @@ class DarkyInputConnectionBase extends BaseInputConnection {
 
     @Override
     public boolean performEditorAction(int actionId) {
+        clearPendingRegion();
         boolean hadComposing = !composing.isEmpty();
         flushComposing();
+        textModel().clear();
         boolean confirmAction = isConfirmImeAction(actionId);
         long delayMs = (hadComposing || confirmAction)
-                ? confirmActionDelayMs(SystemClock.uptimeMillis(), lastCommitUptimeMs)
+                ? confirmActionDelayMs(uptimeMillis(), lastCommitUptimeMs)
                 : 0L;
         if (delayMs > 0L) {
             final int delayedAction = actionId;
@@ -328,7 +469,7 @@ class DarkyInputConnectionBase extends BaseInputConnection {
 
     @Override
     public CharSequence getTextBeforeCursor(int length, int flags) {
-        return "";
+        return textModel().beforeCursor(length, composing);
     }
 
     @Override
@@ -343,7 +484,16 @@ class DarkyInputConnectionBase extends BaseInputConnection {
 
     @Override
     public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
-        return null;
+        String text = textModel().snapshot(composing);
+        ExtractedText extracted = new ExtractedText();
+        extracted.text = text;
+        extracted.startOffset = 0;
+        extracted.partialStartOffset = 0;
+        extracted.partialEndOffset = text.length();
+        extracted.selectionStart = text.length();
+        extracted.selectionEnd = text.length();
+        extracted.flags = 0;
+        return extracted;
     }
 
     @Override

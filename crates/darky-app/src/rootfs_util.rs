@@ -133,6 +133,70 @@ fn skippable_fs_error(err: &io::Error) -> bool {
     )
 }
 
+/// Standard Android shared-storage directories exposed at the guest root as
+/// `/Download -> /sdcard/Download`, `/DCIM -> /sdcard/DCIM`, and so on.
+pub(crate) const ANDROID_ROOT_STORAGE_ALIASES: &[&str] = &[
+    "Alarms",
+    "Android",
+    "Audiobooks",
+    "DCIM",
+    "Documents",
+    "Download",
+    "Movies",
+    "Music",
+    "Notifications",
+    "Pictures",
+    "Podcasts",
+    "Recordings",
+    "Ringtones",
+    "Screenshots",
+];
+
+/// Create root-level shared-storage aliases in the guest rootfs without ever
+/// replacing an existing guest entry. Only aliases whose real Android directory
+/// exists are created so we never install dangling links for absent folders.
+pub(crate) fn ensure_root_storage_aliases(
+    rootfs: &Path,
+    storage_root: &Path,
+) -> Result<(), String> {
+    if !rootfs.is_dir() {
+        return Ok(());
+    }
+    let mut first_error = None;
+    for name in ANDROID_ROOT_STORAGE_ALIASES {
+        if !storage_root.join(name).is_dir() {
+            continue;
+        }
+        let link = rootfs.join(name);
+        match fs::symlink_metadata(&link) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(format!(
+                        "could not inspect guest storage alias {}: {err}",
+                        link.display()
+                    ));
+                }
+                continue;
+            }
+        }
+        let target = format!("/sdcard/{name}");
+        if let Err(err) = std::os::unix::fs::symlink(&target, &link) {
+            if first_error.is_none() {
+                first_error = Some(format!(
+                    "could not create guest storage alias {}: {err}",
+                    link.display()
+                ));
+            }
+        }
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 /// Sum regular file lengths under `rootfs` without following symlinks.
 ///
 /// Installs and caches mutate the live rootfs while this runs, so entries that
@@ -356,6 +420,49 @@ mod tests {
                 "{path} should be archived"
             );
         }
+    }
+
+    #[test]
+    fn root_storage_aliases_are_created_without_clobbering_guest_entries() {
+        let rootfs = temp_root("aliases-rootfs");
+        let storage = temp_root("aliases-storage");
+        fs::create_dir_all(storage.join("Download")).unwrap();
+        fs::create_dir_all(storage.join("DCIM")).unwrap();
+        fs::create_dir_all(storage.join("Pictures")).unwrap();
+        // Missing real directories are not aliased.
+        assert!(!storage.join("Music").exists());
+
+        // Existing guest directory, file, and custom symlink must survive untouched.
+        fs::create_dir_all(rootfs.join("Music")).unwrap();
+        fs::write(rootfs.join("Music/keep.txt"), b"user").unwrap();
+        fs::write(rootfs.join("Download"), b"custom path").unwrap();
+        std::os::unix::fs::symlink("/custom/pictures", rootfs.join("Pictures")).unwrap();
+
+        ensure_root_storage_aliases(&rootfs, &storage).unwrap();
+        assert_eq!(
+            fs::read_link(rootfs.join("DCIM")).unwrap(),
+            PathBuf::from("/sdcard/DCIM")
+        );
+        assert!(!rootfs.join("Movies").exists());
+        assert!(rootfs.join("Alarms").symlink_metadata().is_err());
+        assert!(rootfs.join("Music").is_dir());
+        assert_eq!(fs::read(rootfs.join("Music/keep.txt")).unwrap(), b"user");
+        assert_eq!(fs::read(rootfs.join("Download")).unwrap(), b"custom path");
+        assert_eq!(
+            fs::read_link(rootfs.join("Pictures")).unwrap(),
+            PathBuf::from("/custom/pictures")
+        );
+
+        // Idempotent: a second run keeps the existing links.
+        ensure_root_storage_aliases(&rootfs, &storage).unwrap();
+        assert_eq!(
+            fs::read_link(rootfs.join("DCIM")).unwrap(),
+            PathBuf::from("/sdcard/DCIM")
+        );
+        // A missing rootfs is a harmless no-op.
+        assert!(ensure_root_storage_aliases(&rootfs.join("missing"), &storage).is_ok());
+        let _ = fs::remove_dir_all(&rootfs);
+        let _ = fs::remove_dir_all(&storage);
     }
 
     #[test]

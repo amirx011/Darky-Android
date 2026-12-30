@@ -255,6 +255,10 @@ pub(crate) fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
     if let Err(err) = setup_android_storage_links(&paths) {
         log::warn!("could not prepare ~/storage links: {err}");
     }
+    if let Err(err) = crate::rootfs_util::ensure_root_storage_aliases(&paths.rootfs, Path::new("/sdcard"))
+    {
+        log::warn!("could not prepare root storage aliases: {err}");
+    }
     paths
 }
 
