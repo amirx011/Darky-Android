@@ -3069,6 +3069,38 @@ fn kitty_osc66_allocates_scaled_cell_block() {
 }
 
 #[test]
+fn kitty_osc66_unscaled_graphemes_are_stored_as_ordinary_cells() {
+    let mut t = Terminal::new(24, 3, 10);
+    for grapheme in ["س", "ل", "ا", "م", " ", "د", "ن", "ی", "ا"] {
+        t.feed(format!("\x1b]66;w=1;{grapheme}\x1b\\").as_bytes());
+    }
+    let row = &t.lines()[0];
+    for (col, cell) in row.cells.iter().take(9).enumerate() {
+        assert!(cell.scale_meta.is_none(), "col {col}");
+        assert_eq!(cell.width, 1, "col {col}");
+    }
+    let text: String = (0..9).map(|col| row.cells[col].text()).collect();
+    assert_eq!(text, "سلام دنیا");
+    assert_eq!(t.cursor_position(), (9, 0));
+
+    // A grapheme with ZWNJ keeps its extra codepoint, and a wide grapheme
+    // occupies a normal two-cell block with a spacer instead of scale_meta.
+    t.feed(b"\r\n");
+    t.feed("\x1b]66;w=1;ه\u{200c}\x1b\\".as_bytes());
+    t.feed("\x1b]66;w=2;界\x1b\\".as_bytes());
+    let row = &t.lines()[1];
+    assert!(row.cells[0].scale_meta.is_none());
+    assert_eq!(row.cells[0].ch, 'ه');
+    assert_eq!(row.cells[0].extra.as_deref(), Some("\u{200c}"));
+    assert_eq!(row.cells[0].width, 1);
+    assert!(row.cells[1].scale_meta.is_none());
+    assert_eq!(row.cells[1].ch, '界');
+    assert_eq!(row.cells[1].width, 2);
+    assert_eq!(row.cells[2].width, 0);
+    assert_eq!(t.cursor_position(), (3, 1));
+}
+
+#[test]
 fn kitty_osc66_at_bottom_row_scrolls_full_block() {
     let mut t = Terminal::new(24, 5, 10);
     // Move to the last row, then print a 2-row scaled block: the screen must

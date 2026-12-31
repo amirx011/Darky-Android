@@ -246,6 +246,10 @@ impl App {
             self.show_toast(msg.clipboard_empty, true);
             return;
         }
+        if self.display_active() {
+            self.paste_text(&text);
+            return;
+        }
         let bracketed = self
             .tabs
             .get(self.active)
@@ -261,6 +265,14 @@ impl App {
 
     pub(crate) fn paste_text(&mut self, text: &str) {
         let normalized = normalize_paste(text);
+        if self.display_active() {
+            if !normalized.is_empty() {
+                self.display_ime_commit(&normalized);
+            }
+            self.last_input = Instant::now();
+            self.request_redraw();
+            return;
+        }
         let bracketed = self
             .tabs
             .get(self.active)

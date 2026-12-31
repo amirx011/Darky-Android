@@ -322,6 +322,153 @@
         let _ = std::fs::remove_dir_all(&capture.dir);
     }
 
+    #[derive(Debug)]
+    struct TestEventLoop;
+
+    struct StubDisplayHandle;
+
+    impl winit::raw_window_handle::HasDisplayHandle for StubDisplayHandle {
+        fn display_handle(
+            &self,
+        ) -> Result<
+            winit::raw_window_handle::DisplayHandle<'_>,
+            winit::raw_window_handle::HandleError,
+        > {
+            Err(winit::raw_window_handle::HandleError::NotSupported)
+        }
+    }
+
+    static STUB_DISPLAY_HANDLE: StubDisplayHandle = StubDisplayHandle;
+
+    impl winit::event_loop::ActiveEventLoop for TestEventLoop {
+        fn create_proxy(&self) -> EventLoopProxy {
+            crate::test_event_proxy()
+        }
+
+        fn create_window(
+            &self,
+            _window_attributes: winit::window::WindowAttributes,
+        ) -> Result<Box<dyn winit::window::Window>, winit::error::CreateWindowError> {
+            unimplemented!("test event loop does not create windows")
+        }
+
+        fn create_custom_cursor(
+            &self,
+            _custom_cursor: winit::cursor::CustomCursorSource,
+        ) -> Result<winit::cursor::CustomCursor, winit::error::CustomCursorError> {
+            unimplemented!("test event loop does not create cursors")
+        }
+
+        fn available_monitors(&self) -> Box<dyn Iterator<Item = winit::monitor::MonitorHandle>> {
+            Box::new(std::iter::empty())
+        }
+
+        fn primary_monitor(&self) -> Option<winit::monitor::MonitorHandle> {
+            None
+        }
+
+        fn listen_device_events(&self, _allowed: winit::event_loop::DeviceEvents) {}
+
+        fn system_theme(&self) -> Option<winit::window::Theme> {
+            None
+        }
+
+        fn set_control_flow(&self, _control_flow: winit::event_loop::ControlFlow) {}
+
+        fn control_flow(&self) -> winit::event_loop::ControlFlow {
+            winit::event_loop::ControlFlow::Wait
+        }
+
+        fn exit(&self) {}
+
+        fn exiting(&self) -> bool {
+            false
+        }
+
+        fn owned_display_handle(&self) -> winit::event_loop::OwnedDisplayHandle {
+            unimplemented!("test event loop has no display handle")
+        }
+
+        fn rwh_06_handle(&self) -> &dyn winit::raw_window_handle::HasDisplayHandle {
+            &STUB_DISPLAY_HANDLE
+        }
+    }
+
+    #[test]
+    fn tapping_display_pane_raises_soft_keyboard() {
+        let mut app = App::new_for_test();
+        let mut tab = crate::test_tab(1, 1);
+        tab.kind = TabKind::LocalDisplay;
+        let tab_id = tab.id;
+        app.tabs.push(tab);
+        app.active = 0;
+        app.last_panes
+            .push((tab_id, Rect::new(0.0, 0.0, 400.0, 400.0)));
+        app.ui.mobile_keyboard = false;
+        let event_loop = TestEventLoop;
+        let finger = FingerId::from_raw(1);
+
+        assert!(app.handle_touch_button(
+            ElementState::Pressed,
+            finger,
+            100.0,
+            100.0,
+            &event_loop
+        ));
+        assert!(app.handle_touch_button(
+            ElementState::Released,
+            finger,
+            100.0,
+            100.0,
+            &event_loop
+        ));
+        assert!(
+            app.ui.mobile_keyboard,
+            "tapping a display pane must raise the soft keyboard"
+        );
+    }
+
+    #[test]
+    fn tapping_terminal_mouse_passthrough_raises_soft_keyboard() {
+        let mut app = App::new_for_test();
+        let mut tab = crate::test_tab(1, 1);
+        tab.terminal.mouse_mode = MouseMode::Click;
+        app.tabs.push(tab);
+        app.active = 0;
+        app.ui.term_rect = Some(Rect::new(0.0, 0.0, 400.0, 400.0));
+        app.ui.grid = Some(GridGeom {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            cell_w: 10.0,
+            cell_h: 20.0,
+            cols: 40,
+            rows: 20,
+            clip: Rect::new(0.0, 0.0, 400.0, 400.0),
+        });
+        app.ui.mobile_keyboard = false;
+        let event_loop = TestEventLoop;
+        let finger = FingerId::from_raw(1);
+
+        assert!(app.handle_touch_button(
+            ElementState::Pressed,
+            finger,
+            25.0,
+            25.0,
+            &event_loop
+        ));
+        assert!(app.handle_touch_button(
+            ElementState::Released,
+            finger,
+            25.0,
+            25.0,
+            &event_loop
+        ));
+        assert!(
+            app.ui.mobile_keyboard,
+            "tapping a mouse-mode terminal must still raise the soft keyboard"
+        );
+    }
+
     #[test]
     fn display_multi_button_tracking_keeps_other_buttons_down() {
         let mut app = App::new_for_test();

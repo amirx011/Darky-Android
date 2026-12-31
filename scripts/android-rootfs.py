@@ -271,6 +271,7 @@ end
 
 HELPER_SYMLINKS = (
     "darky-open-url",
+    "xdg-open",
     "darky-clipboard-get",
     "darky-clipboard-set",
     "darky-setup-storage",

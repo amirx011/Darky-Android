@@ -27,9 +27,9 @@
 - Debian 13 (trixie) via `proot`: `apt`, `git`, `openssh-client`, `curl`,
   `mosh`, `starship`, `lrzsz`, `/sdcard`, persistent rootfs, backup/restore.
 - OAuth-ready browser handoff: the guest exports
-  `BROWSER=/usr/local/bin/darky-open-url`, which opens `http://`, `https://`
-  and `mailto:` URLs in Android while rejecting `file://`, `javascript:`,
-  `intent:` and `content://`.
+  `BROWSER=/usr/local/bin/darky-open-url` and an `xdg-open` alias that open
+  `http://`, `https://` and `mailto:` URLs in Android while rejecting
+  `file://`, `javascript:`, `intent:` and `content://`.
 - SSH defaults in `/etc/ssh/ssh_config.d/10-darky.conf` (keepalive 30s ×3,
   `ControlMaster auto`, 60s persist) without touching `~/.ssh/config`.
 - `darky install-pack dev`: `rg`, `fd`, `bat`, `tmux`, `mosh`, `zsh`, `nano`,
@@ -44,10 +44,11 @@
 - Pure-Rust in-process Wayland compositor (no external Weston/Android display
   server) with a GPU display surface, `xdg-shell`, `wl_shm`, pointer/keyboard/
   touch, text-input, clipboard policy, and a lazy **XWayland** bridge on `:0`.
-- Guest environment wiring: while the compositor runs, new guest shells receive
-  `XDG_RUNTIME_DIR=/run/darky` and `WAYLAND_DISPLAY=wayland-0`; after
-  `darky xwayland start`, new shells also receive `DISPLAY=:0` and
-  `XAUTHORITY=/run/darky/Xauthority` (existing shells keep their old env).
+- Guest environment wiring: every guest shell receives
+  `XDG_RUNTIME_DIR=/run/darky`, `WAYLAND_DISPLAY=wayland-0`, `DISPLAY=:0` and
+  `XAUTHORITY=/run/darky/Xauthority`, so shells opened before
+  `darky display start` or `darky xwayland start` can launch GUI apps without
+  being reopened (the sockets only exist while their servers are running).
 - Display tabs render the compositor surface with direct touch or trackpad
   input, pinch zoom/pan, physical keyboard/evdev + IME, and a collapsible
   floating mobile bar (Touch/Trackpad, Keyboard, Keybar, Right-Click, Reset
@@ -93,12 +94,12 @@ Android 8.0+ (API 26+). Sideloads may show Play Protect's prompt;
 1. Install the GUI dependencies once: `darky install-pack gui` (XWayland,
    `xauth`, XKB data and Mesa GL/Vulkan drivers).
 2. Open a display pane from the command palette (**New local display**) or run
-   `darky display start`; open a new guest shell so it inherits
+   `darky display start`; guest shells already export
    `XDG_RUNTIME_DIR=/run/darky` and `WAYLAND_DISPLAY=wayland-0`.
-3. For X11 apps, run `darky xwayland start` (starts the compositor if needed)
-   and open a new guest shell to get `DISPLAY=:0` and
+3. For X11 apps, run `darky xwayland start` (starts the compositor if needed);
+   guest shells already export `DISPLAY=:0` and
    `XAUTHORITY=/run/darky/Xauthority`. Then launch a Wayland or X11 app such as
-   `glxgears` and interact with it in the display pane.
+   `glxgears` or `kitty` and interact with it in the display pane.
 4. Check state with `darky display status`; stop with `darky xwayland stop` or
    `darky display stop` (stops both). These helper commands require the app in
    the foreground.

@@ -49,6 +49,92 @@
         assert_eq!(app.hint_matches.len(), 12);
     }
 
+    struct CapturePty {
+        dir: std::path::PathBuf,
+        file: std::path::PathBuf,
+        _rx: std::sync::mpsc::Receiver<PtyEvent>,
+    }
+
+    fn spawn_capture_pty(app: &mut App, tag: &str, count: usize) -> (u32, CapturePty) {
+        let dir = std::env::temp_dir().join(format!(
+            "darky-paste-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("capture.bin");
+        let script = format!(
+            "stty raw -echo && printf 'DARKY_PTY_READY\\n' && dd bs=1 count={} of={} 2>/dev/null",
+            count,
+            file.display()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pty_id = app
+            .pty
+            .spawn(
+                Some("/bin/sh".to_string()),
+                None,
+                Some(vec!["/bin/sh".to_string(), "-c".to_string(), script]),
+                Vec::new(),
+                80,
+                24,
+                0,
+                0,
+                false,
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .expect("spawn capture shell");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut ready = false;
+        while Instant::now() < deadline && !ready {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(PtyEvent::Data { data }) => {
+                    ready = String::from_utf8_lossy(&data).contains("DARKY_PTY_READY");
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(ready, "capture shell did not become ready");
+        (
+            pty_id,
+            CapturePty {
+                dir,
+                file,
+                _rx: rx,
+            },
+        )
+    }
+
+    #[test]
+    fn paste_text_on_display_tab_does_not_write_to_terminal_pty() {
+        let mut app = App::new_for_test();
+        let (pty_id, capture) = spawn_capture_pty(&mut app, "display", 8);
+        let mut tab = crate::test_tab(1, 1);
+        tab.kind = TabKind::LocalDisplay;
+        tab.pty = Some(pty_id);
+        app.tabs.push(tab);
+        app.active = 0;
+
+        app.paste_text("hello");
+
+        std::thread::sleep(Duration::from_millis(250));
+        let captured = std::fs::read(&capture.file).unwrap_or_default();
+        assert!(
+            captured.is_empty(),
+            "display paste must not be sent to a terminal PTY, got {captured:?}"
+        );
+        let _ = app.pty.close(pty_id);
+        let _ = std::fs::remove_dir_all(&capture.dir);
+    }
+
     #[test]
     fn pager_profile_uses_unique_file_and_fallback_shell() {
         let first = pager_output_guest_path();

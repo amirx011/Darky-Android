@@ -59,7 +59,8 @@ rootfs staging, supply chain, release workflows or unsafe code.
 ## Phase 2–4 boundaries
 
 - **URL/helper handoff (Phase 2):** the guest opens links through
-  `BROWSER=/usr/local/bin/darky-open-url`. The OAuth-capable allowlist accepts
+  `BROWSER=/usr/local/bin/darky-open-url` (plus an `xdg-open` helper alias for
+  CLIs that ignore `$BROWSER`). The OAuth-capable allowlist accepts
   `http://`, `https://`, `mailto:` and loopback callbacks; it rejects
   `file://`, `javascript:`, `intent:` and `content://`. Sensitive helper
   commands (`open-url`, `setup-storage`, `share`, `pick-file`, `storage-get`,

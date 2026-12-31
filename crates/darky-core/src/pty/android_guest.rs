@@ -8,8 +8,6 @@ pub const GUEST_RUN: &str = "/run/darky";
 pub const GUEST_CACHE: &str = "/var/cache/darky";
 
 pub(super) static ANDROID_STORAGE_ACCESS: AtomicBool = AtomicBool::new(false);
-pub(super) static ANDROID_DISPLAY_ENABLED: AtomicBool = AtomicBool::new(false);
-pub(super) static ANDROID_XWAYLAND_ENABLED: AtomicBool = AtomicBool::new(false);
 pub(super) static NEXT_MANAGER_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 /// Record whether Android shared storage (`/sdcard`) is currently accessible.
@@ -22,28 +20,6 @@ pub fn set_android_storage_access(allowed: bool) {
 /// Whether Android shared storage access has been reported as granted.
 pub fn android_storage_access() -> bool {
     ANDROID_STORAGE_ACCESS.load(Ordering::Acquire)
-}
-
-/// Record whether the embedded local Wayland display server is running.
-/// Guest shell launches then export `XDG_RUNTIME_DIR=/run/darky` and
-/// `WAYLAND_DISPLAY=wayland-0` so GUI clients connect to the compositor.
-pub fn set_android_display_enabled(enabled: bool) {
-    ANDROID_DISPLAY_ENABLED.store(enabled, Ordering::Release);
-}
-
-/// Whether the embedded local Wayland display server is running.
-pub fn android_display_enabled() -> bool {
-    ANDROID_DISPLAY_ENABLED.load(Ordering::Acquire)
-}
-
-/// Record whether the lazy XWayland bridge (`DISPLAY=:0`) is available.
-pub fn set_android_xwayland_enabled(enabled: bool) {
-    ANDROID_XWAYLAND_ENABLED.store(enabled, Ordering::Release);
-}
-
-/// Whether XWayland is running and `DISPLAY=:0` should be exported.
-pub fn android_xwayland_enabled() -> bool {
-    ANDROID_XWAYLAND_ENABLED.load(Ordering::Acquire)
 }
 
 /// Whether the Android build is running inside its bundled Debian guest.
@@ -490,17 +466,18 @@ pub fn android_guest_env(term: &str, colorfgbg: &str, shell: &str) -> Vec<(Strin
             "/run/darky/am.sock".to_string(),
         ),
     ];
-    if android_display_enabled() {
-        env.push(("XDG_RUNTIME_DIR".to_string(), GUEST_RUN.to_string()));
-        env.push(("WAYLAND_DISPLAY".to_string(), "wayland-0".to_string()));
-    }
-    if android_xwayland_enabled() {
-        env.push(("DISPLAY".to_string(), ":0".to_string()));
-        env.push((
-            "XAUTHORITY".to_string(),
-            format!("{GUEST_RUN}/Xauthority"),
-        ));
-    }
+    // Export display variables for every guest shell, not only shells spawned
+    // after the compositor/XWayland starts. Existing terminals cannot have
+    // their environment refreshed in place, so gating these on runtime state
+    // left GUI apps failing with missing WAYLAND_DISPLAY/DISPLAY in tabs that
+    // were opened before `darky display start`/`darky xwayland start`.
+    env.push(("XDG_RUNTIME_DIR".to_string(), GUEST_RUN.to_string()));
+    env.push(("WAYLAND_DISPLAY".to_string(), "wayland-0".to_string()));
+    env.push(("DISPLAY".to_string(), ":0".to_string()));
+    env.push((
+        "XAUTHORITY".to_string(),
+        format!("{GUEST_RUN}/Xauthority"),
+    ));
     if let Some(zone) = guest_timezone() {
         env.push(("TZ".to_string(), zone));
     }

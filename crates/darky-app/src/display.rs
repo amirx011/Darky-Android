@@ -131,7 +131,6 @@ pub(crate) fn start(width: u32, height: u32) -> Result<Arc<DisplayRuntime>, Stri
         .and_then(|slot| slot.as_ref().map(Arc::clone));
     let handle = darky_display::start_server(config)?;
     create_guest_alias(&runtime_dir, WAYLAND_DISPLAY_NAME);
-    darky_core::pty::set_android_display_enabled(true);
     let runtime = Arc::new(DisplayRuntime {
         handle,
         runtime_dir,
@@ -160,8 +159,6 @@ pub(crate) fn stop() {
         remove_guest_alias(&runtime.runtime_dir, WAYLAND_DISPLAY_NAME);
         remove_guest_alias(&runtime.runtime_dir, XAUTHORITY_NAME);
     }
-    darky_core::pty::set_android_xwayland_enabled(false);
-    darky_core::pty::set_android_display_enabled(false);
 }
 
 /// Human-readable status for `darky display status`.
@@ -194,12 +191,10 @@ fn xwayland_status(runtime: &DisplayRuntime) -> String {
         Ok(None) => format!("running (pid {})", child.id()),
         Ok(Some(status)) => {
             *slot = None;
-            darky_core::pty::set_android_xwayland_enabled(false);
             format!("stopped (exited: {status})")
         }
         Err(_) => {
             *slot = None;
-            darky_core::pty::set_android_xwayland_enabled(false);
             "stopped".to_string()
         }
     }
@@ -348,11 +343,9 @@ pub(crate) fn start_xwayland() -> Result<String, String> {
             Ok(None) => return Ok("xwayland: already running".to_string()),
             _ => {
                 *slot = None;
-                darky_core::pty::set_android_xwayland_enabled(false);
             }
         }
     }
-    darky_core::pty::set_android_xwayland_enabled(true);
     match spawn_xwayland(&runtime.runtime_dir) {
         Ok(child) => {
             *slot = Some(child);
@@ -361,10 +354,7 @@ pub(crate) fn start_xwayland() -> Result<String, String> {
                 runtime.runtime_dir.join(XAUTHORITY_NAME).display()
             ))
         }
-        Err(err) => {
-            darky_core::pty::set_android_xwayland_enabled(false);
-            Err(err)
-        }
+        Err(err) => Err(err),
     }
 }
 
@@ -387,7 +377,6 @@ pub(crate) fn stop_xwayland() {
         let _ = fs::remove_file(runtime.runtime_dir.join(XAUTHORITY_NAME));
         remove_guest_alias(&runtime.runtime_dir, XAUTHORITY_NAME);
     }
-    darky_core::pty::set_android_xwayland_enabled(false);
 }
 
 #[cfg(test)]

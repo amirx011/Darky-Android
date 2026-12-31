@@ -74,6 +74,92 @@ impl Terminal {
         if text.is_empty() {
             return;
         }
+        // Kitty's text sizing protocol is also used as an explicit grapheme
+        // wrapper: terminals with Unicode core (mode 2027) may emit one
+        // `w=1` sequence per grapheme. At normal scale that is exactly an
+        // ordinary cell (or a wide cell for w=2); keeping it in scale_meta
+        // would render every grapheme as an isolated run and break Arabic
+        // joining and RTL shaping. Store it as a regular cell so BiDi layout
+        // can group neighbouring cells into one shaped phrase.
+        if scale == 1 && num == den && valign == 0 && halign == 0 {
+            use unicode_segmentation::UnicodeSegmentation;
+            use unicode_width::UnicodeWidthStr;
+
+            let mut graphemes = text.graphemes(true);
+            if let (Some(grapheme), None) = (graphemes.next(), graphemes.next()) {
+                let grapheme_width = UnicodeWidthStr::width(grapheme);
+                let plain_width = grapheme_width.min(2);
+                if plain_width > 0 && (width == 0 || width as usize == plain_width) {
+                    let cols = self.cols;
+                    let (left_m, right_m) = self.horizontal_margins();
+                    let mut width = if cols < 2 { 1 } else { plain_width };
+                    let auto_wrap = self.auto_wrap;
+                    let mut x = self.active_screen().cursor_x;
+                    if x + width > right_m && auto_wrap {
+                        self.do_wrap();
+                        x = self.active_screen().cursor_x;
+                    }
+                    x = x.clamp(left_m, right_m.saturating_sub(1));
+                    if width == 2 && x + 2 > right_m {
+                        if !auto_wrap {
+                            x = right_m.saturating_sub(2).max(left_m);
+                            self.active_screen_mut().cursor_x = x;
+                        } else {
+                            width = 1;
+                        }
+                    }
+                    let y = self.active_screen().cursor_y;
+                    let pen = self.active_screen().pen;
+                    let mut cell = Cell::from_pen(&pen);
+                    let mut chars = grapheme.chars();
+                    if let Some(base) = chars.next() {
+                        cell.ch = base;
+                        let extra: String = chars.collect();
+                        if !extra.is_empty() {
+                            cell.extra = Some(extra.into_boxed_str());
+                        }
+                    }
+                    cell.width = width as u8;
+                    {
+                        let screen = self.active_screen_mut();
+                        if let Some(line) = screen.lines.get_mut(y) {
+                            if x < cols {
+                                line.cells[x] = cell;
+                            }
+                            if width == 2 && x + 1 < cols {
+                                let mut spacer = Cell::from_pen(&pen);
+                                spacer.ch = ' ';
+                                spacer.width = 0;
+                                line.cells[x + 1] = spacer;
+                            }
+                            if x > 0 && line.cells[x - 1].width == 2 {
+                                line.cells[x - 1] = Cell::blank(&pen);
+                            }
+                            if x + width < cols
+                                && line
+                                    .cells
+                                    .get(x + width)
+                                    .is_some_and(Cell::is_spacer)
+                            {
+                                line.cells[x + width] = Cell::blank(&pen);
+                            }
+                            line.wrapped = false;
+                        }
+                        let screen = self.active_screen_mut();
+                        screen.cursor_x += width;
+                        if screen.cursor_x >= right_m {
+                            screen.cursor_x =
+                                right_m.saturating_sub(1).min(cols.saturating_sub(1));
+                            screen.wrap_next = auto_wrap;
+                        }
+                    }
+                    self.mark_row(y);
+                    self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+                    self.last_printed = grapheme.chars().last();
+                    return;
+                }
+            }
+        }
         let eff_scale = (scale as f32 * num as f32 / den as f32).max(1.0);
         let text_cols: usize = text
             .chars()

@@ -187,36 +187,95 @@ impl App {
     }
 
     pub(crate) fn sync_display_output_size(&mut self) {
-        let Some(rect) = self.display_active_pane_rect() else {
-            return;
-        };
         let Some(tab) = self.tabs.get(self.active) else {
+            self.pending_display_output = None;
             return;
         };
         if tab.kind.is_rdp() {
-            let Some(session) = tab.rdp.session.as_ref() else {
-                return;
-            };
-            let width = rect.w.round().clamp(1.0, u16::MAX as f32) as u16;
-            let height = rect.h.round().clamp(1.0, u16::MAX as f32) as u16;
-            let frame = session.frame_store().snapshot();
-            if frame.width == u32::from(width) && frame.height == u32::from(height) {
-                return;
-            }
-            // RdpSession debounces DISP resize requests internally.
-            session.resize(width, height);
+            self.pending_display_output = None;
+            self.sync_rdp_output_size();
             return;
         }
+        let Some(rect) = self.display_active_pane_rect() else {
+            self.pending_display_output = None;
+            return;
+        };
         let Some(runtime) = crate::display::current() else {
+            self.pending_display_output = None;
             return;
         };
         let width = rect.w.round().max(1.0) as u32;
         let height = rect.h.round().max(1.0) as u32;
         let frame = runtime.handle().snapshot();
         if frame.width == width && frame.height == height {
+            self.pending_display_output = None;
+            return;
+        }
+        // Android animates the IME inset over dozens of frames. Resizing the
+        // embedded Wayland output on each frame forces every nested client to
+        // rebuild its EGL surface repeatedly; wait for the pane to settle.
+        match self.pending_display_output {
+            Some((_, pending_w, pending_h)) if pending_w == width && pending_h == height => {}
+            _ => {
+                self.pending_display_output =
+                    Some((Instant::now() + DISPLAY_RESIZE_DEBOUNCE, width, height));
+            }
+        }
+    }
+
+    fn sync_rdp_output_size(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let Some(rect) = self.display_active_pane_rect() else {
+            return;
+        };
+        let Some(session) = tab.rdp.session.as_ref() else {
+            return;
+        };
+        let width = rect.w.round().clamp(1.0, u16::MAX as f32) as u16;
+        let height = rect.h.round().clamp(1.0, u16::MAX as f32) as u16;
+        let frame = session.frame_store().snapshot();
+        if frame.width == u32::from(width) && frame.height == u32::from(height) {
+            return;
+        }
+        // RdpSession debounces DISP resize requests internally.
+        session.resize(width, height);
+    }
+
+    pub(crate) fn flush_pending_display_output(&mut self, now: Instant) {
+        let Some((deadline, width, height)) = self.pending_display_output else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        self.pending_display_output = None;
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if !tab.kind.is_local_display() {
+            return;
+        }
+        let Some(rect) = self.display_active_pane_rect() else {
+            return;
+        };
+        let width_now = rect.w.round().max(1.0) as u32;
+        let height_now = rect.h.round().max(1.0) as u32;
+        if width_now != width || height_now != height {
+            self.pending_display_output =
+                Some((now + DISPLAY_RESIZE_DEBOUNCE, width_now, height_now));
+            return;
+        }
+        let Some(runtime) = crate::display::current() else {
+            return;
+        };
+        let frame = runtime.handle().snapshot();
+        if frame.width == width && frame.height == height {
             return;
         }
         runtime.handle().set_output_size(width, height, 1);
+        self.request_redraw();
     }
 
     pub(crate) fn toggle_display_bar(&mut self) {

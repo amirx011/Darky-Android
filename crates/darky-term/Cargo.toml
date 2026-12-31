@@ -10,6 +10,7 @@ license = "GPL-3.0-or-later"
 base64 = "0.23"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 png = "0.17"
+unicode-segmentation = "1"
 unicode-width = "0.2"
 
 [dev-dependencies]

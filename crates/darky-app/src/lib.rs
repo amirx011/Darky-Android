@@ -70,7 +70,7 @@ pub(crate) use types::{
     ClipboardReadKind, ClipboardReadSource, DisplayTabState, DisplayTrackpadTouch, DropState,
     PendingClipboardRead, PendingZmodem, PinchState, PtyQueue, PtyQueueRef, ShellInstallSlot,
     StarshipInstallSlot, Tab, TouchContact, TouchGesture, TouchMode, ZmodemPick,
-    SYNC_OUTPUT_TIMEOUT, TOAST_DURATION, TOUCH_LONG_PRESS,
+    DISPLAY_RESIZE_DEBOUNCE, SYNC_OUTPUT_TIMEOUT, TOAST_DURATION, TOUCH_LONG_PRESS,
 };
 #[cfg(target_os = "android")]
 pub(crate) use types::RESIZE_DEBOUNCE;

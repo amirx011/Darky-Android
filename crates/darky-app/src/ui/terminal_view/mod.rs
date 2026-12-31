@@ -147,6 +147,12 @@ pub(crate) fn draw_prompt_gutter(
     top_i64: i64,
     clip: Rect,
 ) {
+    // Shell prompt markers belong to the primary screen. Alternate-screen
+    // fullscreen apps (opencode, vim, less) reuse the same rows for their own
+    // UI, so drawing gutter pills there appears as stray vertical bars.
+    if term.is_alt_screen() {
+        return;
+    }
     let marks = term.shell_marks();
     if marks.is_empty() {
         return;

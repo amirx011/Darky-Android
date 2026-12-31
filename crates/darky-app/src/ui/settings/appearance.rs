@@ -26,6 +26,8 @@ impl<'a> FrameBuilder<'a> {
         let pad_y = 12.0 * s;
         let gap = 12.0 * s;
 
+        self.draw_terminal_preview_card(y, inner_x, inner_w, clip);
+
         // ── Appearance mode ──────────────────────────
         let card_h = pad_y * 2.0 + title_h + 10.0 * s + seg_h + 8.0 * s + hint_h;
         let (card, _outer) = self.settings_card(inner_x, *y, inner_w, card_h);
@@ -136,8 +138,6 @@ impl<'a> FrameBuilder<'a> {
             );
         }
         *y += card_h + gap;
-
-        self.draw_terminal_preview_card(y, inner_x, inner_w, clip);
 
         self.draw_settings_reset(y, inner_x, inner_w, clip);
     }

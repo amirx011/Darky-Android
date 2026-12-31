@@ -189,10 +189,11 @@ external compositor process or using Android's display server:
 
 - **Guest usage.** Install `darky install-pack gui` once for XWayland/xauth/XKB/
   Mesa, open **New local display** (or run `darky display start`), then open a
-  display tab. Wayland clients use the inherited `WAYLAND_DISPLAY=wayland-0`;
-  X11 clients require `darky xwayland start` (which starts the compositor when
-  stopped) and a **new** guest shell to inherit `DISPLAY=:0` and
-  `XAUTHORITY=/run/darky/Xauthority`. `darky display status` reports socket,
+  display tab. Guest shells always export `WAYLAND_DISPLAY=wayland-0` and
+  `DISPLAY=:0`/`XAUTHORITY=/run/darky/Xauthority`, so existing shells can
+  launch clients without reopening; X11 clients still require
+  `darky xwayland start` (which starts the compositor when stopped).
+  `darky display status` reports socket,
   output size, client count and XWayland state; `darky display stop` stops both
   and `darky xwayland stop` stops only XWayland. All helper display commands
   are foreground-gated; CLI auto-start launches only the Wayland compositor.
@@ -270,10 +271,11 @@ external compositor process or using Android's display server:
   `$XDG_RUNTIME_DIR/darky`, falling back to `/tmp/darky-runtime`; on Android
   relative aliases `<files>/apps/wayland-0 -> run/wayland-0` and
   `<files>/apps/Xauthority -> run/Xauthority` keep canonicalized guest paths
-  working. While running, guest env gains
-  `XDG_RUNTIME_DIR=/run/darky` and `WAYLAND_DISPLAY=wayland-0`; only while
-  XWayland is alive does it also gain `DISPLAY=:0` and
-  `XAUTHORITY=/run/darky/Xauthority`. XWayland is spawned on demand on `:0` by
+  working. Every guest shell always exports
+  `XDG_RUNTIME_DIR=/run/darky`, `WAYLAND_DISPLAY=wayland-0`, `DISPLAY=:0` and
+  `XAUTHORITY=/run/darky/Xauthority` (independent of whether the servers are
+  currently running, since existing shells cannot have their environment
+  refreshed after display/XWayland starts). XWayland is spawned on demand on `:0` by
   `darky xwayland start` as rootful (`:0 -noreset -auth
   /run/darky/Xauthority`; host uses its runtime `Xauthority` path) because
   rootless Xwayland 24.1.6 created no
@@ -297,9 +299,9 @@ external compositor process or using Android's display server:
   display tab, the final tab, or Android exit stops XWayland and the
   compositor and clears the GPU surface; `local_display_auto_start` (default
   false) starts it at launch and Settings → Terminal offers an auto-start
-  toggle plus running/stopped status and Start/Stop. Auto-start runs before
-  session restore or initial-tab creation so restored and fresh guest shells
-  inherit `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY` on their first command.
+  toggle plus running/stopped status and Start/Stop. Guest shells always carry
+  the display variables, so restored and fresh shells can launch clients
+  whether the compositor/XWayland was started before or after the shell.
 - **Verification.** Host tests cover socket/dir permissions, memfd and
   file-backed `SCM_RIGHTS` passing (including fallback directories), shm
   bounds, raw-wire client commits/input/IME/clipboard, GPU damage/upload logic
@@ -321,9 +323,9 @@ external compositor process or using Android's display server:
   blue gears in a display tab at `1080x1765` and after stop/restart at
   `1080x892` at ~100–147 FPS, `darky display status` reported the Xwayland
   child and client, stop/restart left no processes or `/tmp/.X0-lock` /
-  `/tmp/.X11-unix/X0`, and only new guest shells while Xwayland was running
-  received `DISPLAY=:0`/`XAUTHORITY` while `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`
-  stayed set. The `gui` pack (`darky install-pack gui`) supplies
+  `/tmp/.X11-unix/X0`, and every guest shell exports
+  `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`/`DISPLAY`/`XAUTHORITY` even when opened
+  before the display/XWayland servers start. The `gui` pack (`darky install-pack gui`) supplies
   XWayland/XKB/Mesa via guest apt/network, and `Xwayland` failure reports a
   clear `darky install-pack gui` hint without leaving X display env vars
   enabled. Multi-touch pinch/pan injection is covered by host geometry tests
@@ -463,10 +465,10 @@ CLI OAuth flows open in Android via the helper and loopback callbacks such as
 `COLORTERM=truecolor`,
 `TERM_PROGRAM=darky`,
 `EXTERNAL_STORAGE=/sdcard`, `DARKY_ANDROID_SOCKET=/run/darky/am.sock` and the
-guest PATH with `/usr/local/{sbin,bin}` first. When the embedded display is
-running the guest also receives `XDG_RUNTIME_DIR=/run/darky` and
-`WAYLAND_DISPLAY=wayland-0`; XWayland additionally exports `DISPLAY=:0` and
-`XAUTHORITY=/run/darky/Xauthority` only while its process is alive. Because proot keeps the traced
+guest PATH with `/usr/local/{sbin,bin}` first. Guest shells always receive
+`XDG_RUNTIME_DIR=/run/darky`, `WAYLAND_DISPLAY=wayland-0`, `DISPLAY=:0` and
+`XAUTHORITY=/run/darky/Xauthority` so GUI clients can be launched from any
+shell regardless of when the display/XWayland servers started. Because proot keeps the traced
 kernel cwd at the launch directory, shell hooks report the working directory
 via OSC 7 and command markers via OSC 133; Android reads those from terminal
 state and never needs a periodic `/proc/<pid>/cwd` poll.
@@ -480,8 +482,8 @@ example `opencode serve`) through an SSH local forward such as
 
 ## Guest helper protocol and remote control
 
-The static C helper installed as `/usr/local/bin/darky` has 23 symlinks:
-`darky-open-url`, `darky-clipboard-get`, `darky-clipboard-set`,
+The static C helper installed as `/usr/local/bin/darky` has 24 symlinks:
+`darky-open-url`, `xdg-open`, `darky-clipboard-get`, `darky-clipboard-set`,
 `darky-setup-storage`, `darky-wake-lock`, `darky-wake-unlock`, `darky-rc`,
 `darky-share`, `darky-pick-file`, `darky-storage-get`, `darky-toast`,
 `darky-notification`, `darky-notification-cancel`, `darky-battery-status`,

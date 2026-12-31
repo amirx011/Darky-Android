@@ -774,7 +774,7 @@ impl Drop for PtyManager {
 }
 
 
-pub use android_guest::{GUEST_ROOT, GUEST_HOME, GUEST_STORAGE, GUEST_PREFIX, GUEST_RUN, GUEST_CACHE, set_android_storage_access, android_storage_access, set_android_display_enabled, android_display_enabled, set_android_xwayland_enabled, android_xwayland_enabled, android_guest_active, android_guest_host_prefix, android_guest_host_home, android_guest_host_apps, android_guest_host_cache, android_guest_host_tmp, android_guest_host_rootfs, android_guest_default_cwd, host_to_guest, guest_to_host, android_guest_shell, cwd_exists, set_android_guest_shell, normalize_timezone_id, android_guest_env, android_guest_bind_args, android_guest_launch_parts, android_guest_launch_parts_env, spawn_android_guest_command, spawn_android_guest_command_grouped, spawn_android_guest_background, terminate_android_guest_background, run_android_guest};
+pub use android_guest::{GUEST_ROOT, GUEST_HOME, GUEST_STORAGE, GUEST_PREFIX, GUEST_RUN, GUEST_CACHE, set_android_storage_access, android_storage_access, android_guest_active, android_guest_host_prefix, android_guest_host_home, android_guest_host_apps, android_guest_host_cache, android_guest_host_tmp, android_guest_host_rootfs, android_guest_default_cwd, host_to_guest, guest_to_host, android_guest_shell, cwd_exists, set_android_guest_shell, normalize_timezone_id, android_guest_env, android_guest_bind_args, android_guest_launch_parts, android_guest_launch_parts_env, spawn_android_guest_command, spawn_android_guest_command_grouped, spawn_android_guest_background, terminate_android_guest_background, run_android_guest};
 
 mod android_guest;
 mod reap;

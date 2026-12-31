@@ -327,14 +327,11 @@
     }
 
     #[test]
-    fn android_guest_env_exports_display_socket_when_enabled() {
-        set_android_display_enabled(false);
-        set_android_xwayland_enabled(false);
-        let env = android_guest_env("darky-256color", "15;0", "/bin/bash");
-        assert!(!env.iter().any(|(key, _)| key == "WAYLAND_DISPLAY"));
-        assert!(!env.iter().any(|(key, _)| key == "DISPLAY"));
-
-        set_android_display_enabled(true);
+    fn android_guest_env_always_exports_display_sockets() {
+        // Regression: shells opened before `darky display start` or
+        // `darky xwayland start` must already carry the Wayland/X11 variables
+        // so GUI clients launched later in those shells do not fail with
+        // missing WAYLAND_DISPLAY/DISPLAY.
         let env = android_guest_env("darky-256color", "15;0", "/bin/bash");
         fn lookup<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
             env.iter()
@@ -343,17 +340,8 @@
         }
         assert_eq!(lookup(&env, "XDG_RUNTIME_DIR"), Some("/run/darky"));
         assert_eq!(lookup(&env, "WAYLAND_DISPLAY"), Some("wayland-0"));
-        assert_eq!(lookup(&env, "DISPLAY"), None);
-
-        set_android_xwayland_enabled(true);
-        let env = android_guest_env("darky-256color", "15;0", "/bin/bash");
         assert_eq!(lookup(&env, "DISPLAY"), Some(":0"));
         assert_eq!(lookup(&env, "XAUTHORITY"), Some("/run/darky/Xauthority"));
-
-        set_android_xwayland_enabled(false);
-        set_android_display_enabled(false);
-        let env = android_guest_env("darky-256color", "15;0", "/bin/bash");
-        assert_eq!(lookup(&env, "DISPLAY"), None);
     }
 
     #[test]

@@ -94,10 +94,11 @@ Phase 3 (`darky-display` / Wayland + XWayland) manual checks:
 - `darky display start|stop|status` and `darky xwayland start|stop` work only
   from the foreground session and reject background guest callers. The
   `darky-display`/`darky-xwayland` aliases behave identically.
-- After `darky display start`, only **new** guest shells inherit
-  `XDG_RUNTIME_DIR=/run/darky` and `WAYLAND_DISPLAY=wayland-0`; after
-  `darky xwayland start` (which starts Wayland if stopped), new shells also
-  inherit `DISPLAY=:0` and `XAUTHORITY=/run/darky/Xauthority`.
+- Every guest shell exports `XDG_RUNTIME_DIR=/run/darky`,
+  `WAYLAND_DISPLAY=wayland-0`, `DISPLAY=:0` and
+  `XAUTHORITY=/run/darky/Xauthority`, including shells opened **before**
+  `darky display start` or `darky xwayland start` (which starts Wayland if
+  stopped), so GUI clients work without reopening the shell.
 - `darky install-pack gui` supplies XWayland/xauth/XKB/Mesa; missing
   `/usr/bin/Xwayland` reports the `darky install-pack gui` hint. XWayland runs
   rootful on `:0` with `-noreset -auth`, and stop/restart cleans stale guest
