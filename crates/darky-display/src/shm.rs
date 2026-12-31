@@ -12,8 +12,9 @@ use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Hard cap on a single `wl_shm` pool mapping (roadmap: 128 MiB).
-pub const MAX_SHM_BYTES: usize = 128 * 1024 * 1024;
+/// Hard cap on a single `wl_shm` pool mapping. Foot requests a 512 MiB pool
+/// by default (mostly untouched sparse pages), so the cap matches that.
+pub const MAX_SHM_BYTES: usize = 512 * 1024 * 1024;
 /// Hard cap on a single buffer dimension. The compositor clamps this further
 /// to the GPU's `max_texture_dimension_2d`.
 pub const MAX_BUFFER_DIMENSION: u32 = 8192;

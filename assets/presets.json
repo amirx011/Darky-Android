@@ -9,7 +9,7 @@
     "fontSize": 11,
     "lineHeight": 1.2,
     "padding": 14,
-    "cursorStyle": "block",
+    "cursorStyle": "bar",
     "cursorBlink": true,
     "shell": "",
     "starshipTheme": "darky-blue"

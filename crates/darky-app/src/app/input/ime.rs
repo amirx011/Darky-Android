@@ -295,6 +295,18 @@ impl App {
             }
             return;
         }
+        let mods = self.mobile_key_mods();
+        if !text.is_empty()
+            && text.chars().count() == 1
+            && (mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT | KITTY_MOD_SUPER)) != 0
+        {
+            let pending = text.to_string();
+            self.ui.preedit.clear();
+            self.handle_ime_commit(&pending);
+            crate::android::reset_ime_input();
+            self.request_redraw();
+            return;
+        }
         if self.display_active() && !self.overlay_text_input_active() {
             let _ = self.display_ime_preedit(text);
         }

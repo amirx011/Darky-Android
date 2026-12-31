@@ -1,5 +1,6 @@
---- a/src/extension/link2symlink/link2symlink.c
-+++ b/src/extension/link2symlink/link2symlink.c
+diff -ruN a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symlink/link2symlink.c
+--- a/src/extension/link2symlink/link2symlink.c	2023-05-13 10:38:11.000000000 +0330
++++ b/src/extension/link2symlink/link2symlink.c	2026-12-31 02:38:22.418372632 +0330
 @@ -1,23 +1,36 @@
  #include <stdio.h>     /* rename(2), */
 +#include <stdarg.h>
@@ -787,7 +788,7 @@
  	default:
 diff -ruN a/src/GNUmakefile b/src/GNUmakefile
 --- a/src/GNUmakefile	2023-05-13 10:38:11.000000000 +0330
-+++ b/src/GNUmakefile	2026-12-27 15:23:54.212191846 +0330
++++ b/src/GNUmakefile	2026-12-31 02:38:22.420731767 +0330
 @@ -58,6 +58,7 @@
  	tracee/mem.o		\
  	tracee/reg.o		\
@@ -798,7 +799,7 @@ diff -ruN a/src/GNUmakefile b/src/GNUmakefile
  	ptrace/wait.o		\
 diff -ruN a/src/path/proc.c b/src/path/proc.c
 --- a/src/path/proc.c	2023-05-13 10:38:11.000000000 +0330
-+++ b/src/path/proc.c	2026-12-27 15:23:54.214056159 +0330
++++ b/src/path/proc.c	2026-12-31 02:38:22.420946436 +0330
 @@ -190,6 +190,11 @@
  	if (component[0] == '\0')
  		return 0;
@@ -814,7 +815,7 @@ diff -ruN a/src/path/proc.c b/src/path/proc.c
  }
 diff -ruN a/src/syscall/enter.c b/src/syscall/enter.c
 --- a/src/syscall/enter.c	2023-05-13 10:38:11.000000000 +0330
-+++ b/src/syscall/enter.c	2026-12-27 15:23:54.212496801 +0330
++++ b/src/syscall/enter.c	2026-12-31 02:38:22.421167894 +0330
 @@ -28,6 +28,8 @@
  #include <limits.h>      /* PATH_MAX, */
  #include <string.h>      /* strcpy */
@@ -854,7 +855,7 @@ diff -ruN a/src/syscall/enter.c b/src/syscall/enter.c
  end:
 diff -ruN a/src/syscall/exit.c b/src/syscall/exit.c
 --- a/src/syscall/exit.c	2023-05-13 10:38:11.000000000 +0330
-+++ b/src/syscall/exit.c	2026-12-27 15:23:54.213888927 +0330
++++ b/src/syscall/exit.c	2026-12-31 02:38:22.421394505 +0330
 @@ -54,6 +54,16 @@
  	word_t syscall_result;
  	int status;
@@ -886,9 +887,20 @@ diff -ruN a/src/syscall/exit.c b/src/syscall/exit.c
  	/* Translate output arguments:
  	 * - break: update the syscall result register with "status"
  	 * - goto end: nothing else to do.
+diff -ruN a/src/syscall/seccomp.c b/src/syscall/seccomp.c
+--- a/src/syscall/seccomp.c	2023-05-13 10:38:11.000000000 +0330
++++ b/src/syscall/seccomp.c	2026-12-31 02:38:22.444726847 +0330
+@@ -389,6 +389,7 @@
+ 	{ PR_rmdir,		0 },
+ 	{ PR_setrlimit,		FILTER_SYSEXIT },
+ 	{ PR_setxattr,		0 },
++	{ PR_socket,		0 },
+ 	{ PR_socketcall,	FILTER_SYSEXIT },
+ 	{ PR_stat,		0 },
+ 	{ PR_statx,		0 },
 diff -ruN a/src/syscall/syscall.c b/src/syscall/syscall.c
 --- a/src/syscall/syscall.c	2023-05-13 10:38:11.000000000 +0330
-+++ b/src/syscall/syscall.c	2026-12-27 15:23:54.212761126 +0330
++++ b/src/syscall/syscall.c	2026-12-31 02:38:22.421585767 +0330
 @@ -111,16 +111,27 @@
  		return;
  
@@ -928,7 +940,7 @@ diff -ruN a/src/syscall/syscall.c b/src/syscall/syscall.c
  		if (tracee->chain.syscalls != NULL)
 diff -ruN a/src/syscall/sysnums-arm64.h b/src/syscall/sysnums-arm64.h
 --- a/src/syscall/sysnums-arm64.h	2023-05-13 10:38:11.000000000 +0330
-+++ b/src/syscall/sysnums-arm64.h	2026-12-27 15:23:54.215217925 +0330
++++ b/src/syscall/sysnums-arm64.h	2026-12-31 02:38:22.421751310 +0330
 @@ -264,4 +264,5 @@
  	[ 275 ] = PR_sched_getattr,
  	[ 276 ] = PR_renameat2,
@@ -937,8 +949,8 @@ diff -ruN a/src/syscall/sysnums-arm64.h b/src/syscall/sysnums-arm64.h
  };
 diff -ruN a/src/tracee/android_seccomp.c b/src/tracee/android_seccomp.c
 --- a/src/tracee/android_seccomp.c	1970-01-01 03:30:00.000000000 +0330
-+++ b/src/tracee/android_seccomp.c	2026-12-27 15:23:54.213150529 +0330
-@@ -0,0 +1,520 @@
++++ b/src/tracee/android_seccomp.c	2026-12-31 02:38:22.444835539 +0330
+@@ -0,0 +1,524 @@
 +/* -*- c-set-style: "K&R"; c-basic-offset: 8 -*-
 + *
 + * Compatibility with the Android application seccomp policy.  The policy
@@ -1129,6 +1141,10 @@ diff -ruN a/src/tracee/android_seccomp.c b/src/tracee/android_seccomp.c
 +
 +	case PR_setgroups:
 +	case PR_setgroups32:
++	case PR_setresgid:
++	case PR_setresgid32:
++	case PR_setresuid:
++	case PR_setresuid32:
 +		set_result_after_seccomp(tracee, 0);
 +		break;
 +
@@ -1461,7 +1477,7 @@ diff -ruN a/src/tracee/android_seccomp.c b/src/tracee/android_seccomp.c
 +}
 diff -ruN a/src/tracee/android_seccomp.h b/src/tracee/android_seccomp.h
 --- a/src/tracee/android_seccomp.h	1970-01-01 03:30:00.000000000 +0330
-+++ b/src/tracee/android_seccomp.h	2026-12-27 15:23:54.213695741 +0330
++++ b/src/tracee/android_seccomp.h	2026-12-31 02:38:22.422326495 +0330
 @@ -0,0 +1,12 @@
 +/* Outer (Android app) seccomp policy compatibility. */
 +#ifndef TRACEE_ANDROID_SECCOMP_H
@@ -1477,7 +1493,7 @@ diff -ruN a/src/tracee/android_seccomp.h b/src/tracee/android_seccomp.h
 +#endif /* TRACEE_ANDROID_SECCOMP_H */
 diff -ruN a/src/tracee/event.c b/src/tracee/event.c
 --- a/src/tracee/event.c	2023-05-13 10:38:11.000000000 +0330
-+++ b/src/tracee/event.c	2026-12-27 15:44:11.135575184 +0330
++++ b/src/tracee/event.c	2026-12-31 02:38:22.422490446 +0330
 @@ -38,6 +38,7 @@
  #include <linux/version.h> /* KERNEL_VERSION, */
  
@@ -1687,7 +1703,7 @@ diff -ruN a/src/tracee/event.c b/src/tracee/event.c
  			break;
 diff -ruN a/src/tracee/reg.c b/src/tracee/reg.c
 --- a/src/tracee/reg.c	2023-05-13 10:38:11.000000000 +0330
-+++ b/src/tracee/reg.c	2026-12-27 15:23:54.214693481 +0330
++++ b/src/tracee/reg.c	2026-12-31 02:38:22.422733728 +0330
 @@ -267,15 +267,21 @@
   * back to the process, if necessary.  This function returns -errno if
   * an error occured, 0 otherwise.
@@ -1763,7 +1779,7 @@ diff -ruN a/src/tracee/reg.c b/src/tracee/reg.c
 +}
 diff -ruN a/src/tracee/reg.h b/src/tracee/reg.h
 --- a/src/tracee/reg.h	2023-05-13 10:38:11.000000000 +0330
-+++ b/src/tracee/reg.h	2026-12-27 15:23:54.214917851 +0330
++++ b/src/tracee/reg.h	2026-12-31 02:38:22.422860089 +0330
 @@ -44,6 +44,7 @@
  
  extern int fetch_regs(Tracee *tracee);
@@ -1774,7 +1790,7 @@ diff -ruN a/src/tracee/reg.h b/src/tracee/reg.h
  extern void poke_reg(Tracee *tracee, Reg reg, word_t value);
 diff -ruN a/src/tracee/tracee.h b/src/tracee/tracee.h
 --- a/src/tracee/tracee.h	2023-05-13 10:38:11.000000000 +0330
-+++ b/src/tracee/tracee.h	2026-12-27 15:23:54.215090676 +0330
++++ b/src/tracee/tracee.h	2026-12-31 02:38:22.422954870 +0330
 @@ -44,6 +44,7 @@
  	CURRENT  = 0,
  	ORIGINAL = 1,

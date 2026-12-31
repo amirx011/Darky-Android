@@ -73,7 +73,7 @@ rootfs staging, supply chain, release workflows or unsafe code.
   fails.
 - **`darky-display` (Phase 3):** the compositor uses a private runtime
   directory (`0700`) and Wayland socket (`0600`), caps `wl_shm` mappings at
-  128 MiB, rejects dimension/stride arithmetic overflow and checks `fstat`
+  512 MiB, rejects dimension/stride arithmetic overflow and checks `fstat`
   truncation both before and after mapping. `display` and `xwayland` helper
   commands (and `darky-display`/`darky-xwayland` symlinks) are
   foreground-gated; the generated MIT-MAGIC-COOKIE-1 Xauthority file is

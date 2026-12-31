@@ -201,10 +201,11 @@ external compositor process or using Android's display server:
   crates retain `#![forbid(unsafe_code)]`) providing wire encoding/decoding,
   `wl_shm` pools with `SCM_RIGHTS` descriptor passing (memfd with
   file-backed fallback under `DARKY_SHM_FALLBACK_DIR`, then `/dev/shm` and
-  `/tmp`), a 128 MiB pool cap and dimension/stride/overflow/truncation
+  `/tmp`), a 512 MiB pool cap and dimension/stride/overflow/truncation
   validation, tightly packed RGBA8 `DisplayFrame` snapshots with merged
   `DamageRect`s, a compact US XKB keymap, `xdg_wm_base`/`xdg_toplevel`,
-  seat/pointer/keyboard/touch, `text-input` and clipboard policy. The Unix
+  `wl_subcompositor`/`wl_subsurface`, seat/pointer/keyboard/touch,
+  `text-input` and clipboard policy. The Unix
   socket lives in a `0700` runtime directory with mode `0600`. Client commits
   mark frame damage; `mark_presented()` after the app queues its GPU frame
   clears damage and flushes frame callbacks, while later commits accumulate

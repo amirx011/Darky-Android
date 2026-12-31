@@ -381,17 +381,20 @@ pub(crate) fn dispatch_android_helper(
                 )
             }
         }
-        "install-pack" => match args.get(1).map(String::as_str) {
-            Some(pack) if args.len() == 2 => match helper_proto::pack_packages(pack) {
-                Some(packages) => dispatch_install_pack(pack, &packages, client),
-                None => (
-                    1,
-                    String::new(),
-                    format!(
-                        "Darky helper: unknown pack: {pack} (available: dev, agents, gui)\n"
+        "install-pack" => match (args.get(1).map(String::as_str), args.get(2).map(String::as_str), args.len()) {
+            (Some(pack), None, 2) | (Some(pack), Some("--progress"), 3) => {
+                let progress = args.len() == 3;
+                match helper_proto::pack_packages(pack) {
+                    Some(packages) => dispatch_install_pack(pack, &packages, client, progress),
+                    None => (
+                        1,
+                        String::new(),
+                        format!(
+                            "Darky helper: unknown pack: {pack} (available: dev, agents, gui)\n"
+                        ),
                     ),
-                ),
-            },
+                }
+            }
             _ => (
                 1,
                 String::new(),
@@ -521,9 +524,128 @@ pub(super) fn client_disconnected(stream: &UnixStream) -> bool {
     result > 0 && (pollfd.revents & client_disconnect_mask()) != 0
 }
 
+#[derive(Debug)]
+struct PackageProgressEvent {
+    permille: u32,
+    label: String,
+}
+
+fn write_progress_frame(stream: &UnixStream, permille: u32, label: &str) {
+    use std::io::Write;
+    let frame = helper_proto::encode_progress(permille, label);
+    let mut writer = stream;
+    let _ = writer.write_all(&frame);
+    let _ = writer.flush();
+}
+
+fn parse_retrieving_progress(desc: &str) -> Option<(u32, u32)> {
+    let rest = desc.strip_prefix("Retrieving file ")?;
+    let mut words = rest.split_whitespace();
+    let index = words.next()?.parse::<u32>().ok()?;
+    if words.next()? != "of" {
+        return None;
+    }
+    let total = words.next()?.parse::<u32>().ok()?;
+    (index >= 1 && total >= 1 && index <= total).then_some((index, total))
+}
+
+fn truncate_progress_label(mut label: String) -> String {
+    let max_chars = 48;
+    if label.chars().count() > max_chars {
+        label = label.chars().take(max_chars).collect();
+    }
+    label
+}
+
+fn parse_package_progress_line(line: &str, updating: bool) -> Option<PackageProgressEvent> {
+    if let Some(rest) = line.strip_prefix("dlstatus:") {
+        let mut parts = rest.splitn(3, ':');
+        let _item = parts.next()?;
+        let pct = parts.next()?.trim().parse::<f32>().ok()?;
+        if !pct.is_finite() {
+            return None;
+        }
+        let pct = pct.clamp(0.0, 100.0);
+        let desc = parts.next().unwrap_or("").trim();
+        let (overall, label) = if let Some((index, total)) = parse_retrieving_progress(desc) {
+            let overall =
+                ((index.saturating_sub(1) as f32 + pct / 100.0) / total as f32 * 100.0)
+                    .clamp(0.0, 100.0);
+            let verb = if updating { "Updating" } else { "Downloading" };
+            (overall, format!("{verb} {index}/{total}"))
+        } else {
+            (pct, if updating { "Updating lists" } else { "Downloading packages" }.to_string())
+        };
+        return Some(PackageProgressEvent {
+            permille: (overall * 10.0).round().clamp(0.0, 1000.0) as u32,
+            label,
+        });
+    }
+    if let Some(rest) = line.strip_prefix("pmstatus:") {
+        let mut parts = rest.splitn(3, ':');
+        let _package = parts.next()?;
+        let pct = parts.next()?.trim().parse::<f32>().ok()?;
+        if !pct.is_finite() {
+            return None;
+        }
+        let pct = pct.clamp(0.0, 100.0);
+        let desc = parts.next().unwrap_or("").trim();
+        let label = if desc.is_empty() {
+            "Installing packages".to_string()
+        } else {
+            truncate_progress_label(format!("Installing: {desc}"))
+        };
+        return Some(PackageProgressEvent {
+            permille: (pct * 10.0).round() as u32,
+            label,
+        });
+    }
+    None
+}
+
+fn handle_package_output_line(
+    line: &[u8],
+    newline: bool,
+    updating: bool,
+    output: &mut Vec<u8>,
+    progress_tx: &Option<mpsc::Sender<PackageProgressEvent>>,
+    last_progress: &mut Option<(u32, String)>,
+) {
+    if let Some(tx) = progress_tx {
+        if let Ok(text) = std::str::from_utf8(line) {
+            if let Some(event) = parse_package_progress_line(text.trim_end_matches('\r'), updating) {
+                let changed = match last_progress {
+                    Some((permille, label)) => {
+                        *label != event.label
+                            || permille.abs_diff(event.permille) >= 5
+                            || event.permille == 0
+                            || event.permille == 1000
+                    }
+                    None => true,
+                };
+                if changed {
+                    let snapshot = PackageProgressEvent {
+                        permille: event.permille,
+                        label: event.label.clone(),
+                    };
+                    if tx.send(snapshot).is_ok() {
+                        *last_progress = Some((event.permille, event.label));
+                    }
+                }
+                return;
+            }
+        }
+    }
+    output.extend_from_slice(line);
+    if newline {
+        output.push(b'\n');
+    }
+}
+
 pub(super) fn run_guest_package_command_interruptible(
     args: &[&str],
     client: Option<&UnixStream>,
+    progress: bool,
 ) -> Result<std::process::Output, String> {
     let Some(stream) = client else {
         return run_guest_package_command(args);
@@ -532,12 +654,57 @@ pub(super) fn run_guest_package_command_interruptible(
     let mut child = darky_core::pty::spawn_android_guest_command_grouped(&argv)?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let progress_enabled = progress;
+    let progress_stream = progress_enabled.then_some(stream);
+    let (progress_tx, progress_rx) = if progress_enabled {
+        let (tx, rx) = mpsc::channel::<PackageProgressEvent>();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let updating = args.contains(&"update");
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let (stderr_tx, stderr_rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = Vec::new();
+        let mut line = Vec::new();
+        let mut last_progress = None;
         if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        for &byte in &chunk[..n] {
+                            if byte == b'\n' {
+                                handle_package_output_line(
+                                    &line,
+                                    true,
+                                    updating,
+                                    &mut buf,
+                                    &progress_tx,
+                                    &mut last_progress,
+                                );
+                                line.clear();
+                            } else {
+                                line.push(byte);
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if !line.is_empty() {
+                handle_package_output_line(
+                    &line,
+                    false,
+                    updating,
+                    &mut buf,
+                    &progress_tx,
+                    &mut last_progress,
+                );
+            }
         }
         let _ = stdout_tx.send(buf);
     });
@@ -551,6 +718,11 @@ pub(super) fn run_guest_package_command_interruptible(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let mut interrupted = false;
     let status = loop {
+        if let (Some(stream), Some(rx)) = (progress_stream, progress_rx.as_ref()) {
+            while let Ok(event) = rx.try_recv() {
+                write_progress_frame(stream, event.permille, &event.label);
+            }
+        }
         if HELPER_SHUTDOWN.load(Ordering::SeqCst) || client_disconnected(stream) {
             interrupted = true;
             abort_guest_package_command(&mut child);
@@ -572,6 +744,11 @@ pub(super) fn run_guest_package_command_interruptible(
         Duration::from_secs(2)
     };
     let stdout = stdout_rx.recv_timeout(drain_timeout).unwrap_or_default();
+    if let (Some(stream), Some(rx)) = (progress_stream, progress_rx.as_ref()) {
+        while let Ok(event) = rx.try_recv() {
+            write_progress_frame(stream, event.permille, &event.label);
+        }
+    }
     let mut stderr = stderr_rx.recv_timeout(drain_timeout).unwrap_or_default();
     let status = status?;
     if interrupted && !String::from_utf8_lossy(&stderr).contains("interrupted") {
@@ -591,6 +768,7 @@ pub(super) fn dispatch_install_pack(
     pack: &str,
     packages: &[&str],
     client: Option<&UnixStream>,
+    progress: bool,
 ) -> (i32, String, String) {
     if PACK_INSTALL_ACTIVE
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -610,6 +788,10 @@ pub(super) fn dispatch_install_pack(
     }
     let _guard = PackInstallGuard;
     with_guest_package_lock(|| {
+        let progress_stream = if progress { client } else { None };
+        if let Some(stream) = progress_stream {
+            write_progress_frame(stream, 0, "Updating lists");
+        }
         let fmt_output = |output: std::process::Output| -> (i32, String, String) {
             (
                 output.status.code().unwrap_or(1),
@@ -617,7 +799,12 @@ pub(super) fn dispatch_install_pack(
                 String::from_utf8_lossy(&output.stderr).into_owned(),
             )
         };
-        match run_guest_package_command_interruptible(&["/usr/bin/apt-get", "update"], client) {
+        let update_args: &[&str] = if progress {
+            &["/usr/bin/apt-get", "-o", "APT::Status-Fd=1", "update"]
+        } else {
+            &["/usr/bin/apt-get", "update"]
+        };
+        match run_guest_package_command_interruptible(update_args, client, progress) {
             Ok(output) if output.status.success() => {}
             Ok(output) => return fmt_output(output),
             Err(err) => {
@@ -628,14 +815,16 @@ pub(super) fn dispatch_install_pack(
                 );
             }
         }
-        let mut command: Vec<&str> = vec![
-            "/usr/bin/apt-get",
-            "install",
-            "--yes",
-            "--no-install-recommends",
-        ];
+        if let Some(stream) = progress_stream {
+            write_progress_frame(stream, 0, "Downloading packages");
+        }
+        let mut command: Vec<&str> = vec!["/usr/bin/apt-get"];
+        if progress {
+            command.extend(["-o", "APT::Status-Fd=1"]);
+        }
+        command.extend(["install", "--yes", "--no-install-recommends"]);
         command.extend(packages.iter().copied());
-        match run_guest_package_command_interruptible(&command, client) {
+        match run_guest_package_command_interruptible(&command, client, progress) {
             Ok(output) => {
                 let (code, stdout, stderr) = fmt_output(output);
                 if code == 0 {
