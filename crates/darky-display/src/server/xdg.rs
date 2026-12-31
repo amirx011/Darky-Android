@@ -1,8 +1,6 @@
 use super::*;
 use super::protocol::*;
 
-const MAX_PENDING_CONFIGURE_SERIALS: usize = 16;
-
 impl ServerState {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_xdg_request(
@@ -372,9 +370,6 @@ impl ServerState {
             {
                 *initial_configure_sent = true;
                 pending_serials.push_back(serial);
-                while pending_serials.len() > MAX_PENDING_CONFIGURE_SERIALS {
-                    pending_serials.pop_front();
-                }
             }
         }
     }
@@ -441,10 +436,39 @@ impl ServerState {
             {
                 *initial_configure_sent = true;
                 pending_serials.push_back(serial);
-                while pending_serials.len() > MAX_PENDING_CONFIGURE_SERIALS {
-                    pending_serials.pop_front();
-                }
             }
+        }
+    }
+
+    /// Re-send a configure once a toplevel maps with a window geometry that
+    /// does not match the output. Nested Weston creates its Wayland output at
+    /// 1024x640 and can apply the first configure before that setup finishes,
+    /// so it keeps the bootstrap size until another configure arrives.
+    pub(super) fn configure_mapped_toplevel(&mut self, surface_id: u32) {
+        let Some(surface) = self.surfaces.get(&surface_id) else {
+            return;
+        };
+        let SurfaceRole::XdgSurface {
+            xdg_surface_obj,
+            role: XdgSurfaceRole::Toplevel { .. },
+        } = surface.role
+        else {
+            return;
+        };
+        let owner = surface.owner_client;
+        let Some(Object::XdgSurface {
+            window_geometry: Some(geom),
+            ..
+        }) = self
+            .clients
+            .get(&owner)
+            .and_then(|client| client.objects.get(&xdg_surface_obj))
+        else {
+            return;
+        };
+        let (logical_w, logical_h) = self.logical_size();
+        if geom.width != logical_w || geom.height != logical_h {
+            self.send_configure(surface_id);
         }
     }
 

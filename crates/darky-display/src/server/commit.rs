@@ -158,6 +158,17 @@ impl ServerState {
         );
         let buffer_attached = matches!(pending.buffer, Some(Some(_)));
         let mapped_now = self.apply_pending_state(surface_id, pending, callbacks, fx);
+        if mapped_now
+            && matches!(
+                role,
+                SurfaceRole::XdgSurface {
+                    role: XdgSurfaceRole::Toplevel { .. },
+                    ..
+                }
+            )
+        {
+            self.configure_mapped_toplevel(surface_id);
+        }
         let is_subsurface = self.is_subsurface(surface_id);
         if !is_subsurface && mapped_now {
             self.touch_root(surface_id);

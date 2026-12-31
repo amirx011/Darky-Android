@@ -176,8 +176,9 @@ const HELPER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const HELPER_WORKERS: usize = 8;
 const HELPER_QUEUE: usize = 32;
 const DEFAULT_DNS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
-const HELPER_SYMLINKS: [&str; 23] = [
+const HELPER_SYMLINKS: [&str; 24] = [
     "darky-open-url",
+    "xdg-open",
     "darky-clipboard-get",
     "darky-clipboard-set",
     "darky-setup-storage",
@@ -433,6 +434,32 @@ mod tests {
             .chars()
             .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch)));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn helper_symlinks_include_xdg_open_for_cli_browser_launchers() {
+        let dir = std::env::temp_dir().join(format!(
+            "darky-helper-links-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin = dir.join("usr/local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("darky"), b"helper").unwrap();
+        ensure_helper_symlinks(&dir).unwrap();
+        assert!(HELPER_SYMLINKS.contains(&"xdg-open"));
+        for name in HELPER_SYMLINKS {
+            let link = bin.join(name);
+            assert_eq!(
+                fs::read_link(&link).unwrap(),
+                PathBuf::from("darky"),
+                "{name} must resolve to the helper"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

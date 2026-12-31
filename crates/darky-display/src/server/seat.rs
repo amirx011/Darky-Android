@@ -1,23 +1,11 @@
 use super::*;
 use super::protocol::*;
+use super::text_input::TextEvent;
 
 pub(super) enum TouchKind {
     Down,
     Up,
     Motion,
-}
-
-pub(super) enum TextEvent {
-    Commit(String),
-    Preedit {
-        text: String,
-        cursor_begin: i32,
-        cursor_end: i32,
-    },
-    Delete {
-        before: u32,
-        after: u32,
-    },
 }
 
 impl ServerState {
@@ -350,6 +338,10 @@ impl ServerState {
     pub(super) fn set_focus(&mut self, surface_id: Option<u32>) {
         if self.focused_surface == surface_id {
             return;
+        }
+        // Cancel any live fallback composing text on the surface losing focus.
+        if self.focused_surface.is_some() {
+            self.clear_fallback_preedit();
         }
         let old = self.focused_surface;
         let serial = self.next_serial();
@@ -775,71 +767,6 @@ impl ServerState {
         for (cid, obj) in touches {
             let w = ArgWriter::new();
             self.client_send(cid, obj, 4, w);
-        }
-    }
-
-    pub(super) fn text_input_event(&mut self, event: TextEvent) {
-        let Some(surface_id) = self.focused_surface else {
-            return;
-        };
-        let Some(owner) = self.surfaces.get(&surface_id).map(|s| s.owner_client) else {
-            return;
-        };
-        let surface_obj = self
-            .surfaces
-            .get(&surface_id)
-            .map(|s| s.object_id)
-            .unwrap_or(0);
-        let targets: Vec<(u64, u32)> = self
-            .clients
-            .get(&owner)
-            .map(|client| {
-                client
-                    .objects
-                    .iter()
-                    .filter_map(|(&obj_id, obj)| match obj {
-                        Object::TextInput {
-                            enabled: true,
-                            surface_obj: Some(obj),
-                            ..
-                        } if *obj == surface_obj => Some((owner, obj_id)),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if targets.is_empty() {
-            return;
-        }
-        let serial = self.next_serial();
-        for (cid, obj) in targets {
-            match &event {
-                TextEvent::Commit(text) => {
-                    let mut w = ArgWriter::new();
-                    w.string("").i32(0).i32(0);
-                    self.client_send(cid, obj, 2, w);
-                    let mut w = ArgWriter::new();
-                    w.string(text);
-                    self.client_send(cid, obj, 3, w);
-                }
-                TextEvent::Preedit {
-                    text,
-                    cursor_begin,
-                    cursor_end,
-                } => {
-                    let mut w = ArgWriter::new();
-                    w.string(text).i32(*cursor_begin).i32(*cursor_end);
-                    self.client_send(cid, obj, 2, w);
-                }
-                TextEvent::Delete { before, after } => {
-                    let mut w = ArgWriter::new();
-                    w.u32(*before).u32(*after);
-                    self.client_send(cid, obj, 4, w);
-                }
-            }
-            let mut w = ArgWriter::new();
-            w.u32(serial);
-            self.client_send(cid, obj, 5, w);
         }
     }
 }

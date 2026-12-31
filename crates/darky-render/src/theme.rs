@@ -746,11 +746,11 @@ mod tests {
         let p = presets();
         let cfg = Config::defaults(&p);
         let raw = cfg.to_json();
-        assert!(raw.contains("\"lineHeight\":1.2"), "{raw}");
+        assert!(raw.contains("\"lineHeight\":1.3"), "{raw}");
         assert!(raw.contains("\"opacity\":0.88"), "{raw}");
         assert!(raw.contains("\"fontSize\":11"), "{raw}");
         assert!(!raw.contains("13.0"), "{raw}");
-        assert!(!raw.contains("1.2000"), "{raw}");
+        assert!(!raw.contains("1.3000"), "{raw}");
         assert!(raw.contains("\"starshipTheme\":\"darky-blue\""), "{raw}");
         assert!(raw.contains("\"mode\":\"system\""), "{raw}");
         let bad = Config::from_json(r#"{"starshipTheme":"nope"}"#, &p);

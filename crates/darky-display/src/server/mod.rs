@@ -399,6 +399,9 @@ struct ServerState {
     modifiers: (u32, u32, u32, u32),
     pending_present_callbacks: Vec<(u64, u32)>,
     clipboard: ClipboardState,
+    /// Text already synthesized into the focused client as IME preedit when
+    /// the client has no enabled zwp_text_input_v3 object (e.g. kitty/GLFW).
+    fallback_preedit: String,
 }
 
 impl ServerState {
@@ -448,6 +451,7 @@ impl ServerState {
                 host_text: None,
                 guest_selection: None,
             },
+            fallback_preedit: String::new(),
         }
     }
 
@@ -534,6 +538,7 @@ mod commit;
 mod compositor;
 mod protocol;
 mod seat;
+mod text_input;
 mod subsurface;
 mod wake;
 mod xdg;

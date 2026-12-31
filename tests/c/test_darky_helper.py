@@ -220,6 +220,16 @@ class DarkyHelperTests(unittest.TestCase):
             argv0="darky-clipboard-get",
         )
         self.assertEqual(request, expected_command(["clipboard-get"]))
+        request = self.assertHelperSuccess(
+            ["https://accounts.example.com/oauth/authorize?client_id=cli"],
+            argv0="xdg-open",
+        )
+        self.assertEqual(
+            request,
+            expected_command(
+                ["open-url", "https://accounts.example.com/oauth/authorize?client_id=cli"]
+            ),
+        )
         # A bare "darky-" name and an unrelated name are rejected locally.
         for name in ("darky-", "notdarky"):
             executable = self.temp_dir / name

@@ -443,6 +443,9 @@ impl App {
                     return true;
                 }
                 if display_gesture {
+                    if !touch.moved && !touch.long_press && !self.ui.mobile_keyboard {
+                        self.set_soft_keyboard(true);
+                    }
                     self.display_input_touch_release(finger_id, x, y, true);
                     self.request_redraw();
                     return true;
@@ -467,6 +470,9 @@ impl App {
                     }
                     self.mouse_button_down = None;
                 } else if touch.mouse_passthrough && !touch.moved {
+                    if !self.ui.mobile_keyboard {
+                        self.set_soft_keyboard(true);
+                    }
                     if let Some((col, row)) = self.mouse_report_point(x, y, true) {
                         self.send_mouse_report(0, MouseReport::Press, col, row);
                         self.send_mouse_report(0, MouseReport::Release, col, row);

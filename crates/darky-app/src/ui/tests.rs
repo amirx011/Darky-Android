@@ -364,6 +364,117 @@
         );
     }
 
+    #[test]
+    fn prompt_gutter_is_suppressed_on_alternate_screen() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+        let tabs = [text("tab", "/tmp")];
+        let mut ui = UiState::default();
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        let mut term = Terminal::new(40, 10, 100);
+        term.feed(b"\x1b]133;A\x07prompt");
+        let layout = headless_layout(800.0, 600.0);
+        let term_rect = layout.term;
+        let panes = [PaneView {
+            tab_id: 1,
+            term: &term,
+            rect: term_rect,
+            selection: None,
+            focused: true,
+            broadcast: false,
+            flow_paused: false,
+            kind: crate::TabKind::Terminal,
+            display: None,
+        }];
+        let mut builder = FrameBuilder::new_headless(
+            &mut scene,
+            &mut measure,
+            layout,
+            Lang::Fa,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &keybar,
+            &tabs,
+            0,
+            &panes,
+            true,
+            empty_overlays(),
+        );
+        draw_prompt_gutter(
+            &mut builder,
+            &term,
+            term_rect.y,
+            term_rect,
+            10,
+            16.0,
+            8.0,
+            0,
+            term_rect,
+        );
+        assert!(
+            !builder.scene.quads.is_empty(),
+            "primary screen must draw prompt gutter pills"
+        );
+
+        let mut alt_term = Terminal::new(40, 10, 100);
+        alt_term.feed(b"\x1b]133;A\x07prompt\x1b[?1049h");
+        assert!(alt_term.is_alt_screen());
+        let alt_layout = headless_layout(800.0, 600.0);
+        let alt_term_rect = alt_layout.term;
+        let alt_panes = [PaneView {
+            tab_id: 1,
+            term: &alt_term,
+            rect: alt_term_rect,
+            selection: None,
+            focused: true,
+            broadcast: false,
+            flow_paused: false,
+            kind: crate::TabKind::Terminal,
+            display: None,
+        }];
+        let mut scene = Scene::new();
+        let mut ui = UiState::default();
+        let mut measure = MeasureCache::default();
+        let mut builder = FrameBuilder::new_headless(
+            &mut scene,
+            &mut measure,
+            alt_layout,
+            Lang::Fa,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &keybar,
+            &tabs,
+            0,
+            &alt_panes,
+            true,
+            empty_overlays(),
+        );
+        draw_prompt_gutter(
+            &mut builder,
+            &alt_term,
+            alt_term_rect.y,
+            alt_term_rect,
+            10,
+            16.0,
+            8.0,
+            0,
+            alt_term_rect,
+        );
+        assert!(
+            builder.scene.quads.is_empty(),
+            "alternate-screen apps must not get shell prompt gutter pills"
+        );
+    }
+
     fn headless_layout(width: f32, height: f32) -> Layout {
         let topbar_h = 74.0;
         Layout {
@@ -450,6 +561,78 @@
                 || start == original.len(),
             "tail must begin on a grapheme cluster boundary"
         );
+    }
+
+    #[test]
+    fn osc66_wrapped_persian_graphemes_shape_as_one_rtl_phrase() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+        let phrase = "نمودارهای تعاملی حرفه\u{200c}ای";
+        let mut term = Terminal::new(80, 24, 100);
+        term.feed(b"\x1b[?2027h\x1b[?1049h\x1b[13;7H");
+        for grapheme in phrase.graphemes(true) {
+            term.feed(format!("\x1b]66;w=1;{grapheme}\x1b\\").as_bytes());
+        }
+        let tabs = [text("tab", "/tmp")];
+        let mut ui = UiState::default();
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        let mut layout = headless_layout(800.0, 600.0);
+        layout.term = Rect::new(0.0, 74.0, 800.0, 526.0);
+        let panes = [PaneView {
+            tab_id: 1,
+            term: &term,
+            rect: layout.term,
+            selection: None,
+            focused: true,
+            broadcast: false,
+            flow_paused: false,
+            kind: crate::TabKind::Terminal,
+            display: None,
+        }];
+        let builder = FrameBuilder::new_headless(
+            &mut scene,
+            &mut measure,
+            layout,
+            Lang::Fa,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &keybar,
+            &tabs,
+            0,
+            &panes,
+            true,
+            empty_overlays(),
+        );
+        builder.build();
+        let rtl_items: Vec<_> = scene
+            .texts
+            .iter()
+            .filter(|item| {
+                item.spans.iter().any(|span| {
+                    span.text
+                        .chars()
+                        .any(|ch| ('\u{0600}'..='\u{06ff}').contains(&ch))
+                })
+            })
+            .collect();
+        assert_eq!(
+            rtl_items.len(),
+            1,
+            "per-grapheme OSC 66 must not split the phrase into isolated runs"
+        );
+        let joined: String = rtl_items[0]
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(joined, phrase);
     }
 
     #[test]
@@ -1421,7 +1604,7 @@
     }
 
     #[test]
-    fn settings_sliders_have_36dp_bands_and_render_live_terminal_preview_card() {
+    fn settings_sliders_have_36dp_bands_and_preview_lives_on_appearance() {
         let presets = crate::presets();
         let config = Config::defaults(&presets);
         let theme =
@@ -1483,9 +1666,9 @@
             }
         }
         let msg = messages(Lang::En);
-        assert!(scene_text(&scene.ui_texts, msg.terminal_preview));
-        assert!(scene_text(&scene.ui_texts, "darky@phone:~$ ls"));
-        assert!(scene_text(&scene.ui_texts, "On branch main"));
+        assert!(!scene_text(&scene.ui_texts, msg.terminal_preview));
+        assert!(!scene_text(&scene.ui_texts, "darky@phone:~$ ls"));
+        assert!(!scene_text(&scene.ui_texts, "On branch main"));
     }
 
     #[test]
@@ -1532,7 +1715,29 @@
             settings_open: true,
             ..Default::default()
         };
-        build(&mut ui);
+        let scene = build(&mut ui);
+        let msg = messages(Lang::En);
+        let preview = scene
+            .ui_texts
+            .iter()
+            .find(|item| {
+                item.spans
+                    .iter()
+                    .any(|span| span.text.contains(msg.terminal_preview))
+            })
+            .expect("terminal preview on Appearance tab");
+        let mode_btn = ui
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, HitAction::Mode(_)))
+            .expect("appearance mode selector")
+            .rect;
+        assert!(
+            preview.y < mode_btn.y,
+            "terminal preview should appear above Appearance mode: {} vs {}",
+            preview.y,
+            mode_btn.y
+        );
         let theme_btn = ui
             .hits
             .iter()

@@ -129,6 +129,151 @@ fn unparseable_client_data_drops_client() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn text_input_fallback_synthesizes_preedit_and_commits_only_new_suffix() {
+    let (mut state, dir) = test_server();
+    let _peer = focused_keyboard_client(&mut state);
+
+    state.apply_input(DisplayInput::TextPreedit {
+        text: "hel".into(),
+        cursor_begin: 3,
+        cursor_end: 3,
+    });
+    assert_eq!(
+        keyboard_presses(&mut state, 1, 20),
+        vec![35, 18, 38],
+        "preedit must be mirrored live through synthesized key taps"
+    );
+
+    state.apply_input(DisplayInput::TextCommit("hello".into()));
+    assert_eq!(
+        keyboard_presses(&mut state, 1, 20),
+        vec![38, 24],
+        "commit after preedit must only type the new suffix"
+    );
+
+    state.apply_input(DisplayInput::TextPreedit {
+        text: "abc".into(),
+        cursor_begin: 3,
+        cursor_end: 3,
+    });
+    let _ = keyboard_presses(&mut state, 1, 20);
+    state.apply_input(DisplayInput::TextPreedit {
+        text: "ab".into(),
+        cursor_begin: 2,
+        cursor_end: 2,
+    });
+    assert_eq!(
+        keyboard_presses(&mut state, 1, 20),
+        vec![14],
+        "shrinking preedit must backspace the removed suffix"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn text_input_v3_receives_preedit_and_commit_without_key_fallback() {
+    let (mut state, dir) = test_server();
+    let _peer = focused_keyboard_client(&mut state);
+    state.clients.get_mut(&1).unwrap().objects.insert(
+        30,
+        super::protocol::Object::TextInput {
+            enabled: true,
+            surface_obj: Some(11),
+        },
+    );
+
+    state.apply_input(DisplayInput::TextPreedit {
+        text: "سلام".into(),
+        cursor_begin: 4,
+        cursor_end: 4,
+    });
+    let messages = drain_messages(&mut state, 1);
+    assert!(
+        messages
+            .iter()
+            .any(|(obj, opcode, payload)| *obj == 30
+                && *opcode == 2
+                && payload
+                    .windows("سلام".len())
+                    .any(|window| window == "سلام".as_bytes())),
+        "enabled text-input-v3 must receive preedit_string"
+    );
+    assert!(messages.iter().any(|(obj, opcode, _)| *obj == 30 && *opcode == 5));
+    assert!(
+        !messages.iter().any(|(obj, opcode, _)| *obj == 20 && *opcode == 3),
+        "text-input-v3 clients must not also get synthesized keyboard keys"
+    );
+
+    state.apply_input(DisplayInput::TextCommit("سلام".into()));
+    let messages = drain_messages(&mut state, 1);
+    assert!(
+        messages
+            .iter()
+            .any(|(obj, opcode, payload)| *obj == 30
+                && *opcode == 3
+                && payload
+                    .windows("سلام".len())
+                    .any(|window| window == "سلام".as_bytes())),
+        "enabled text-input-v3 must receive commit_string"
+    );
+    assert!(messages.iter().any(|(obj, opcode, _)| *obj == 30 && *opcode == 5));
+    assert!(!messages.iter().any(|(obj, opcode, _)| *obj == 20 && *opcode == 3));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn focused_keyboard_client(state: &mut ServerState) -> UnixStream {
+    let peer = add_client(state, 1);
+    let client = state.clients.get_mut(&1).unwrap();
+    client.objects.insert(
+        20,
+        super::protocol::Object::Keyboard {
+            version: 5,
+            entered_surface: Some(1),
+        },
+    );
+    client.objects.insert(
+        11,
+        super::protocol::Object::Surface { surface_id: 1 },
+    );
+    let mut surface = super::protocol::SurfaceState::new(1, 11);
+    surface.mapped = true;
+    state.surfaces.insert(1, surface);
+    state.focused_surface = Some(1);
+    peer
+}
+
+fn drain_messages(state: &mut ServerState, cid: u64) -> Vec<(u32, u16, Vec<u8>)> {
+    let Some(client) = state.clients.get_mut(&cid) else {
+        return Vec::new();
+    };
+    client
+        .out
+        .drain(..)
+        .map(|message| {
+            let object = u32::from_le_bytes(message.data[0..4].try_into().unwrap());
+            let word = u32::from_le_bytes(message.data[4..8].try_into().unwrap());
+            let opcode = (word & 0xffff) as u16;
+            (object, opcode, message.data[8..].to_vec())
+        })
+        .collect()
+}
+
+fn keyboard_presses(state: &mut ServerState, cid: u64, keyboard_obj: u32) -> Vec<u32> {
+    drain_messages(state, cid)
+        .into_iter()
+        .filter(|(obj, opcode, _)| *obj == keyboard_obj && *opcode == 3)
+        .filter_map(|(_, _, payload)| {
+            if payload.len() < 16 {
+                return None;
+            }
+            let keycode = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+            let key_state = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+            (key_state == KEY_STATE_PRESSED).then_some(keycode)
+        })
+        .collect()
+}
+
 fn test_server() -> (ServerState, std::path::PathBuf) {
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::AtomicUsize;

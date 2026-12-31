@@ -98,6 +98,9 @@ pub(crate) const TOAST_DURATION: Duration = Duration::from_millis(1800);
 /// Maximum time synchronized output can defer presentation before the UI
 /// forces a frame anyway.
 pub(crate) const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(150);
+/// Quiet period before resizing the embedded Wayland output after layout
+/// changes so IME/window animations do not reconfigure clients every frame.
+pub(crate) const DISPLAY_RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);
 /// Minimum quiet period before resizing the PTY while the keyboard animates.
 #[cfg(target_os = "android")]
 pub(crate) const RESIZE_DEBOUNCE: Duration = Duration::from_millis(80);

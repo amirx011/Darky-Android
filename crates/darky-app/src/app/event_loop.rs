@@ -596,7 +596,11 @@ impl ApplicationHandler for App {
         }
         let now = Instant::now();
         self.flush_pending_resizes(now);
+        self.flush_pending_display_output(now);
         let mut wake = now + Duration::from_secs(2);
+        if let Some((deadline, ..)) = self.pending_display_output {
+            wake = wake.min(deadline);
+        }
         let mut animation_changed = false;
         for tab in &mut self.tabs {
             if let Some((deadline, ..)) = tab.pending_resize {

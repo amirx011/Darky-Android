@@ -119,6 +119,8 @@ pub(crate) struct App {
     pub(crate) group_focus: BTreeMap<usize, usize>,
     pub(crate) split_drag: Option<SplitDrag>,
     pub(crate) last_panes: Vec<(usize, Rect)>,
+    /// Debounced local-display output size: `(deadline, width, height)`.
+    pub(crate) pending_display_output: Option<(Instant, u32, u32)>,
     pub(crate) last_handles: Vec<SplitHandleUi>,
     pub(crate) last_term_area: Rect,
     pub(crate) last_pad: f32,
@@ -335,6 +337,7 @@ impl App {
             group_focus: BTreeMap::new(),
             split_drag: None,
             last_panes: Vec::new(),
+            pending_display_output: None,
             last_handles: Vec::new(),
             last_term_area: Rect::new(0.0, 0.0, 1.0, 1.0),
             last_pad: 0.0,

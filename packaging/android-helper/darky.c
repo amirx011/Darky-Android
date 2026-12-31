@@ -463,6 +463,11 @@ int main(int argc, char **argv) {
         }
         command = argv[1];
         first_arg = 2;
+    } else if (strcmp(program, "xdg-open") == 0) {
+        // Many CLI OAuth/login flows invoke xdg-open directly instead of
+        // honoring $BROWSER. Route it through the same URL allowlist.
+        command = "open-url";
+        first_arg = 1;
     } else if (strncmp(program, "darky-", 6) == 0 && program[6] != '\0') {
         command = program + 6;
         first_arg = 1;
