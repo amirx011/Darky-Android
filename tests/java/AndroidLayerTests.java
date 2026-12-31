@@ -54,6 +54,7 @@ public final class AndroidLayerTests {
         run("share import size cap", AndroidLayerTests::testShareImportSizeCap);
         run("share import free-space cap", AndroidLayerTests::testShareImportFreeSpaceCap);
         run("share import IO errors", AndroidLayerTests::testShareImportIoError);
+        run("audio bridge FIFO path and partial writes", AndroidLayerTests::testAudioBridge);
 
         System.out.println();
         System.out.println("Java tests: " + passed + " passed, " + failures.size() + " failed");
@@ -85,6 +86,47 @@ public final class AndroidLayerTests {
         if (!condition) {
             throw new AssertionError(message);
         }
+    }
+
+    private static void testAudioBridge() throws Exception {
+        File files = new File("/data/user/0/dev.darky.darky/files");
+        check(DarkyAudioBridge.fifoPath(files).equals(
+                        new File(files, "apps/audio.fifo")),
+                "audio FIFO must live in the guest-bound apps directory");
+        check(DarkyAudioBridge.SAMPLE_RATE == 48000, "ALSA bridge rate must be 48 kHz");
+        check(DarkyAudioBridge.CHANNELS == 2, "ALSA bridge must be stereo");
+        check(DarkyAudioBridge.BYTES_PER_FRAME == 4, "S16_LE stereo frame is 4 bytes");
+        check(DarkyAudioBridge.pacingDelayMs(19200) == 100,
+                "100 ms of 48 kHz stereo S16_LE should pace for 100 ms");
+        check(DarkyAudioBridge.pacingDelayMs(0) == 0, "zero bytes must not sleep");
+        check(DarkyAudioBridge.pacingDelayMs(1) == 1, "nonzero bytes always pace >= 1 ms");
+
+        final byte[] source = "abcdefghij".getBytes(StandardCharsets.US_ASCII);
+        final ByteArrayOutputStream written = new ByteArrayOutputStream();
+        DarkyAudioBridge.Sink partialSink = new DarkyAudioBridge.Sink() {
+            private int calls;
+
+            @Override
+            public int write(byte[] data, int offset, int length) {
+                calls++;
+                int amount = Math.min(3, length);
+                written.write(data, offset, amount);
+                return amount;
+            }
+        };
+        check(DarkyAudioBridge.writeFully(partialSink, source, source.length),
+                "partial writes must be retried until all bytes are sent");
+        check(java.util.Arrays.equals(written.toByteArray(), source),
+                "every PCM byte must be written exactly once");
+
+        DarkyAudioBridge.Sink brokenSink = new DarkyAudioBridge.Sink() {
+            @Override
+            public int write(byte[] data, int offset, int length) {
+                return -3;
+            }
+        };
+        check(!DarkyAudioBridge.writeFully(brokenSink, source, source.length),
+                "negative AudioTrack write must abort the stream");
     }
 
     private static String sanitize(String input) throws Exception {

@@ -44,6 +44,74 @@
     }
 
     #[test]
+    fn viewporter_resolves_crop_scale_and_buffer_scale_geometry() {
+        use super::viewporter::resolve_viewport;
+        let fixed = |v: f64| (v * 256.0) as i32;
+
+        // Destination scales the whole buffer to an explicit surface size.
+        let geom = resolve_viewport(100, 50, 1, None, Some((20, 10)));
+        assert_eq!((geom.width, geom.height), (20, 10));
+        assert_eq!((geom.src_x, geom.src_y), (0, 0));
+        assert_eq!((geom.src_w, geom.src_h), (100 * 256, 50 * 256));
+
+        // Source rectangle crops without destination scaling.
+        let source = super::protocol::ViewportSource {
+            x: fixed(10.0),
+            y: fixed(2.0),
+            width: fixed(50.0),
+            height: fixed(25.0),
+        };
+        let geom = resolve_viewport(100, 100, 1, Some(source), None);
+        assert_eq!((geom.width, geom.height), (50, 25));
+        assert_eq!((geom.src_x, geom.src_y), (fixed(10.0) as i64, fixed(2.0) as i64));
+        assert_eq!(
+            (geom.src_w, geom.src_h),
+            (fixed(50.0) as i64, fixed(25.0) as i64)
+        );
+
+        // Buffer scale 2 halves the surface-local size.
+        let geom = resolve_viewport(100, 50, 2, None, None);
+        assert_eq!((geom.width, geom.height), (50, 25));
+
+        // Source coordinates are surface-local, so buffer scale converts them
+        // back to buffer pixels for sampling.
+        let scaled_source = super::protocol::ViewportSource {
+            x: fixed(10.0),
+            y: fixed(2.0),
+            width: fixed(30.0),
+            height: fixed(20.0),
+        };
+        let geom = resolve_viewport(100, 100, 2, Some(scaled_source), Some((30, 40)));
+        assert_eq!((geom.width, geom.height), (30, 40));
+        assert_eq!(
+            (geom.src_x, geom.src_w),
+            (fixed(10.0) as i64 * 2, fixed(30.0) as i64 * 2)
+        );
+
+        // Out-of-bounds source is clamped instead of killing the client.
+        let outside = super::protocol::ViewportSource {
+            x: fixed(90.0),
+            y: fixed(90.0),
+            width: fixed(50.0),
+            height: fixed(50.0),
+        };
+        let geom = resolve_viewport(100, 100, 1, Some(outside), Some((10, 10)));
+        assert_eq!((geom.width, geom.height), (10, 10));
+        assert_eq!(geom.src_w, fixed(10.0) as i64);
+        assert_eq!(geom.src_h, fixed(10.0) as i64);
+
+        // Fractional source without destination rounds to a valid size.
+        let frac = super::protocol::ViewportSource {
+            x: 0,
+            y: 0,
+            width: fixed(10.5),
+            height: fixed(4.25),
+        };
+        let geom = resolve_viewport(100, 100, 1, Some(frac), None);
+        assert_eq!((geom.width, geom.height), (11, 4));
+    }
+
+    #[test]
     fn clipboard_requires_foreground_and_on_policy() {
         let mut clip = ClipboardState::default();
         assert!(!clip.host_export_allowed());

@@ -138,6 +138,9 @@ pub(crate) fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
         fs::Permissions::from_mode(0o700),
     );
     let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
+    if let Err(err) = crate::audio_conf::ensure_audio_fifo(&host_apps) {
+        log::warn!("could not prepare Android audio FIFO: {err}");
+    }
 
     // A user-confirmed "Reset Linux rootfs" removes the guest at the next
     // launch, where extraction starts from the packaged rootfs again. Do not

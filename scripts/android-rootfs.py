@@ -145,6 +145,10 @@ POLICY_RC_D = """#!/bin/sh
 exit 101
 """
 
+ASOUND_CONF = (ROOT / "packaging" / "android-audio" / "asound.conf").read_text(
+    encoding="utf-8"
+)
+
 DPKG_HOOK_SH = (ROOT / "packaging" / "hooks" / "darky-dpkg-hook.sh").read_text(encoding="utf-8")
 OSC7_SH = r"""# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
 __darky_osc7_encode() {
@@ -1201,6 +1205,7 @@ def apply_rootfs_config(rootfs: pathlib.Path, abi: str, debian_arch: str) -> Non
     )
     write_file(rootfs / "etc/hostname", "darky\n")
     write_file(rootfs / "etc/hosts", "127.0.0.1 localhost\n::1 localhost\n")
+    write_file(rootfs / "etc/asound.conf", ASOUND_CONF)
     ensure_root_entry(
         rootfs / "etc/passwd",
         "root:",

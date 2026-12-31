@@ -12,12 +12,14 @@ is no Gradle project and no Kotlin:
   `darky-term` (terminal engine), `darky-render` (GPU renderer),
   `darky-display` (in-process Wayland compositor) and `darky-rdp` (IronRDP
   client).
-- `packaging/android/src/dev/darky/darky/` contains fifteen Java classes
+- `packaging/android/src/dev/darky/darky/` contains seventeen Java classes
   compiled directly with `javac -source 8 -target 8` and dexed with `d8`:
   `DarkyActivity` (the thin `NativeActivity` host and JNI entry points,
-  delegating lifecycle, clipboard, share/pick, system/UI/session and IME work
-  to package-private helpers; it retains the nested `DarkyInputConnection`
-  compatibility wrapper), `DarkyClipboardBridge`
+  delegating lifecycle, clipboard, share/pick, system/UI/session/audio and IME
+  work to package-private helpers; it retains the nested `DarkyInputConnection`
+  compatibility wrapper), `DarkyAudioBridge` (reads the guest ALSA FIFO and
+  streams 48 kHz stereo PCM through `AudioTrack`),
+  `DarkyClipboardBridge`
   (clipboard listener, cache and PNG writes), `DarkyShareBridge` (inbound
   `ACTION_SEND`, file picking and outbound sharing), `DarkySystemBridge`
   (boot prefs, session service/wake lock, battery/network/media status and
@@ -707,7 +709,7 @@ have the Debian runtime), builds each target with Cargo, checks every ELF's
 `PT_LOAD` alignment is at least `0x4000` (16 KB, including
 `libdarky_app.so`, `libdarky_proot.so`, `libdarky_proot_loader.so` and
 `libtalloc.so`), stages guest assets with `scripts/android-rootfs.py`
-(`--offline` uses only verified cached artifacts), compiles the fifteen Java
+(`--offline` uses only verified cached artifacts), compiles the seventeen Java
 classes with `javac -source 8 -target 8` and `d8`, links resources with
 `aapt2` for `minSdk 26`/`targetSdk 36`, and writes the APK with native
 libraries and guest assets stored uncompressed before `zipalign -P 16 4` and

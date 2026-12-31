@@ -506,6 +506,7 @@ impl ServerState {
         for (cid, obj, version) in outputs {
             self.send_output_state(cid, obj, version);
         }
+        self.update_fractional_scales();
         let surfaces: Vec<u32> = self
             .surfaces
             .iter()
