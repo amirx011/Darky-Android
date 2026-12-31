@@ -199,7 +199,7 @@ Host `darky` binary (not guest helper): `darky ssh` / `darky sftp`
   `rz -R` restricted mode; Kitty/Sixel/URI size caps; strict URL allowlists.
   The embedded display compositor binds its guest socket under a `0700`
   runtime directory with mode `0600`, writes a `0600` Xauthority cookie, caps
-  `wl_shm` pools at 128 MiB and follows the OSC 52 clipboard policy.
+  `wl_shm` pools at 512 MiB and follows the OSC 52 clipboard policy.
   `darky clipboard-get` and other sensitive helper commands require the app
   in the foreground and the relevant policy; notification/toast/vibration are
   rate-limited.

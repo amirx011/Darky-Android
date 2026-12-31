@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -147,28 +148,17 @@ static int connect_helper(const char *path) {
     return fd;
 }
 
-static int read_response(int fd, struct buffer *response) {
-    char chunk[8192];
-    for (;;) {
-        ssize_t count = read(fd, chunk, sizeof(chunk));
-        if (count < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
+static void buffer_discard(struct buffer *buffer, size_t count) {
+    if (count >= buffer->len) {
+        buffer->len = 0;
+        if (buffer->data) {
+            buffer->data[0] = '\0';
         }
-        if (count == 0) {
-            return 0;
-        }
-        if ((size_t)count > MAX_RESPONSE_BYTES - response->len) {
-            errno = EFBIG;
-            return -1;
-        }
-        if (buffer_append(response, chunk, (size_t)count) != 0) {
-            errno = ENOMEM;
-            return -1;
-        }
+        return;
     }
+    memmove(buffer->data, buffer->data + count, buffer->len - count);
+    buffer->len -= count;
+    buffer->data[buffer->len] = '\0';
 }
 
 static uint32_t read_be32(const char *data) {
@@ -234,6 +224,231 @@ static int parse_response(const struct buffer *response, int *exit_code,
     return 0;
 }
 
+static int progress_visible = 0;
+
+static void clear_progress_line(void) {
+    if (!progress_visible) {
+        return;
+    }
+    static const char clear[] = "\r\033[2K";
+    (void)write_all(STDERR_FILENO, clear, sizeof(clear) - 1);
+    progress_visible = 0;
+}
+
+static void render_progress_line(uint32_t permille, const char *raw_label) {
+    if (!isatty(STDERR_FILENO)) {
+        return;
+    }
+    uint32_t percent = (permille + 5u) / 10u;
+    if (percent > 100u) {
+        percent = 100u;
+    }
+    char label[257];
+    size_t label_len = 0;
+    for (const unsigned char *cursor = (const unsigned char *)raw_label;
+         *cursor && label_len < sizeof(label) - 1; cursor++) {
+        unsigned char value = *cursor;
+        label[label_len++] = (value >= 32 && value < 127) ? (char)value : ' ';
+    }
+    label[label_len] = '\0';
+
+    int columns = 0;
+    struct winsize size;
+    if (ioctl(STDERR_FILENO, TIOCGWINSZ, &size) == 0) {
+        columns = size.ws_col;
+    }
+    if (columns <= 0) {
+        columns = 80;
+    }
+    if (columns > 400) {
+        columns = 400;
+    }
+    /* Stay one cell short of the right edge so terminals never auto-wrap the
+     * progress line; otherwise the next carriage return lands on the wrapped
+     * row and leaves stale progress lines behind. */
+    int line_budget = columns - 1;
+    if (line_budget < 16) {
+        line_budget = 16;
+    }
+    char percent_text[8];
+    int percent_len = snprintf(percent_text, sizeof(percent_text), "%u%%",
+                               (unsigned)percent);
+    if (percent_len < 0) {
+        percent_len = 0;
+    }
+    int overhead = 4 + percent_len; /* [] + two spaces + percent text */
+    int min_bar = 8;
+    int max_bar = 24;
+    int max_label = line_budget - overhead - min_bar;
+    if (max_label < 0) {
+        max_label = 0;
+    }
+    if (label_len > (size_t)max_label) {
+        label_len = (size_t)max_label;
+        label[label_len] = '\0';
+    }
+    int bar_width = line_budget - overhead - (int)label_len;
+    if (bar_width > max_bar) {
+        bar_width = max_bar;
+    }
+    if (bar_width < min_bar) {
+        bar_width = min_bar;
+    }
+    int filled = (int)(((uint64_t)permille * (uint64_t)bar_width + 500u) / 1000u);
+    if (filled > bar_width) {
+        filled = bar_width;
+    }
+    if (filled < 0) {
+        filled = 0;
+    }
+
+    char line[512];
+    size_t used = 0;
+    static const char prefix[] = "\r\033[2K[";
+    memcpy(line + used, prefix, sizeof(prefix) - 1);
+    used += sizeof(prefix) - 1;
+    for (int index = 0; index < bar_width; index++) {
+        line[used++] = index < filled ? '#' : '-';
+    }
+    line[used++] = ']';
+    line[used++] = ' ';
+    memcpy(line + used, percent_text, (size_t)percent_len);
+    used += (size_t)percent_len;
+    line[used++] = ' ';
+    memcpy(line + used, label, label_len);
+    used += label_len;
+    (void)write_all(STDERR_FILENO, line, used);
+    progress_visible = 1;
+}
+
+/*
+ * Streamed responses consist of zero or more DKYP progress frames followed by
+ * one final DKY1 response frame. Legacy "code\0stdout\0stderr" responses are
+ * still accepted when no framed progress was sent. Returns 0 on success, 1 on
+ * I/O failure (errno set) and 2 on a malformed response.
+ */
+static int read_streamed_response(int fd, int *exit_code,
+                                  struct buffer *stdout_buf,
+                                  struct buffer *stderr_buf) {
+    struct buffer raw = {0};
+    int final_received = 0;
+    int parse_failed = 0;
+    while (!final_received && !parse_failed) {
+        for (;;) {
+            if (raw.len < 4) {
+                break;
+            }
+            if (memcmp(raw.data, "DKYP", 4) == 0) {
+                if (raw.len < 12) {
+                    break;
+                }
+                uint32_t permille = read_be32(raw.data + 4);
+                uint32_t label_len = read_be32(raw.data + 8);
+                if (permille > 1000u || label_len > 1024u) {
+                    parse_failed = 1;
+                    break;
+                }
+                if (raw.len < 12 + (size_t)label_len) {
+                    break;
+                }
+                char label[1025];
+                memcpy(label, raw.data + 12, label_len);
+                label[label_len] = '\0';
+                render_progress_line(permille, label);
+                buffer_discard(&raw, 12 + (size_t)label_len);
+                continue;
+            }
+            if (memcmp(raw.data, "DKY1", 4) == 0) {
+                if (raw.len < 16) {
+                    break;
+                }
+                uint32_t code = read_be32(raw.data + 4);
+                uint32_t out_len = read_be32(raw.data + 8);
+                uint32_t err_len = read_be32(raw.data + 12);
+                uint64_t total = (uint64_t)out_len + (uint64_t)err_len;
+                if (code > 255u || total > MAX_RESPONSE_BYTES ||
+                    total > SIZE_MAX - 16) {
+                    parse_failed = 1;
+                    break;
+                }
+                if (raw.len < 16 + (size_t)total) {
+                    break;
+                }
+                clear_progress_line();
+                if (buffer_append(stdout_buf, raw.data + 16, (size_t)out_len) != 0 ||
+                    buffer_append(stderr_buf, raw.data + 16 + (size_t)out_len,
+                                  (size_t)err_len) != 0) {
+                    buffer_free(&raw);
+                    errno = ENOMEM;
+                    return 1;
+                }
+                *exit_code = (int)code;
+                final_received = 1;
+                break;
+            }
+            /* Legacy response: wait for EOF and parse the whole payload. */
+            break;
+        }
+        if (final_received || parse_failed) {
+            break;
+        }
+        char chunk[8192];
+        ssize_t count = read(fd, chunk, sizeof(chunk));
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            buffer_free(&raw);
+            clear_progress_line();
+            return 1;
+        }
+        if (count == 0) {
+            if (raw.len > 0) {
+                int legacy_code = 0;
+                const char *out_data = NULL;
+                const char *err_data = NULL;
+                size_t out_len = 0;
+                size_t err_len = 0;
+                if (parse_response(&raw, &legacy_code, &out_data, &out_len,
+                                   &err_data, &err_len) == 0) {
+                    clear_progress_line();
+                    if (buffer_append(stdout_buf, out_data, out_len) != 0 ||
+                        buffer_append(stderr_buf, err_data, err_len) != 0) {
+                        buffer_free(&raw);
+                        errno = ENOMEM;
+                        return 1;
+                    }
+                    *exit_code = legacy_code;
+                    final_received = 1;
+                } else {
+                    parse_failed = 1;
+                }
+            } else {
+                parse_failed = 1;
+            }
+            break;
+        }
+        if ((size_t)count > MAX_RESPONSE_BYTES - raw.len) {
+            errno = EFBIG;
+            buffer_free(&raw);
+            clear_progress_line();
+            return 1;
+        }
+        if (buffer_append(&raw, chunk, (size_t)count) != 0) {
+            errno = ENOMEM;
+            buffer_free(&raw);
+            clear_progress_line();
+            return 1;
+        }
+    }
+    buffer_free(&raw);
+    if (parse_failed || !final_received) {
+        clear_progress_line();
+        return 2;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *program = argc > 0 && argv[0] && argv[0][0] ? base_name(argv[0])
                                                             : "darky";
@@ -266,6 +481,14 @@ int main(int argc, char **argv) {
     for (int index = first_arg; index < argc; index++) {
         if (buffer_append(&request, " ", 1) != 0 ||
             buffer_append_quoted(&request, argv[index]) != 0) {
+            fputs("Darky helper: out of memory\n", stderr);
+            buffer_free(&request);
+            return 1;
+        }
+    }
+    if (strcmp(command, "install-pack") == 0 && argc - first_arg == 1) {
+        static const char progress_flag[] = " \"--progress\"";
+        if (buffer_append(&request, progress_flag, sizeof(progress_flag) - 1) != 0) {
             fputs("Darky helper: out of memory\n", stderr);
             buffer_free(&request);
             return 1;
@@ -314,46 +537,40 @@ int main(int argc, char **argv) {
     }
     buffer_free(&request);
 
-    struct buffer response = {0};
-    if (read_response(fd, &response) != 0) {
+    struct buffer stdout_buf = {0};
+    struct buffer stderr_buf = {0};
+    int exit_code = 0;
+    int response_result =
+        read_streamed_response(fd, &exit_code, &stdout_buf, &stderr_buf);
+    close(fd);
+    if (response_result == 1) {
         fprintf(stderr, "Darky helper: cannot read response: %s\n",
                 strerror(errno));
-        close(fd);
-        buffer_free(&response);
+        buffer_free(&stdout_buf);
+        buffer_free(&stderr_buf);
         return 1;
     }
-    close(fd);
-    if (response.data == NULL) {
-        response.data = calloc(1, 1);
-        if (!response.data) {
-            fputs("Darky helper: out of memory\n", stderr);
-            return 1;
-        }
-    }
-
-    int exit_code = 0;
-    const char *stdout_data = NULL;
-    const char *stderr_data = NULL;
-    size_t stdout_len = 0;
-    size_t stderr_len = 0;
-    if (parse_response(&response, &exit_code, &stdout_data, &stdout_len,
-                       &stderr_data, &stderr_len) != 0) {
+    if (response_result != 0) {
         fputs("Darky helper: malformed or invalid response from app\n", stderr);
-        buffer_free(&response);
+        buffer_free(&stdout_buf);
+        buffer_free(&stderr_buf);
         return 1;
     }
-    if (stdout_len > 0 &&
-        write_all(STDOUT_FILENO, stdout_data, stdout_len) != 0) {
+    if (stdout_buf.len > 0 &&
+        write_all(STDOUT_FILENO, stdout_buf.data, stdout_buf.len) != 0) {
         fprintf(stderr, "Darky helper: cannot write stdout: %s\n",
                 strerror(errno));
-        buffer_free(&response);
+        buffer_free(&stdout_buf);
+        buffer_free(&stderr_buf);
         return 1;
     }
-    if (stderr_len > 0 &&
-        write_all(STDERR_FILENO, stderr_data, stderr_len) != 0) {
-        buffer_free(&response);
+    if (stderr_buf.len > 0 &&
+        write_all(STDERR_FILENO, stderr_buf.data, stderr_buf.len) != 0) {
+        buffer_free(&stdout_buf);
+        buffer_free(&stderr_buf);
         return 1;
     }
-    buffer_free(&response);
+    buffer_free(&stdout_buf);
+    buffer_free(&stderr_buf);
     return exit_code;
 }

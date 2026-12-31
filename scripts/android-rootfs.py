@@ -59,8 +59,8 @@ BASE_IMAGE = (
     "sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747"
 )
 ROOTFS_FORMAT_REVISION = 5
-RUNTIME_REVISION = 15
-HELPER_REVISION = 3
+RUNTIME_REVISION = 17
+HELPER_REVISION = 4
 # The host-side proot used to prepare a freshly exported Debian base is built
 # from the same pinned sources as the Android runtime. Ubuntu 24.04's proot
 # 5.1.0 does not translate faccessat2(2), which dpkg and newer glibc call on

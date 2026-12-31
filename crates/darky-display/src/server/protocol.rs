@@ -9,6 +9,15 @@ pub(super) struct BufferRef {
 }
 
 #[derive(Clone)]
+pub(super) struct CommittedImage {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) stride: usize,
+    pub(super) format: u32,
+    pub(super) pixels: Vec<u8>,
+}
+
+#[derive(Clone)]
 pub(super) struct PendingSurface {
     /// `None` = no attach this commit, `Some(None)` = detach, `Some(Some)` =
     /// attach buffer.
@@ -66,11 +75,18 @@ pub(super) struct SurfaceState {
     pub(super) object_id: u32,
     pub(super) pending: PendingSurface,
     pub(super) pending_callbacks: Vec<(u64, u32)>,
-    pub(super) committed_buffer: Option<BufferRef>,
+    pub(super) committed_image: Option<CommittedImage>,
     pub(super) committed_scale: i32,
     pub(super) opaque_region: Option<Vec<IRect>>,
     pub(super) role: SurfaceRole,
     pub(super) mapped: bool,
+    pub(super) subsurface_sync: bool,
+    pub(super) subsurface_pos: (i32, i32),
+    pub(super) subsurface_pending_pos: Option<(i32, i32)>,
+    pub(super) subsurface_cached: Option<PendingSurface>,
+    pub(super) subsurface_cached_callbacks: Vec<(u64, u32)>,
+    pub(super) subsurface_order: Vec<u32>,
+    pub(super) subsurface_pending_order: Option<Vec<u32>>,
 }
 
 impl SurfaceState {
@@ -80,11 +96,18 @@ impl SurfaceState {
             object_id,
             pending: PendingSurface::default(),
             pending_callbacks: Vec::new(),
-            committed_buffer: None,
+            committed_image: None,
             committed_scale: 1,
             opaque_region: None,
             role: SurfaceRole::None,
             mapped: false,
+            subsurface_sync: true,
+            subsurface_pos: (0, 0),
+            subsurface_pending_pos: None,
+            subsurface_cached: None,
+            subsurface_cached_callbacks: Vec::new(),
+            subsurface_order: vec![0],
+            subsurface_pending_order: None,
         }
     }
 }
@@ -110,7 +133,9 @@ pub(super) enum Object {
     Surface {
         surface_id: u32,
     },
-    Subsurface,
+    Subsurface {
+        surface_id: u32,
+    },
     Output {
         version: u32,
     },
@@ -347,28 +372,7 @@ impl ServerState {
             Object::Subcompositor => match opcode {
                 0 => return Ok(false),
                 1 => {
-                    let id = r.new_id()?;
-                    let surface_obj = r.object()?;
-                    let parent_obj = r.object()?;
-                    r.expect_end()?;
-                    self.ensure_new_id(cid, id, obj_id)?;
-                    let surface_id = self.surface_id_for_object(cid, surface_obj)?;
-                    let parent_id = self.surface_id_for_object(cid, parent_obj)?;
-                    {
-                        let surface = self
-                            .surfaces
-                            .get_mut(&surface_id)
-                            .ok_or_else(|| "unknown surface".to_string())?;
-                        if surface.role != SurfaceRole::None {
-                            return Err("surface already has a role".to_string());
-                        }
-                        surface.role = SurfaceRole::Subsurface {
-                            parent_surface_id: parent_id,
-                            subsurface_obj: id,
-                        };
-                    }
-                    let _ = surface_id;
-                    self.put_object(cid, id, Object::Subsurface)?;
+                    self.create_subsurface(cid, obj_id, &mut r)?;
                 }
                 _ => return Err(format!("invalid wl_subcompositor method {opcode}")),
             },
@@ -574,13 +578,10 @@ impl ServerState {
                     _ => return Err(format!("invalid wl_surface method {opcode}")),
                 }
             }
-            Object::Subsurface => match opcode {
-                0 => return Ok(false),
-                1 => {
-                    let _ = r.nullable_object()?;
-                }
-                _ => return Err(format!("invalid wl_subsurface method {opcode}")),
-            },
+            Object::Subsurface { surface_id } => {
+                let surface_id = *surface_id;
+                return self.dispatch_subsurface_request(cid, surface_id, opcode, &mut r);
+            }
             Object::Output { version } => match opcode {
                 0 if *version >= 3 => return Ok(false),
                 _ => return Err(format!("invalid wl_output method {opcode}")),

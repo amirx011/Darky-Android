@@ -6,6 +6,10 @@ use std::path::Path;
 
 pub const HELPER_MAGIC: &[u8; 4] = b"DKY1";
 pub const HELPER_MAX_FRAME: usize = 1024 * 1024;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub const HELPER_PROGRESS_MAGIC: &[u8; 4] = b"DKYP";
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub const HELPER_PROGRESS_MAX_LABEL: usize = 256;
 
 /// Encode a helper request frame: `DKY1` + big-endian payload length + UTF-8
 /// command. Mirrors `write_request` in `packaging/android-helper/darky.c`.
@@ -53,6 +57,27 @@ pub fn encode_response(code: i32, stdout: &str, stderr: &str) -> Vec<u8> {
     out.extend_from_slice(&(stderr.len() as u32).to_be_bytes());
     out.extend_from_slice(stdout.as_bytes());
     out.extend_from_slice(stderr.as_bytes());
+    out
+}
+
+/// Encode a streamed progress frame sent before a command's final response:
+/// `DKYP` + big-endian permille (0..=1000) + big-endian label length + label.
+/// Mirrors the streaming parser in `packaging/android-helper/darky.c`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn encode_progress(permille: u32, label: &str) -> Vec<u8> {
+    let mut bytes = label.as_bytes();
+    if bytes.len() > HELPER_PROGRESS_MAX_LABEL {
+        let mut end = HELPER_PROGRESS_MAX_LABEL;
+        while end > 0 && !label.is_char_boundary(end) {
+            end -= 1;
+        }
+        bytes = &bytes[..end];
+    }
+    let mut out = Vec::with_capacity(12 + bytes.len());
+    out.extend_from_slice(HELPER_PROGRESS_MAGIC);
+    out.extend_from_slice(&permille.min(1000).to_be_bytes());
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
     out
 }
 

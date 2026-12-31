@@ -383,6 +383,7 @@ struct ServerState {
     next_client_id: u64,
     next_surface_id: u32,
     surfaces: HashMap<u32, SurfaceState>,
+    surface_stack: Vec<u32>,
     width: u32,
     height: u32,
     scale: i32,
@@ -426,6 +427,7 @@ impl ServerState {
             next_client_id: 1,
             next_surface_id: 1,
             surfaces: HashMap::new(),
+            surface_stack: Vec::new(),
             width,
             height,
             scale: config.scale.max(1),
@@ -528,8 +530,11 @@ fn log_error(message: &str) {
 }
 
 mod client;
+mod commit;
+mod compositor;
 mod protocol;
 mod seat;
+mod subsurface;
 mod wake;
 mod xdg;
 

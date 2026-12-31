@@ -24,7 +24,7 @@ impl<'a> FrameBuilder<'a> {
         self.quad(ox, tool_y, w, tool_h, col(c.bg, self.layout.bg_alpha));
         self.quad(ox, top + h - 1.0 * s, w, 1.0 * s, c.control_border);
 
-        let margin = 10.0 * s;
+        let margin = if mobile { 4.0 * s } else { 10.0 * s };
 
         // ── Title bar: icon mark + window controls ──────
         if !mobile {
@@ -179,27 +179,41 @@ impl<'a> FrameBuilder<'a> {
             icon_btn
         };
         let icon_gap = if mobile { 0.0 } else { 4.0 * s };
+        // Keep the touch target in bounds while optically centring all four
+        // glyphs on the toolbar/tab midline. Mobile uses a slightly smaller
+        // visual pill inside the 44dp hit slot so the row feels compact.
         let btn_y = (tool_y + (tool_h - hit_btn) * 0.5).max(tool_y);
+        let icon_cy = tool_y + tool_h * 0.5;
+        let visual_btn = if mobile { 40.0 * s } else { hit_btn };
+        let visual_rect = |rect: Rect| {
+            Rect::new(
+                rect.center_x() - visual_btn * 0.5,
+                icon_cy - visual_btn * 0.5,
+                visual_btn,
+                visual_btn,
+            )
+        };
 
         // Settings toggle.
         let settings_x = ox + if rtl { margin } else { w - margin - hit_btn };
         let settings_rect = Rect::new(settings_x, btn_y, hit_btn, hit_btn);
         let settings_hover = self.hovered(&settings_rect);
+        let settings_bg = visual_rect(settings_rect);
         if self.ui.settings_open {
             self.rounded(
-                settings_rect.x,
-                settings_rect.y,
-                settings_rect.w,
-                settings_rect.h,
+                settings_bg.x,
+                settings_bg.y,
+                settings_bg.w,
+                settings_bg.h,
                 8.0 * s,
                 self.colors.accent_bg,
             );
         } else if settings_hover {
             self.rounded(
-                settings_rect.x,
-                settings_rect.y,
-                settings_rect.w,
-                settings_rect.h,
+                settings_bg.x,
+                settings_bg.y,
+                settings_bg.w,
+                settings_bg.h,
                 8.0 * s,
                 self.colors.control_bg_hover,
             );
@@ -213,26 +227,26 @@ impl<'a> FrameBuilder<'a> {
         };
         // Sliders icon: three lines with knobs.
         let cx = settings_rect.center_x();
-        let cy = settings_rect.center_y();
-        let line_w = 13.0 * s;
-        let knobs = [-3.0f32, 2.0, -1.0];
+        let cy = icon_cy;
+        let line_w = 12.0 * s;
+        let knobs = [-2.8f32, 1.8, -1.0];
         for (i, k) in knobs.iter().enumerate() {
-            let ly = cy - 4.5 * s + i as f32 * 4.5 * s;
+            let ly = cy - 4.2 * s + i as f32 * 4.2 * s;
             self.rounded(
                 cx - line_w * 0.5,
-                ly - 0.75 * s,
+                ly - 0.7 * s,
                 line_w,
-                1.5 * s,
-                0.75 * s,
+                1.4 * s,
+                0.7 * s,
                 icon_color,
             );
             let kx = cx + *k * s;
             self.rounded(
-                kx - 2.0 * s,
-                ly - 2.0 * s,
-                4.0 * s,
-                4.0 * s,
-                2.0 * s,
+                kx - 1.8 * s,
+                ly - 1.8 * s,
+                3.6 * s,
+                3.6 * s,
+                1.8 * s,
                 icon_color,
             );
         }
@@ -251,11 +265,12 @@ impl<'a> FrameBuilder<'a> {
         let new_rect = Rect::new(new_x, btn_y, hit_btn, hit_btn);
         let new_hover = self.hovered(&new_rect);
         if new_hover {
+            let bg = visual_rect(new_rect);
             self.rounded(
-                new_rect.x,
-                new_rect.y,
-                new_rect.w,
-                new_rect.h,
+                bg.x,
+                bg.y,
+                bg.w,
+                bg.h,
                 8.0 * s,
                 self.colors.control_bg_hover,
             );
@@ -266,21 +281,21 @@ impl<'a> FrameBuilder<'a> {
             self.colors.muted
         };
         let pcx = new_rect.center_x();
-        let pcy = new_rect.center_y();
+        let pcy = icon_cy;
         self.rounded(
-            pcx - 6.0 * s,
-            pcy - 0.9 * s,
-            12.0 * s,
-            1.8 * s,
-            0.9 * s,
+            pcx - 5.5 * s,
+            pcy - 0.85 * s,
+            11.0 * s,
+            1.7 * s,
+            0.85 * s,
             plus_color,
         );
         self.rounded(
-            pcx - 0.9 * s,
-            pcy - 6.0 * s,
-            1.8 * s,
-            12.0 * s,
-            0.9 * s,
+            pcx - 0.85 * s,
+            pcy - 5.5 * s,
+            1.7 * s,
+            11.0 * s,
+            0.85 * s,
             plus_color,
         );
         if new_hover {
@@ -301,21 +316,22 @@ impl<'a> FrameBuilder<'a> {
             };
             let search_rect = Rect::new(search_x, btn_y, hit_btn, hit_btn);
             let search_hover = self.hovered(&search_rect);
+            let search_bg = visual_rect(search_rect);
             if self.overlays.search.is_some() {
                 self.rounded(
-                    search_rect.x,
-                    search_rect.y,
-                    search_rect.w,
-                    search_rect.h,
+                    search_bg.x,
+                    search_bg.y,
+                    search_bg.w,
+                    search_bg.h,
                     8.0 * s,
                     self.colors.accent_bg,
                 );
             } else if search_hover {
                 self.rounded(
-                    search_rect.x,
-                    search_rect.y,
-                    search_rect.w,
-                    search_rect.h,
+                    search_bg.x,
+                    search_bg.y,
+                    search_bg.w,
+                    search_bg.h,
                     8.0 * s,
                     self.colors.control_bg_hover,
                 );
@@ -327,10 +343,10 @@ impl<'a> FrameBuilder<'a> {
             } else {
                 self.colors.muted
             };
-            let cx = search_rect.center_x() - 1.4 * s;
-            let cy = search_rect.center_y() - 1.4 * s;
-            let radius = 4.7 * s;
-            let stroke = 2.2 * s;
+            let cx = search_rect.center_x() - 1.7 * s;
+            let cy = icon_cy - 2.0 * s;
+            let radius = 4.2 * s;
+            let stroke = 2.0 * s;
             self.bordered(
                 cx - radius,
                 cy - radius,
@@ -355,7 +371,7 @@ impl<'a> FrameBuilder<'a> {
                 cy + radius * 0.74,
                 cx + radius * 1.62 + 1.0 * s,
                 cy + radius * 1.62 + 1.0 * s,
-                2.6 * s,
+                2.4 * s,
                 color,
             );
             self.register(search_rect, HitAction::SearchToggle, None);
@@ -368,21 +384,22 @@ impl<'a> FrameBuilder<'a> {
             };
             let palette_rect = Rect::new(palette_x, btn_y, hit_btn, hit_btn);
             let palette_hover = self.hovered(&palette_rect);
+            let palette_bg = visual_rect(palette_rect);
             if self.overlays.palette.is_some() {
                 self.rounded(
-                    palette_rect.x,
-                    palette_rect.y,
-                    palette_rect.w,
-                    palette_rect.h,
+                    palette_bg.x,
+                    palette_bg.y,
+                    palette_bg.w,
+                    palette_bg.h,
                     8.0 * s,
                     self.colors.accent_bg,
                 );
             } else if palette_hover {
                 self.rounded(
-                    palette_rect.x,
-                    palette_rect.y,
-                    palette_rect.w,
-                    palette_rect.h,
+                    palette_bg.x,
+                    palette_bg.y,
+                    palette_bg.w,
+                    palette_bg.h,
                     8.0 * s,
                     self.colors.control_bg_hover,
                 );
@@ -394,11 +411,11 @@ impl<'a> FrameBuilder<'a> {
             } else {
                 self.colors.muted
             };
-            let lw = 13.0 * s;
+            let lw = 12.0 * s;
             let lx = palette_rect.center_x() - lw * 0.5;
             for i in 0..3 {
-                let ly = palette_rect.center_y() - 4.5 * s + i as f32 * 4.5 * s;
-                self.rounded(lx, ly - 1.0 * s, lw, 2.0 * s, 1.0 * s, color);
+                let ly = icon_cy - 4.4 * s + i as f32 * 4.4 * s;
+                self.rounded(lx, ly - 0.9 * s, lw, 1.8 * s, 0.9 * s, color);
             }
             self.register(palette_rect, HitAction::PaletteToggle, None);
             last_icon_x = palette_x;
@@ -406,15 +423,16 @@ impl<'a> FrameBuilder<'a> {
 
         // Broadcast / zoom status pills sit beside the tab strip and shrink
         // the strip so long tab titles do not collide with them.
+        let tabs_icon_gap = if mobile { 3.0 * s } else { 8.0 * s };
         let mut tabs_left = if rtl {
-            last_icon_x + hit_btn + 8.0 * s
+            last_icon_x + hit_btn + tabs_icon_gap
         } else {
             ox + margin
         };
         let mut tabs_right = if rtl {
             ox + w - margin
         } else {
-            last_icon_x - 8.0 * s
+            last_icon_x - tabs_icon_gap
         };
         {
             let mut pills: Vec<(String, [u8; 3], HitAction)> = Vec::new();

@@ -187,6 +187,9 @@ impl App {
             .map(|p| p.scrollback_limit)
             .unwrap_or(self.config.scrollback_lines);
         let mut terminal = Terminal::new(cols, rows, scrollback_limit);
+        let cursor_shape = cursor_shape_from_config(&self.config.cursor_style);
+        terminal.cursor_shape = cursor_shape;
+        terminal.default_cursor_shape = cursor_shape;
         terminal.cwd = Some(initial_cwd.clone());
         terminal.cell_px = self.last_cell_px;
         terminal.graphics.path_resolver =
