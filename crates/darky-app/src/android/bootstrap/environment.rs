@@ -88,6 +88,10 @@ pub(crate) fn apply_runtime_overrides(
     if fs::symlink_metadata(&hosts_path).is_err() {
         write_guest_file(&hosts_path, "127.0.0.1 localhost\n::1 localhost\n", 0o644)?;
     }
+    if let Some(runtime) = runtime {
+        crate::audio_conf::install_alsa_plugin(staging, runtime)
+            .map_err(|err| format!("could not install guest ALSA plugin: {err}"))?;
+    }
     crate::audio_conf::ensure_alsa_config(staging)
         .map_err(|err| format!("could not configure guest ALSA audio: {err}"))?;
 

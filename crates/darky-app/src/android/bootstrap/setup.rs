@@ -70,21 +70,13 @@ pub(crate) fn shell_quote(path: &Path) -> String {
 }
 
 pub(crate) fn write_launch_wrapper(paths: &AndroidGuestPaths) -> Result<(), String> {
-    // Probe proot with seccomp acceleration once per runtime installation.
-    // Most kernels work with the patched outer-seccomp handling; only if the
-    // probe fails do we fall back to PROOT_NO_SECCOMP=1 for this runtime.
-    let probe_ok = shell_quote(&paths.host_runtime.join(".darky-proot-seccomp-ok"));
-    let probe_off = shell_quote(&paths.host_runtime.join(".darky-proot-seccomp-disabled"));
-    let probe_lock = shell_quote(&paths.host_runtime.join(".darky-proot-seccomp.lock"));
-    let rootfs = shell_quote(&paths.rootfs);
+    // Proot's seccomp accelerator interacts badly with Android's outer
+    // application seccomp filter and can corrupt guest heap state, so every
+    // guest launch uses ptrace syscall stops instead (PROOT_NO_SECCOMP=1).
     let script = format!(
-        "#!/system/bin/sh\nREADY={ready}\nFAIL={fail}\nwhile [ ! -f \"$READY\" ]; do\n  if [ -f \"$FAIL\" ]; then\n    printf 'Darky Android guest setup failed:\\n' >&2\n    cat \"$FAIL\" >&2\n    exit 1\n  fi\n  sleep 1\ndone\nPROBE_OK={probe_ok}\nPROBE_OFF={probe_off}\nPROBE_LOCK={probe_lock}\nif [ ! -f \"$PROBE_OK\" ] && [ ! -f \"$PROBE_OFF\" ]; then\n  if mkdir \"$PROBE_LOCK\" 2>/dev/null; then\n    trap 'rmdir \"$PROBE_LOCK\" 2>/dev/null || true' EXIT INT TERM\n    rm -f \"$PROBE_OK\" \"$PROBE_OFF\"\n    if \"$1\" --kill-on-exit --root-id --rootfs={rootfs} --cwd=/ /usr/bin/env -i PATH=/usr/bin:/bin /bin/sh -c 'd=/tmp/.darky-seccomp-probe.$$; mkdir \"$d\" && [ -r \"$d\" ] && rmdir \"$d\"; rc=$?; rmdir \"$d\" 2>/dev/null; exit $rc' >/dev/null 2>&1; then\n      : > \"$PROBE_OK\"\n    else\n      : > \"$PROBE_OFF\"\n    fi\n    rmdir \"$PROBE_LOCK\" 2>/dev/null || true\n    trap - EXIT INT TERM\n  else\n    i=0\n    while [ ! -f \"$PROBE_OK\" ] && [ ! -f \"$PROBE_OFF\" ] && [ \"$i\" -lt 10 ]; do\n      sleep 1\n      i=$((i+1))\n    done\n  fi\nfi\nif [ -f \"$PROBE_OFF\" ]; then export PROOT_NO_SECCOMP=1; fi\nexec \"$@\"\n",
+        "#!/system/bin/sh\nREADY={ready}\nFAIL={fail}\nwhile [ ! -f \"$READY\" ]; do\n  if [ -f \"$FAIL\" ]; then\n    printf 'Darky Android guest setup failed:\\n' >&2\n    cat \"$FAIL\" >&2\n    exit 1\n  fi\n  sleep 1\ndone\nexport PROOT_NO_SECCOMP=1\nexec \"$@\"\n",
         ready = shell_quote(&paths.ready_marker),
         fail = shell_quote(&paths.fail_marker),
-        probe_ok = probe_ok,
-        probe_off = probe_off,
-        probe_lock = probe_lock,
-        rootfs = rootfs,
     );
     fs::write(&paths.launch_wrapper, script)
         .map_err(|err| format!("could not write Android guest launcher: {err}"))?;
@@ -176,8 +168,10 @@ pub(crate) fn prepare_environment(app: &AndroidApp) -> AndroidGuestPaths {
         version_marker,
         helper_socket,
     };
-    // Clear any stale seccomp-probe lock left behind by a crashed run so new
-    // tabs never stall for 10 seconds waiting on a dead process.
+    // Clear legacy seccomp-probe state; every guest launch now disables proot
+    // seccomp acceleration unconditionally.
+    let _ = fs::remove_file(paths.host_runtime.join(".darky-proot-seccomp-ok"));
+    let _ = fs::remove_file(paths.host_runtime.join(".darky-proot-seccomp-disabled"));
     let _ = fs::remove_dir(paths.host_runtime.join(".darky-proot-seccomp.lock"));
     if let Err(err) = write_launch_wrapper(&paths) {
         log::error!("{err}");

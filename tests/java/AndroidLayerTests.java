@@ -8,6 +8,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -93,13 +94,57 @@ public final class AndroidLayerTests {
         check(DarkyAudioBridge.fifoPath(files).equals(
                         new File(files, "apps/audio.fifo")),
                 "audio FIFO must live in the guest-bound apps directory");
+        check(DarkyAudioBridge.latencyPath(files).equals(
+                        new File(files, "apps/audio-latency")),
+                "latency feedback must live in the guest-bound apps directory");
         check(DarkyAudioBridge.SAMPLE_RATE == 48000, "ALSA bridge rate must be 48 kHz");
         check(DarkyAudioBridge.CHANNELS == 2, "ALSA bridge must be stereo");
         check(DarkyAudioBridge.BYTES_PER_FRAME == 4, "S16_LE stereo frame is 4 bytes");
+        check(DarkyAudioBridge.READ_BYTES == 4096,
+                "FIFO reads must stay at 4096 bytes (~21 ms) for low turnaround latency");
+        check(DarkyAudioBridge.MIN_BUFFER_BYTES == 19200,
+                "AudioTrack buffer floor should be 100 ms, not multiple times minBuffer");
         check(DarkyAudioBridge.pacingDelayMs(19200) == 100,
                 "100 ms of 48 kHz stereo S16_LE should pace for 100 ms");
         check(DarkyAudioBridge.pacingDelayMs(0) == 0, "zero bytes must not sleep");
         check(DarkyAudioBridge.pacingDelayMs(1) == 1, "nonzero bytes always pace >= 1 ms");
+
+        check(DarkyAudioBridge.estimatePlayedFrames(4800L, 1_000_000_000L,
+                        1_050_000_000L, 48000) == 7200L,
+                "timestamp extrapolation must add 50 ms of frames");
+        check(DarkyAudioBridge.estimatePlayedFrames(4800L, 1_000_000_000L,
+                        1_000_000_000L, 48000) == 4800L,
+                "non-advancing timestamp must not extrapolate");
+        check(DarkyAudioBridge.latencyFrames(9600L, 4800L) == 4800L,
+                "queued frame latency must subtract played frames");
+        check(DarkyAudioBridge.latencyFrames(4800L, 9600L) == 0L,
+                "latency must clamp at zero when track head runs ahead");
+        check(DarkyAudioBridge.latencyFrames(Long.MAX_VALUE, 0L)
+                        == DarkyAudioBridge.MAX_LATENCY_FRAMES,
+                "latency feedback must be bounded against bogus timestamps");
+        Path latencyTemp = Files.createTempFile("darky-audio-latency-", ".bin");
+        try {
+            RandomAccessFile latencyFile = new RandomAccessFile(latencyTemp.toFile(), "rw");
+            DarkyAudioBridge.writeLatency(latencyFile, 0x0000000000010203L);
+            latencyFile.seek(0L);
+            check(latencyFile.readLong() == 0x0000000000010203L,
+                    "latency feedback must be big-endian 64-bit frames");
+            byte[] encoded = Files.readAllBytes(latencyTemp);
+            check(encoded.length == 8 && encoded[0] == 0 && encoded[5] == 1
+                            && encoded[6] == 2 && encoded[7] == 3,
+                    "latency bytes must use big-endian network order");
+            DarkyAudioBridge.writeLatency(latencyFile, -5L);
+            latencyFile.seek(0L);
+            check(latencyFile.readLong() == 0L, "negative latency must clamp to zero");
+            DarkyAudioBridge.writeLatency(latencyFile,
+                    DarkyAudioBridge.MAX_LATENCY_FRAMES + 100L);
+            latencyFile.seek(0L);
+            check(latencyFile.readLong() == DarkyAudioBridge.MAX_LATENCY_FRAMES,
+                    "oversized latency must clamp to the pipeline bound");
+            latencyFile.close();
+        } finally {
+            Files.deleteIfExists(latencyTemp);
+        }
 
         final byte[] source = "abcdefghij".getBytes(StandardCharsets.US_ASCII);
         final ByteArrayOutputStream written = new ByteArrayOutputStream();

@@ -1,7 +1,9 @@
 //! Guest ALSA configuration used to bridge app audio to the Android host.
 //!
-//! Guest ALSA clients write raw 48 kHz stereo S16_LE PCM into
-//! `/run/darky/audio.fifo`. On Android that path is the host binding for
+//! Guest ALSA clients use the Darky PCM plugin, which streams raw 48 kHz
+//! stereo S16_LE PCM into `/run/darky/audio.fifo`, reports real-time paced
+//! delay plus downstream AudioTrack latency, and never blocks on FIFO
+//! backpressure. On Android that path is the host binding for
 //! `<files>/apps/audio.fifo`, where `DarkyAudioBridge` feeds an AudioTrack.
 #![cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 
@@ -11,12 +13,38 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) const AUDIO_FIFO_NAME: &str = "audio.fifo";
+pub(crate) const AUDIO_PLUGIN_RUNTIME_PATH: &str = "libexec/darky/libasound_module_pcm_darky.so";
+pub(crate) const AUDIO_PLUGIN_ROOTFS_PATH: &str = "usr/lib/darky/libasound_module_pcm_darky.so";
 pub(crate) const AUDIO_CONF_MARKER: &str = "# Darky Android audio output (managed by Darky)";
 
 /// Managed ALSA default PCM. The `plug` layer converts arbitrary client
-/// formats/rates/channels to the fixed PCM stream consumed by AudioTrack.
+/// formats/rates/channels to the fixed PCM stream consumed by AudioTrack,
+/// while the Darky ioplug handles non-blocking FIFO I/O and delay reporting.
 pub(crate) const AUDIO_ASOUND_CONF: &str =
     include_str!("../../../packaging/android-audio/asound.conf");
+
+/// Install the guest ALSA PCM plugin from the extracted runtime tree.
+///
+/// The runtime zip carries the plugin at `libexec/darky/`; the guest ALSA
+/// config loads it from `/usr/lib/darky/` so the path is architecture-neutral.
+pub(crate) fn install_alsa_plugin(rootfs: &Path, runtime: &Path) -> io::Result<bool> {
+    let source = runtime.join(AUDIO_PLUGIN_RUNTIME_PATH);
+    let content = fs::read(&source)?;
+    let dest = rootfs.join(AUDIO_PLUGIN_ROOTFS_PATH);
+    if let (Ok(existing), Ok(meta)) = (fs::read(&dest), fs::metadata(&dest)) {
+        if existing == content && meta.permissions().mode() & 0o777 == 0o755 {
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension("new");
+    fs::write(&tmp, &content)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&tmp, &dest)?;
+    Ok(true)
+}
 
 /// Ensure the guest rootfs has the Darky ALSA config. A missing or empty file
 /// and a file previously managed by Darky are (re)written; any other user
@@ -110,16 +138,54 @@ mod tests {
     }
 
     #[test]
-    fn alsa_config_routes_default_through_darky_fifo_pcm() {
+    fn alsa_config_routes_default_through_darky_plugin_pcm() {
         let conf = AUDIO_ASOUND_CONF;
         assert!(conf.contains(AUDIO_CONF_MARKER));
-        assert!(conf.contains("file \"/run/darky/audio.fifo\""));
-        assert!(conf.contains("pcm.!default darky_out"));
-        assert!(conf.contains("type file"));
+        assert!(conf.contains("pcm_type.darky"));
+        assert!(conf.contains("/usr/lib/darky/libasound_module_pcm_darky.so"));
+        assert!(conf.contains("pcm.darky_sink"));
+        assert!(conf.contains("type darky"));
+        assert!(conf.contains("pcm.darky_out"));
         assert!(conf.contains("type plug"));
         assert!(conf.contains("format S16_LE"));
         assert!(conf.contains("rate 48000"));
         assert!(conf.contains("channels 2"));
+        assert!(conf.contains("pcm.!default darky_out"));
+        assert!(!conf.contains("type file"));
+        assert!(!conf.contains("slave.pcm \"null\""));
+    }
+
+    #[test]
+    fn install_alsa_plugin_copies_runtime_binary_and_is_idempotent() {
+        let rootfs = temp_rootfs("plugin-rootfs");
+        let runtime = temp_rootfs("plugin-runtime");
+        let source = runtime.join(AUDIO_PLUGIN_RUNTIME_PATH);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"\x7fELFdarky-plugin").unwrap();
+        assert!(install_alsa_plugin(&rootfs, &runtime).unwrap());
+        let dest = rootfs.join(AUDIO_PLUGIN_ROOTFS_PATH);
+        assert_eq!(fs::read(&dest).unwrap(), b"\x7fELFdarky-plugin");
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(!install_alsa_plugin(&rootfs, &runtime).unwrap());
+
+        // Refreshing the runtime binary replaces a stale plugin in place.
+        fs::write(&source, b"\x7fELFdarky-plugin-v2").unwrap();
+        assert!(install_alsa_plugin(&rootfs, &runtime).unwrap());
+        assert_eq!(fs::read(&dest).unwrap(), b"\x7fELFdarky-plugin-v2");
+
+        // A runtime missing the plugin fails instead of leaving a broken config.
+        fs::remove_file(&source).unwrap();
+        assert_eq!(
+            install_alsa_plugin(&rootfs, &runtime)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        let _ = fs::remove_dir_all(&rootfs);
+        let _ = fs::remove_dir_all(&runtime);
     }
 
     #[test]

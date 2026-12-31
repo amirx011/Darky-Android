@@ -107,7 +107,14 @@ class AndroidRootfsTests(unittest.TestCase):
         self.assertTrue((etc / "zsh" / "zshrc.d" / "00-darky-osc7.zsh").is_file())
         asound = (etc / "asound.conf").read_text(encoding="utf-8")
         self.assertIn("# Darky Android audio output (managed by Darky)", asound)
-        self.assertIn('file "/run/darky/audio.fifo"', asound)
+        self.assertIn("pcm_type.darky", asound)
+        self.assertIn(
+            'lib "/usr/lib/darky/libasound_module_pcm_darky.so"', asound
+        )
+        self.assertIn("pcm.darky_sink", asound)
+        self.assertIn("type darky", asound)
+        self.assertNotIn("type file", asound)
+        self.assertNotIn('slave.pcm "null"', asound)
         self.assertIn("pcm.!default darky_out", asound)
         self.assertIn("format S16_LE", asound)
         self.assertIn("rate 48000", asound)
@@ -282,12 +289,37 @@ class AndroidRootfsTests(unittest.TestCase):
                 rootfs.ensure_helper_tree(cache, "x86_64", offline=True)
             self.assertIn("missing cached Android helper", str(missing.exception))
 
+    def test_runtime_stages_guest_alsa_plugin_for_every_abi(self) -> None:
+        rootfs = self.rootfs
+        plugin = "libexec/darky/libasound_module_pcm_darky.so"
+        self.assertIn(plugin, rootfs.RUNTIME_CACHE_FILES)
+        self.assertIn(plugin, rootfs.RUNTIME_ZIP_FILES)
+        source = ROOT / "packaging/android-audio/darky_pcm.c"
+        self.assertTrue(source.is_file(), "guest ALSA plugin source is missing")
+        text = source.read_text(encoding="utf-8")
+        self.assertIn("_snd_pcm_darky_open", text)
+        self.assertIn("__snd_pcm_darky_open_dlsym_pcm_001", text)
+        self.assertIn("SND_PCM_ACCESS_MMAP_INTERLEAVED", text)
+        self.assertIn("O_NONBLOCK", text)
+        self.assertIn("timerfd_create", text)
+        self.assertIn("/run/darky/audio-latency", text)
+        script = (ROOT / "scripts/build-android-runtime.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("packaging/android-audio/darky_pcm.c", script)
+        self.assertIn("libasound_module_pcm_darky.so", script)
+        self.assertIn("--target=\"${machine}-linux-gnu\"", script)
+        # Standard ALSA plugins depend on libasound so dlopen(RTLD_LOCAL)
+        # loaders (Python ctypes, etc.) can resolve the ioplug symbols.
+        self.assertIn("libasound.so.2", script)
+        self.assertIn("--no-as-needed", script)
+
     def test_runtime_tree_ready_invalidates_on_patch_digest_change(self) -> None:
         rootfs = self.rootfs
         directory = self.make_temp_dir()
         self.addCleanup(shutil.rmtree, directory, True)
         patch = directory / "packaging/android-runtime/patches/proot-android-seccomp.patch"
-        patch.parent.mkdir(parents=True)
+        patch.parent.mkdir(parents=True, exist_ok=True)
         patch.write_text("--- a/file\n+++ b/file\n", encoding="utf-8")
         tree = directory / "runtime"
         for relative in rootfs.RUNTIME_CACHE_FILES:
