@@ -6,6 +6,8 @@
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(test, target_os = "android"))]
+mod audio_conf;
 mod appearance;
 mod cli;
 mod display;

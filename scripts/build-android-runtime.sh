@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Cross-compile Darky's Android host runtime: proot and talloc. Sources are
-# pinned by URL and SHA-256 and verified on every build. The resulting tree is
-# staged by scripts/android-rootfs.py: the helper/notices go into runtime.zip
-# while proot/loader/talloc are packaged as APK native libraries.
+# Cross-compile Darky's Android host runtime: proot, talloc and the guest ALSA
+# PCM plugin. Sources are pinned by URL and SHA-256 and verified on every build.
+# The resulting tree is staged by scripts/android-rootfs.py: the helper, plugin
+# and notices go into runtime.zip while proot/loader/talloc are packaged as APK
+# native libraries.
 #
 # Usage: scripts/build-android-runtime.sh [--abi ABI]... [--out DIR]
 #          [--cache DIR] [--ndk DIR] [--offline]
@@ -20,7 +21,8 @@ TALLOC_SHA256="dc46c40b9f46bb34dd97fe41f548b0e8b247b77a918576733c528e83abd854dd"
 
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1797465600}"
 MIN_SDK=26
-RUNTIME_REVISION=17
+RUNTIME_REVISION=18
+PLUGIN_SOURCE="$ROOT/packaging/android-audio/darky_pcm.c"
 
 CACHE="${DARKY_ANDROID_CACHE:-$HOME/.cache/darky/android}"
 OUT="$ROOT/target/android/runtime"
@@ -164,13 +166,15 @@ build_abi() {
             ;;
     esac
     local cc="$TOOLCHAIN/${clang_prefix}${MIN_SDK}-clang"
+    local guest_clang="$TOOLCHAIN/clang"
+    local guest_lld="$TOOLCHAIN/ld.lld"
     local strip="$TOOLCHAIN/llvm-strip"
     local ar="$TOOLCHAIN/llvm-ar"
     local ranlib="$TOOLCHAIN/llvm-ranlib"
     local objcopy="$TOOLCHAIN/llvm-objcopy"
     local objdump="$TOOLCHAIN/llvm-objdump"
     local readelf="$TOOLCHAIN/llvm-readelf"
-    for tool in "$cc" "$strip" "$ar" "$ranlib" "$objcopy" "$objdump" "$readelf"; do
+    for tool in "$cc" "$guest_clang" "$guest_lld" "$strip" "$ar" "$ranlib" "$objcopy" "$objdump" "$readelf"; do
         if [ ! -x "$tool" ]; then
             echo "build-android-runtime: missing NDK tool: $tool" >&2
             exit 1
@@ -180,8 +184,8 @@ build_abi() {
     local work="$OUT/.work-$abi"
     local dest="$OUT/$abi"
     rm -rf "$work" "$dest"
-    mkdir -p "$work" "$dest/bin" "$dest/libexec/proot" "$dest/lib" \
-        "$dest/share/doc/darky-android"
+    mkdir -p "$work" "$dest/bin" "$dest/libexec/proot" "$dest/libexec/darky" \
+        "$dest/lib" "$dest/share/doc/darky-android"
 
     echo "==> [$abi] extracting pinned sources"
     tar -xzf "$PROOT_TAR" -C "$work"
@@ -214,6 +218,44 @@ PATCH_TALLOC
         tail -40 "$work/proot-patch.log" >&2 || true
         exit 1
     fi
+
+    if [ ! -f "$PLUGIN_SOURCE" ]; then
+        echo "build-android-runtime: missing guest ALSA plugin source: $PLUGIN_SOURCE" >&2
+        exit 1
+    fi
+    echo "==> [$abi] building guest ALSA PCM plugin"
+    # The guest is glibc Debian, not Android bionic, so compile freestanding
+    # against the guest target triple and link with the NDK's generic lld.
+    "$guest_clang" --target="${machine}-linux-gnu" -O2 -fPIC -fno-stack-protector \
+        -c "$PLUGIN_SOURCE" -o "$work/darky_pcm.o" || {
+        echo "build-android-runtime: guest ALSA plugin compile failed for $abi" >&2
+        exit 1
+    }
+    # Record the guest libasound/libc SONAMEs as DT_NEEDED without needing the
+    # guest sysroot at build time. This matters when an application dlopens
+    # libasound with RTLD_LOCAL (for example Python ctypes): standard ALSA
+    # plugins depend on libasound.so.2 so the plugin's ALSA symbols resolve.
+    printf 'void __darky_abi_stub(void) {}\n' >"$work/abi_stub.c"
+    "$guest_clang" --target="${machine}-linux-gnu" -O2 -fPIC \
+        -c "$work/abi_stub.c" -o "$work/abi_stub.o" || {
+        echo "build-android-runtime: guest ABI stub compile failed for $abi" >&2
+        exit 1
+    }
+    for soname in libasound.so.2 libc.so.6; do
+        "$guest_lld" -shared -soname "$soname" -o "$work/$soname" \
+            "$work/abi_stub.o" || {
+            echo "build-android-runtime: guest ABI stub link failed for $soname" >&2
+            exit 1
+        }
+    done
+    "$guest_lld" -shared -soname libasound_module_pcm_darky.so -z noexecstack \
+        --no-as-needed -L"$work" -l:libasound.so.2 -l:libc.so.6 \
+        -o "$dest/libexec/darky/libasound_module_pcm_darky.so" \
+        "$work/darky_pcm.o" || {
+        echo "build-android-runtime: guest ALSA plugin link failed for $abi" >&2
+        exit 1
+    }
+    chmod 755 "$dest/libexec/darky/libasound_module_pcm_darky.so"
 
     echo "==> [$abi] building talloc ${TALLOC_VERSION}"
     local answers="$work/talloc-cross-answers.txt"
@@ -341,6 +383,11 @@ PY
         echo "  source: $TALLOC_URL"
         echo "  sha256: $TALLOC_SHA256"
         echo "  license: LGPL-3.0-or-later"
+        echo
+        echo "Darky guest ALSA plugin:"
+        echo "  source: packaging/android-audio/darky_pcm.c"
+        echo "  sha256: $(sha256_file "$PLUGIN_SOURCE")"
+        echo "  license: GPL-3.0-or-later"
         echo
         echo "Built artifacts:"
         (cd "$dest" && find . -type f ! -path './share/doc/*' | sort | while read -r file; do
