@@ -78,6 +78,10 @@ impl ServerState {
                 .get_mut(&surface_id)
                 .ok_or("unknown surface")?;
             surface.pending.scale = pending.scale;
+            surface.pending.transform = pending.transform;
+            surface.pending.opaque_region = pending.opaque_region.clone();
+            surface.pending.viewport_source = pending.viewport_source;
+            surface.pending.viewport_destination = pending.viewport_destination;
             let replaced = match (&surface.subsurface_cached, &pending.buffer) {
                 (Some(cached), Some(_)) => match &cached.buffer {
                     Some(Some(old)) => Some(old.clone()),
@@ -95,6 +99,8 @@ impl ServerState {
             cached.damage_buffer.extend(pending.damage_buffer);
             cached.scale = pending.scale;
             cached.transform = pending.transform;
+            cached.viewport_source = pending.viewport_source;
+            cached.viewport_destination = pending.viewport_destination;
             if pending.opaque_region.is_some() {
                 cached.opaque_region = pending.opaque_region;
             }
@@ -288,97 +294,196 @@ impl ServerState {
         fx: &mut CommitEffects,
     ) -> bool {
         let origin = self.surface_origin(surface_id);
-        let Some(surface) = self.surfaces.get_mut(&surface_id) else {
-            return false;
-        };
-        surface.pending.scale = pending.scale;
-        let old_dims = surface
-            .committed_image
-            .as_ref()
-            .map(|image| (image.width, image.height));
-        let was_mapped = surface.mapped;
+        let output_scale = self.scale.max(1) as u32;
         let mut mapped_now = false;
+        let mut render = false;
+        let mut damage_rects: Vec<DamageRect> = Vec::new();
+        let mut release_buffer = None;
 
-        match pending.buffer {
-            Some(None) => {
-                if surface.committed_image.is_some() || surface.mapped {
-                    surface.committed_image = None;
-                    surface.mapped = false;
-                    if let Some((width, height)) = old_dims {
-                        let rect = DamageRect::full(width, height);
-                        if let Some(translated) = self.translate_damage(rect, origin) {
-                            fx.damage.push(translated);
+        {
+            let Some(surface) = self.surfaces.get_mut(&surface_id) else {
+                return false;
+            };
+            surface.pending.scale = pending.scale;
+            surface.pending.transform = pending.transform;
+            surface.pending.opaque_region = pending.opaque_region.clone();
+            surface.pending.viewport_source = pending.viewport_source;
+            surface.pending.viewport_destination = pending.viewport_destination;
+
+            let committed_dims = |surface: &SurfaceState| {
+                surface.committed_image.as_ref().map(|image| {
+                    let geom = viewporter::resolve_viewport(
+                        image.width,
+                        image.height,
+                        surface.committed_scale,
+                        surface.committed_viewport_source,
+                        surface.committed_viewport_destination,
+                    );
+                    (
+                        geom.width.saturating_mul(output_scale),
+                        geom.height.saturating_mul(output_scale),
+                    )
+                })
+            };
+            let old_dims = committed_dims(surface);
+            let was_mapped = surface.mapped;
+            let properties_changed = pending.scale != surface.committed_scale
+                || pending.transform != surface.committed_transform
+                || pending.viewport_source != surface.committed_viewport_source
+                || pending.viewport_destination != surface.committed_viewport_destination;
+            let viewport_active = pending.viewport_source.is_some()
+                || pending.viewport_destination.is_some()
+                || pending.scale != 1
+                || pending.transform != 0
+                || output_scale != 1;
+
+            match pending.buffer {
+                Some(None) => {
+                    if surface.committed_image.is_some() || surface.mapped {
+                        surface.committed_image = None;
+                        surface.mapped = false;
+                        if let Some((width, height)) = old_dims {
+                            damage_rects.push(DamageRect::full(width, height));
                         }
-                        fx.render = true;
+                        render = true;
+                    }
+                    surface.committed_scale = pending.scale;
+                    surface.committed_transform = pending.transform;
+                    surface.committed_viewport_source = pending.viewport_source;
+                    surface.committed_viewport_destination = pending.viewport_destination;
+                    surface.opaque_region = pending.opaque_region.clone();
+                }
+                Some(Some(buffer)) => {
+                    let geometry = buffer.geometry;
+                    let pixels_opt: Result<Vec<u8>, String> =
+                        if let Some(rgba) = buffer.solid_pixel {
+                            Ok(vec![rgba[2], rgba[1], rgba[0], rgba[3]])
+                        } else if let Some(pool) = &buffer.pool {
+                            let pool = pool.borrow();
+                            pool.buffer_pixels(&geometry).map(|slice| slice.to_vec())
+                        } else {
+                            Err("buffer has no backing storage".to_string())
+                        };
+                    match pixels_opt {
+                        Ok(pixels) => {
+                            let geom = viewporter::resolve_viewport(
+                                geometry.width,
+                                geometry.height,
+                                pending.scale,
+                                pending.viewport_source,
+                                pending.viewport_destination,
+                            );
+                            let new_dims = (
+                                geom.width.saturating_mul(output_scale),
+                                geom.height.saturating_mul(output_scale),
+                            );
+                            let same_size = old_dims == Some(new_dims);
+                            let changed = !same_size || !was_mapped || properties_changed;
+                            surface.committed_image = Some(CommittedImage {
+                                width: geometry.width,
+                                height: geometry.height,
+                                stride: geometry.stride,
+                                format: geometry.format,
+                                pixels,
+                            });
+                            surface.committed_scale = pending.scale;
+                            surface.committed_transform = pending.transform;
+                            surface.committed_viewport_source = pending.viewport_source;
+                            surface.committed_viewport_destination =
+                                pending.viewport_destination;
+                            surface.opaque_region = pending.opaque_region.clone();
+                            surface.mapped = true;
+                            mapped_now = !was_mapped;
+                            if changed {
+                                if let Some((old_w, old_h)) = old_dims {
+                                    if (old_w, old_h) != new_dims {
+                                        damage_rects.push(DamageRect::full(old_w, old_h));
+                                    }
+                                }
+                                damage_rects.push(DamageRect::full(new_dims.0, new_dims.1));
+                            } else if viewport_active {
+                                damage_rects.push(DamageRect::full(new_dims.0, new_dims.1));
+                            } else {
+                                damage_rects.extend(surface_damage_rects(
+                                    new_dims.0,
+                                    new_dims.1,
+                                    pending.scale,
+                                    false,
+                                    &pending.damage_surface,
+                                    &pending.damage_buffer,
+                                ));
+                            }
+                            render = true;
+                            release_buffer = Some(buffer);
+                        }
+                        Err(err) => {
+                            // Truncated or invalid backing pool: keep previous
+                            // frame and do not display the buffer.
+                            log_error(&format!("rejected shm buffer commit: {err}"));
+                        }
                     }
                 }
-            }
-            Some(Some(buffer)) => {
-                let geometry = buffer.geometry;
-                let pixels_opt: Result<Vec<u8>, String> = {
-                    let pool = buffer.pool.borrow();
-                    pool.buffer_pixels(&geometry).map(|slice| slice.to_vec())
-                };
-                match pixels_opt {
-                    Ok(pixels) => {
-                        let same_size = old_dims == Some((geometry.width, geometry.height));
-                        let changed = !same_size || !was_mapped;
-                        let local_damage = surface_damage_rects(
-                            geometry.width,
-                            geometry.height,
-                            pending.scale,
-                            changed,
-                            &pending.damage_surface,
-                            &pending.damage_buffer,
-                        );
-                        surface.committed_image = Some(CommittedImage {
-                            width: geometry.width,
-                            height: geometry.height,
-                            stride: geometry.stride,
-                            format: geometry.format,
-                            pixels,
-                        });
-                        surface.committed_scale = pending.scale;
-                        surface.opaque_region = pending.opaque_region.clone();
-                        surface.mapped = true;
-                        mapped_now = !was_mapped;
-                        for rect in local_damage {
-                            if let Some(translated) = self.translate_damage(rect, origin) {
-                                fx.damage.push(translated);
+                None => {
+                    if let Some(image) = surface.committed_image.as_ref() {
+                        let (image_w, image_h) = (image.width, image.height);
+                        if properties_changed {
+                            let geom = viewporter::resolve_viewport(
+                                image_w,
+                                image_h,
+                                pending.scale,
+                                pending.viewport_source,
+                                pending.viewport_destination,
+                            );
+                            let new_dims = (
+                                geom.width.saturating_mul(output_scale),
+                                geom.height.saturating_mul(output_scale),
+                            );
+                            let old = old_dims.unwrap_or(new_dims);
+                            surface.committed_scale = pending.scale;
+                            surface.committed_transform = pending.transform;
+                            surface.committed_viewport_source = pending.viewport_source;
+                            surface.committed_viewport_destination =
+                                pending.viewport_destination;
+                            surface.opaque_region = pending.opaque_region.clone();
+                            if old != new_dims {
+                                damage_rects.push(DamageRect::full(old.0, old.1));
                             }
-                        }
-                        fx.render = true;
-                        self.release_buffer(&buffer);
-                    }
-                    Err(err) => {
-                        // Truncated or invalid backing pool: keep previous
-                        // frame and do not display the buffer.
-                        log_error(&format!("rejected shm buffer commit: {err}"));
-                    }
-                }
-            }
-            None => {
-                if let Some((width, height)) = old_dims {
-                    if !pending.damage_surface.is_empty() || !pending.damage_buffer.is_empty() {
-                        let local_damage = surface_damage_rects(
-                            width,
-                            height,
-                            pending.scale,
-                            false,
-                            &pending.damage_surface,
-                            &pending.damage_buffer,
-                        );
-                        for rect in local_damage {
-                            if let Some(translated) = self.translate_damage(rect, origin) {
-                                fx.damage.push(translated);
+                            damage_rects.push(DamageRect::full(new_dims.0, new_dims.1));
+                            render = true;
+                        } else if !pending.damage_surface.is_empty()
+                            || !pending.damage_buffer.is_empty()
+                        {
+                            let dims = old_dims.unwrap_or((image_w, image_h));
+                            if viewport_active {
+                                damage_rects.push(DamageRect::full(dims.0, dims.1));
+                            } else {
+                                damage_rects.extend(surface_damage_rects(
+                                    dims.0,
+                                    dims.1,
+                                    pending.scale,
+                                    false,
+                                    &pending.damage_surface,
+                                    &pending.damage_buffer,
+                                ));
                             }
+                            render = true;
                         }
-                        fx.render = true;
                     }
                 }
             }
         }
 
+        if let Some(buffer) = release_buffer {
+            self.release_buffer(&buffer);
+        }
+        if render {
+            for rect in damage_rects {
+                if let Some(translated) = self.translate_damage(rect, origin) {
+                    fx.damage.push(translated);
+                }
+            }
+            fx.render = true;
+        }
         if !callbacks.is_empty() {
             self.pending_present_callbacks.extend(callbacks);
             fx.callbacks_added = true;

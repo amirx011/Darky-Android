@@ -226,6 +226,32 @@ impl ServerState {
                 self.client_send(cid, 1, 1, w);
             }
         }
+        let feedbacks = std::mem::take(&mut self.pending_presentation_feedback);
+        let (sec_hi, sec_lo, nsec) = monotonic_time();
+        for (cid, feedback_obj, surface_id) in feedbacks {
+            if self.surfaces.contains_key(&surface_id) {
+                let mut w = ArgWriter::new();
+                w.u32(sec_hi)
+                    .u32(sec_lo)
+                    .u32(nsec)
+                    .u32(16_666_667)
+                    .u32(0)
+                    .u32(0)
+                    .u32(0);
+                self.client_send(cid, feedback_obj, 1, w);
+            } else {
+                self.client_send(cid, feedback_obj, 2, ArgWriter::new());
+            }
+            let exists = self
+                .clients
+                .get_mut(&cid)
+                .is_some_and(|client| client.objects.remove(&feedback_obj).is_some());
+            if exists {
+                let mut w = ArgWriter::new();
+                w.u32(feedback_obj);
+                self.client_send(cid, 1, 1, w);
+            }
+        }
         self.flush_all();
     }
 

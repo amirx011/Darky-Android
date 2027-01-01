@@ -643,6 +643,10 @@ pub fn android_guest_launch_parts_env(
             "PROOT_TMP_DIR".to_string(),
             tmp.to_string_lossy().into_owned(),
         ),
+        // Proot's seccomp accelerator can corrupt guest heap state under
+        // Android's outer application seccomp filter; use ptrace stops for
+        // every guest invocation.
+        ("PROOT_NO_SECCOMP".to_string(), "1".to_string()),
     ];
     env.shrink_to_fit();
     let host_cwd = if home.is_dir() {
@@ -741,9 +745,6 @@ pub fn spawn_android_guest_background(
     for (key, value) in env {
         cmd.env(key, value);
     }
-    // Xwayland hits SIGSYS under proot's seccomp accelerator on Android 17,
-    // so background guest processes run without seccomp acceleration.
-    cmd.env("PROOT_NO_SECCOMP", "1");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

@@ -152,7 +152,7 @@ fn commits_pixels_and_roundtrips_protocol_input_ime_and_clipboard() {
     client.send(1, 1, &w);
 
     let mut globals = std::collections::HashMap::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let msg = client.next_message();
         assert_eq!((msg.object, msg.opcode), (2, 0));
         let mut r = msg.reader();
@@ -162,7 +162,7 @@ fn commits_pixels_and_roundtrips_protocol_input_ime_and_clipboard() {
         r.expect_end().unwrap();
         globals.insert(interface, (name, version));
     }
-    assert_eq!(globals.len(), 8);
+    assert_eq!(globals.len(), 16);
 
     // Bind every global with its advertised name/version.
     let mut bind = |interface: &str, version: u32, new_id: u32| {
@@ -179,14 +179,28 @@ fn commits_pixels_and_roundtrips_protocol_input_ime_and_clipboard() {
     bind("xdg_wm_base", 1, 14);
     bind("zwp_text_input_manager_v3", 1, 15);
     bind("wl_data_device_manager", 3, 16);
+    bind("wp_viewporter", 1, 17);
+    bind("wp_single_pixel_buffer_manager_v1", 1, 18);
+    bind("zxdg_decoration_manager_v1", 2, 19);
+    bind("wp_presentation", 1, 23);
+    bind("xdg_activation_v1", 1, 24);
+    bind("wp_fractional_scale_manager_v1", 1, 25);
+    bind("wp_cursor_shape_manager_v1", 1, 26);
+    bind("zwp_idle_inhibit_manager_v1", 1, 27);
 
-    // shm formats (2), output geometry/mode/scale/done (4), seat name/caps (2)
+    // shm formats (2), output geometry/mode/scale/done (4), seat name/caps (2),
+    // presentation clock id (1)
     let mut shm_formats = Vec::new();
     let mut seat_caps = 0;
     let mut output_scale = 0;
-    for _ in 0..8 {
+    for _ in 0..9 {
         let msg = client.next_message();
         match (msg.object, msg.opcode) {
+            (23, 0) => {
+                let mut r = msg.reader();
+                assert_eq!(r.u32().unwrap(), 1);
+                r.expect_end().unwrap();
+            }
             (11, 0) => {
                 let mut r = msg.reader();
                 shm_formats.push(r.u32().unwrap());
@@ -819,7 +833,7 @@ fn rapid_resize_ack_and_transparent_buffer_clearing() {
     w.new_id(2);
     client.send(1, 1, &w);
     let mut globals = std::collections::HashMap::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let msg = expect_message(&mut client, 2, 0);
         let mut r = msg.reader();
         let name = r.u32().unwrap();
@@ -932,6 +946,203 @@ fn rapid_resize_ack_and_transparent_buffer_clearing() {
     assert_eq!(frame.pixel(1, 0), Some([30, 20, 10, 255]));
     assert_eq!(frame.pixel(2, 0), Some([3, 2, 1, 255]));
     assert_eq!(frame.pixel(7, 7), Some([0, 0, 0, 255]));
+
+    handle.stop();
+    drop(client);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn viewporter_renders_cropped_scaled_and_single_pixel_buffers() {
+    let (dir, socket_path) = temp_socket("viewporter");
+    let handle = start_server(DisplayConfig::new(&socket_path, 8, 8)).unwrap();
+    let mut client = TestClient::connect(&socket_path);
+
+    let mut w = ArgWriter::new();
+    w.new_id(2);
+    client.send(1, 1, &w);
+    let mut globals = std::collections::HashMap::new();
+    for _ in 0..16 {
+        let msg = expect_message(&mut client, 2, 0);
+        let mut r = msg.reader();
+        let name = r.u32().unwrap();
+        let interface = r.string().unwrap();
+        let version = r.u32().unwrap();
+        r.expect_end().unwrap();
+        globals.insert(interface, (name, version));
+    }
+    for (interface, version, id) in [
+        ("wl_compositor", 4u32, 10u32),
+        ("wl_shm", 1, 11),
+        ("xdg_wm_base", 1, 14),
+        ("wp_viewporter", 1, 15),
+        ("wp_single_pixel_buffer_manager_v1", 1, 16),
+        ("wp_presentation", 1, 17),
+        ("zxdg_decoration_manager_v1", 2, 18),
+        ("xdg_activation_v1", 1, 19),
+        ("wp_fractional_scale_manager_v1", 1, 23),
+    ] {
+        let (name, _) = globals[interface];
+        let mut w = ArgWriter::new();
+        w.u32(name).string(interface).u32(version).new_id(id);
+        client.send(2, 0, &w);
+    }
+    // wp_presentation.clock_id
+    let clock = expect_message(&mut client, 17, 0);
+    let mut r = clock.reader();
+    assert_eq!(r.u32().unwrap(), 1);
+    r.expect_end().unwrap();
+
+    // Surface + xdg toplevel + server-side decoration.
+    let mut w = ArgWriter::new();
+    w.new_id(20);
+    client.send(10, 0, &w);
+    let mut w = ArgWriter::new();
+    w.new_id(21).object(20);
+    client.send(14, 2, &w);
+    let mut w = ArgWriter::new();
+    w.new_id(22);
+    client.send(21, 1, &w);
+    let mut w = ArgWriter::new();
+    w.new_id(24).object(22);
+    client.send(18, 1, &w);
+    let deco = expect_message(&mut client, 24, 0);
+    let mut r = deco.reader();
+    assert_eq!(r.u32().unwrap(), 2); // server-side
+    r.expect_end().unwrap();
+    let mut w = ArgWriter::new();
+    w.u32(1); // request client-side; compositor still owns decorations.
+    client.send(24, 1, &w);
+    let deco_reply = expect_message(&mut client, 24, 0);
+    let mut r = deco_reply.reader();
+    assert_eq!(r.u32().unwrap(), 2);
+    r.expect_end().unwrap();
+    client.send(20, 6, &ArgWriter::new());
+    let _toplevel_configure = expect_message(&mut client, 22, 0);
+    let surface_configure = expect_message(&mut client, 21, 0);
+    let mut r = surface_configure.reader();
+    let serial = r.u32().unwrap();
+    r.expect_end().unwrap();
+    let mut w = ArgWriter::new();
+    w.u32(serial);
+    client.send(21, 4, &w);
+
+    // 2x2 shm buffer: top-left red, top-right green, bottom-left blue,
+    // bottom-right white.
+    let pixels: Vec<u8> = vec![
+        0, 0, 255, 255, // red
+        0, 255, 0, 255, // green
+        255, 0, 0, 255, // blue
+        255, 255, 255, 255, // white
+    ];
+    let (raw_pool, _) = shm::create_shm_fd("viewporter-pool", &pixels).unwrap();
+    let pool_fd = shm::own_fd(raw_pool);
+    let mut w = ArgWriter::new();
+    w.new_id(30).u32(pixels.len() as u32);
+    client.send_with_fd(11, 0, &w, &pool_fd);
+    let mut w = ArgWriter::new();
+    w.new_id(31).i32(0).i32(2).i32(2).i32(8).u32(0);
+    client.send(30, 0, &w);
+
+    // Viewport: crop the top-left 1x1 pixel and scale it to the whole output.
+    let mut w = ArgWriter::new();
+    w.new_id(25).object(20);
+    client.send(15, 1, &w);
+    let mut w = ArgWriter::new();
+    w.i32(0).i32(0).i32(256).i32(256);
+    client.send(25, 1, &w);
+    let mut w = ArgWriter::new();
+    w.i32(8).i32(8);
+    client.send(25, 2, &w);
+    let mut w = ArgWriter::new();
+    w.object(31).i32(0).i32(0);
+    client.send(20, 1, &w);
+    client.send(20, 6, &ArgWriter::new());
+    expect_message(&mut client, 31, 0);
+    let frame = handle.snapshot();
+    assert_eq!(frame.pixel(0, 0), Some([255, 0, 0, 255]));
+    assert_eq!(frame.pixel(7, 7), Some([255, 0, 0, 255]));
+
+    // Crop the full 2x2 buffer and scale to 8x8: each source pixel maps to a
+    // 4x4 destination quadrant.
+    let mut w = ArgWriter::new();
+    w.i32(0).i32(0).i32(512).i32(512);
+    client.send(25, 1, &w);
+    let mut w = ArgWriter::new();
+    w.object(31).i32(0).i32(0);
+    client.send(20, 1, &w);
+    client.send(20, 6, &ArgWriter::new());
+    expect_message(&mut client, 31, 0);
+    let frame = handle.snapshot();
+    assert_eq!(frame.pixel(0, 0), Some([255, 0, 0, 255]));
+    assert_eq!(frame.pixel(7, 0), Some([0, 255, 0, 255]));
+    assert_eq!(frame.pixel(0, 7), Some([0, 0, 255, 255]));
+    assert_eq!(frame.pixel(7, 7), Some([255, 255, 255, 255]));
+
+    // Single-pixel buffer scaled through the same viewport.
+    let mut w = ArgWriter::new();
+    w.i32(-256).i32(-256).i32(-256).i32(-256);
+    client.send(25, 1, &w);
+    let mut w = ArgWriter::new();
+    w.new_id(32)
+        .u32(0xffff_ffff)
+        .u32(0x8000_0000)
+        .u32(0)
+        .u32(0xffff_ffff);
+    client.send(16, 1, &w);
+    let mut w = ArgWriter::new();
+    w.object(32).i32(0).i32(0);
+    client.send(20, 1, &w);
+    client.send(20, 6, &ArgWriter::new());
+    expect_message(&mut client, 32, 0);
+    let frame = handle.snapshot();
+    assert_eq!(frame.pixel(0, 0), Some([255, 128, 0, 255]));
+    assert_eq!(frame.pixel(7, 7), Some([255, 128, 0, 255]));
+
+    // Fractional scale advertises 1.0 as 120.
+    let mut w = ArgWriter::new();
+    w.new_id(26).object(20);
+    client.send(23, 1, &w);
+    let scale = expect_message(&mut client, 26, 0);
+    let mut r = scale.reader();
+    assert_eq!(r.u32().unwrap(), 120);
+    r.expect_end().unwrap();
+
+    // Presentation feedback is delivered on the next presented frame.
+    let mut w = ArgWriter::new();
+    w.object(20).new_id(40);
+    client.send(17, 1, &w);
+    let mut w = ArgWriter::new();
+    w.new_id(41);
+    client.send(1, 0, &w);
+    expect_message(&mut client, 41, 0);
+    handle.mark_presented();
+    let presented = expect_message(&mut client, 40, 1);
+    let mut r = presented.reader();
+    for _ in 0..7 {
+        let _ = r.u32().unwrap();
+    }
+    r.expect_end().unwrap();
+
+    // Activation tokens are completed and can activate an existing surface.
+    let mut w = ArgWriter::new();
+    w.new_id(27);
+    client.send(19, 1, &w);
+    client.send(27, 3, &ArgWriter::new());
+    let done = expect_message(&mut client, 27, 0);
+    let mut r = done.reader();
+    let token = r.string().unwrap();
+    r.expect_end().unwrap();
+    assert!(!token.is_empty());
+    let mut w = ArgWriter::new();
+    w.string(&token).object(20);
+    client.send(19, 2, &w);
+    client.send(27, 4, &ArgWriter::new());
+    client.send(25, 0, &ArgWriter::new());
+    let mut w = ArgWriter::new();
+    w.new_id(42);
+    client.send(1, 0, &w);
+    expect_message(&mut client, 42, 0);
 
     handle.stop();
     drop(client);

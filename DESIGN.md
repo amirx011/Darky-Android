@@ -4,8 +4,8 @@
 Darky reuses the desktop Rust terminal engine, renderer and app state machine with a thin Java bootstrap layer (no Gradle/Kotlin):
 - `crates/darky-app` builds an `rlib` + `cdylib` (`libdarky_app.so`) loaded by `android.app.NativeActivity` via `android-activity`. Workspace crates: `darky-core`
   (PTY/session/config), `darky-term` (terminal engine), `darky-render` (GPU renderer), `darky-display` (in-process Wayland compositor) and `darky-rdp` (IronRDP).
-- `packaging/android/src/dev/darky/darky/` holds fifteen Java classes compiled with `javac -source 8 -target 8` and dexed with `d8`: `DarkyActivity` (thin
-  `NativeActivity` host/JNI boundary delegating to package-private helpers), `DarkyClipboardBridge`, `DarkyShareBridge`, `DarkySystemBridge`, `DarkyUiBridge`,
+- `packaging/android/src/dev/darky/darky/` holds seventeen Java classes compiled with `javac -source 8 -target 8` and dexed with `d8`: `DarkyActivity` (thin
+  `NativeActivity` host/JNI boundary delegating to package-private helpers), `DarkyAudioBridge` (guest ALSA FIFO → 48 kHz stereo `AudioTrack`), `DarkyClipboardBridge`, `DarkyShareBridge`, `DarkySystemBridge`, `DarkyUiBridge`,
   `DarkySessionBridge`, `DarkyImeBridge` (nested `DarkyImeView`), `DarkyInputConnectionBase`, `DarkyService`, `DarkyNotifications`, `DarkyClipboardProvider` (read-only
   content provider `dev.darky.darky.fileprovider`), `DarkyDocumentsProvider` (SAF `dev.darky.darky.documents` exposing guest `/root` with traversal guards),
   `DarkyCommandReceiver`, `DarkyBootReceiver` and `DarkyWidgetProvider`. Manifest: target API 36/min API 26, `extractNativeLibs="true"`, legacy external storage,
@@ -60,7 +60,8 @@ keyboard without a key event.
 ## Embedded Wayland/XWayland display and RDP
 - `crates/darky-display` is a pure-Rust Wayland server (unsafe confined to audited `shm.rs`/wake-pipe helpers; other crates forbid unsafe): wire codec, `wl_shm` pools
   with `SCM_RIGHTS` descriptor passing (memfd, file-backed fallback, 512 MiB cap, full stride/size validation), compact US XKB keymap, `xdg_wm_base`/`xdg_toplevel`,
-  `wl_subcompositor`, seat pointer/keyboard/touch, `text-input` and clipboard policy. Socket lives in a `0700` dir with mode `0600`; `mark_presented()` clears damage and
+  `wl_subcompositor`, viewporter scaling/cropping, single-pixel buffers, server-side decorations, presentation feedback, xdg activation, fractional scale, cursor
+  shapes, idle inhibit, seat pointer/keyboard/touch, `text-input` and clipboard policy. Socket lives in a `0700` dir with mode `0600`; `mark_presented()` clears damage and
   flushes frame callbacks. `darky-render` owns `DisplaySurface` (`DISPLAY_IMAGE_ID`), damaged-region uploads, `DisplayViewport` (1x–8x) and aspect-fit `DisplayGeometry`.
 - `TabKind` is `Terminal`, `LocalDisplay` or `RdpSession`; display tabs own no PTY and keep per-tab viewport/touch-mode/collapsed/ pointer state. Running panes draw the
   reserved image; stopped panes show a localized tap-to-start placeholder. The collapsible floating bar sits inside the pane above the keybar: **Hide/Show**,
@@ -90,8 +91,8 @@ keyboard without a key event.
   fallback), SSH drop-in `/etc/ssh/ssh_config.d/10-darky.conf` (keepalive 30s×3, ControlMaster, ControlPath `/tmp/ssh-%C`, ControlPersist 60s), profile/fish/zsh OSC 7/133
   hooks and terminfo entries. Guest `/` is the rootfs, `$HOME=/root`, apps `/run/darky`, cache `/var/cache/darky`, `/tmp` app temp, `/dev/shm` private; system/device dirs
   are bound in. Guest env: `HOME=/root`, `LANG=C.UTF-8`, `BROWSER=/usr/local/bin/darky-open-url`, `TZ`, `TERM`, `COLORTERM=truecolor`, `TERM_PROGRAM=darky`,
-  `EXTERNAL_STORAGE=/sdcard`, `DARKY_ANDROID_SOCKET=/run/darky/am.sock` and the display/XDG variables above. Launch wrapper waits for ready/fail markers and probes seccomp
-  once per runtime (`PROOT_NO_SECCOMP=1` only on failure).
+  `EXTERNAL_STORAGE=/sdcard`, `DARKY_ANDROID_SOCKET=/run/darky/am.sock` and the display/XDG variables above. Launch wrapper waits for ready/fail markers, exports
+  `PROOT_NO_SECCOMP=1` unconditionally, and execs proot. Guest audio uses a managed `/etc/asound.conf` FIFO read by `DarkyAudioBridge`.
 - Guest helper (`/usr/local/bin/darky`, 24 symlinks shared by Rust `HELPER_SYMLINKS` and `scripts/android-rootfs.py`, refreshed on install and `UpToDate`) uses `DKY1`
   framing (max 1 MiB, legacy NUL replies, 5 s timeouts, 32-queue/8 workers, `0700` dir/`0600` socket) over `/run/darky/am.sock`. Commands: `open-url clipboard-get
   clipboard-set setup-storage wake-lock wake-unlock rc share pick-file storage-get toast notification notification-cancel battery-status network-info media-scan dialog
@@ -112,7 +113,7 @@ keyboard without a key event.
 - Shells `bash`, `zsh`, `fish` are found in `/usr/bin` or `/bin` and stored in guest `~/.config/darky/shell`; installation uses guest `apt-get` only. Starship installs
   pinned 1.28.0 (musl, SHA-256, guest curl/tar, `/root/.local/bin/starship`, `--version` check); palette edits write atomically with backup/customisation preservation.
   Fastfetch config is seeded only when missing (mode `0600`) from active theme colors.
-- `scripts/build-android.sh` rejects 32-bit ABIs, checks 16 KB `PT_LOAD` alignment, stages assets, compiles 15 Java classes, links with `aapt2` (minSdk 26/targetSdk 36),
+- `scripts/build-android.sh` rejects 32-bit ABIs, checks 16 KB `PT_LOAD` alignment, stages assets, compiles 17 Java classes, links with `aapt2` (minSdk 26/targetSdk 36),
   stores native/guest files uncompressed, zipaligns `-P 16 4` and signs with `apksigner` (explicit keystore required unless `--allow-debug-sign`). CI runs workspace tests,
   clippy, script/helper/Java checks and an x86_64 Android 35 emulator smoke test. Distribution/signing: [`packaging/RELEASE.md`](packaging/RELEASE.md); trust model:
   [`SECURITY.md`](SECURITY.md), `docs/skills/security/SKILL.md`.

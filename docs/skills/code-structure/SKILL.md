@@ -52,3 +52,11 @@ or touching the Android Java layer.
   to the next file.
 - Never mix behavior changes with structural refactors; splits and extractions
   are strictly mechanical.
+
+## Documentation
+
+- Keep project docs (`README.md`, `DESIGN.md`, `SECURITY.md`, `docs/skills/`)
+  up to date and moving forward with the project: whenever behavior,
+  architecture, contracts, commands, configuration or UI changes, update the
+  affected docs in the same change. Correct or remove stale facts instead of
+  layering new notes on top.

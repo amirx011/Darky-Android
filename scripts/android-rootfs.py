@@ -59,7 +59,7 @@ BASE_IMAGE = (
     "sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747"
 )
 ROOTFS_FORMAT_REVISION = 5
-RUNTIME_REVISION = 17
+RUNTIME_REVISION = 18
 HELPER_REVISION = 4
 # The host-side proot used to prepare a freshly exported Debian base is built
 # from the same pinned sources as the Android runtime. Ubuntu 24.04's proot
@@ -144,6 +144,10 @@ DPkg::Post-Invoke { "/usr/local/sbin/darky-dpkg-hook"; };
 POLICY_RC_D = """#!/bin/sh
 exit 101
 """
+
+ASOUND_CONF = (ROOT / "packaging" / "android-audio" / "asound.conf").read_text(
+    encoding="utf-8"
+)
 
 DPKG_HOOK_SH = (ROOT / "packaging" / "hooks" / "darky-dpkg-hook.sh").read_text(encoding="utf-8")
 OSC7_SH = r"""# Darky: report CWD (OSC 7) and OSC 133 shell integration markers.
@@ -302,11 +306,13 @@ HELPER_SYMLINKS = (
 RUNTIME_CACHE_FILES = (
     "bin/proot",
     "libexec/proot/loader",
+    "libexec/darky/libasound_module_pcm_darky.so",
     "lib/libtalloc.so",
     "share/doc/darky-android/THIRD_PARTY_NOTICES.txt",
     "share/doc/darky-android/artifacts.txt",
 )
 RUNTIME_ZIP_FILES = (
+    "libexec/darky/libasound_module_pcm_darky.so",
     "share/doc/darky-android/THIRD_PARTY_NOTICES.txt",
     "share/doc/darky-android/artifacts.txt",
 )
@@ -736,9 +742,10 @@ def run_rootfs_command(
         "DEBIAN_FRONTEND=noninteractive",
     ]
     command += argv
-    # Keep proot's own seccomp acceleration enabled by default. The bundled
-    # proot patch handles Android's outer seccomp policy (SIGSYS) so there is
-    # no reason to trace every syscall unconditionally.
+    # This helper only runs on the build host while assembling the rootfs,
+    # where there is no Android application seccomp filter, so keep proot's
+    # accelerator enabled. Android guest launches set PROOT_NO_SECCOMP=1
+    # themselves.
     env = os.environ.copy()
     env.pop("PROOT_NO_SECCOMP", None)
     subprocess.run(command, env=env, check=True)
@@ -1201,6 +1208,7 @@ def apply_rootfs_config(rootfs: pathlib.Path, abi: str, debian_arch: str) -> Non
     )
     write_file(rootfs / "etc/hostname", "darky\n")
     write_file(rootfs / "etc/hosts", "127.0.0.1 localhost\n::1 localhost\n")
+    write_file(rootfs / "etc/asound.conf", ASOUND_CONF)
     ensure_root_entry(
         rootfs / "etc/passwd",
         "root:",
