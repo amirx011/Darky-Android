@@ -202,6 +202,7 @@ impl App {
                     | HitAction::MobileKey(_) => {
                         self.handle_hit(hit, x, y, event_loop);
                     }
+                    HitAction::Dock(_) => self.handle_hit(hit, x, y, event_loop),
                     HitAction::Noop => {}
                     _ => {
                         self.ui.tab_list_open = false;
@@ -229,6 +230,7 @@ impl App {
                         }
                     }
                     HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
+                    HitAction::Dock(_) => self.handle_hit(hit, x, y, event_loop),
                     _ => self.close_list(),
                 },
                 None => self.close_list(),
@@ -249,6 +251,7 @@ impl App {
                         }
                     }
                     HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
+                    HitAction::Dock(_) => self.handle_hit(hit, x, y, event_loop),
                     _ => self.close_palette(),
                 },
                 None => self.close_palette(),

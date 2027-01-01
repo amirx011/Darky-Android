@@ -42,11 +42,10 @@ impl KeybarLayout {
                     MobileKey::Alt,
                     MobileKey::Shift,
                     MobileKey::Tab,
-                    MobileKey::Left,
-                    MobileKey::Up,
-                    MobileKey::Down,
-                    MobileKey::Right,
+                    MobileKey::Copy,
+                    MobileKey::Paste,
                     MobileKey::Keyboard,
+                    MobileKey::More,
                 ],
                 vec![
                     MobileKey::Home,
@@ -54,9 +53,10 @@ impl KeybarLayout {
                     MobileKey::PgUp,
                     MobileKey::PgDn,
                     MobileKey::Delete,
-                    MobileKey::Copy,
-                    MobileKey::Paste,
-                    MobileKey::More,
+                    MobileKey::Left,
+                    MobileKey::Up,
+                    MobileKey::Down,
+                    MobileKey::Right,
                 ],
             ]],
         }
@@ -501,11 +501,10 @@ mod tests {
                 MobileKey::Alt,
                 MobileKey::Shift,
                 MobileKey::Tab,
-                MobileKey::Left,
-                MobileKey::Up,
-                MobileKey::Down,
-                MobileKey::Right,
+                MobileKey::Copy,
+                MobileKey::Paste,
                 MobileKey::Keyboard,
+                MobileKey::More,
             ]
         );
         assert_eq!(
@@ -516,9 +515,10 @@ mod tests {
                 MobileKey::PgUp,
                 MobileKey::PgDn,
                 MobileKey::Delete,
-                MobileKey::Copy,
-                MobileKey::Paste,
-                MobileKey::More,
+                MobileKey::Left,
+                MobileKey::Up,
+                MobileKey::Down,
+                MobileKey::Right,
             ]
         );
         let keys: Vec<MobileKey> = layout

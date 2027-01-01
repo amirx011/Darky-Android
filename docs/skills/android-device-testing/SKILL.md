@@ -33,6 +33,9 @@ Notes:
 - Use a physical device or Waydroid for manual testing. CI has a separate
   headless x86_64 emulator job for scripted smoke checks only.
 - Clean up temporary screenshots, logs and APKs after verification.
+- For Android dock/palette/settings changes, verify the dock checklist above
+  and check both touch and hardware/keyboard input; `cargo test` covers layout,
+  routing and rendering headlessly but not real device insets/IME/gestures.
 
 ## IME composing lifecycle invariants
 
@@ -85,6 +88,35 @@ After changes to IME/input behavior, verify:
    and key colors must follow the active app theme (including light/dark
    variants) and update after changing the theme. Do not overwrite an existing
    or empty user config.
+
+## Bottom dock, palette and Settings verification
+
+After changes to Android UI chrome, verify:
+
+1. **Dock layout:** the bottom dock shows **Terminal · Display · Hosts ·
+   Settings** with the active accent pill; it stays visible above the keybar
+   and while Settings or a non-modal overlay is open. Keybar stacks above the
+   dock and is hidden while Settings is open. On mobile the top toolbar has no
+   Settings button (Settings is reached only from the dock). Labels and tap
+   order mirror in Persian/RTL.
+2. **Navigation:** **Terminal** returns from Display/Settings and clears
+   overlays; **Display** switches to/creates a display tab; **Hosts** opens the
+   unified SSH/RDP list (tapping it again keeps the list/query/selection);
+   **Settings** opens/toggles the full-page opaque panel. Modal dialogs
+   (storage prompt, guest setup, help, TOFU/credentials) still block dock taps.
+3. **Palette split:** the main palette lists only the 10 common commands
+   (new tab/display, search, settings, paste, copy, select all, clear, hints,
+   snippets); **Settings → Commands** lists the remaining catalog in 44dp rows
+   and executing a row closes Settings and runs the command. Android hides
+   `font_next`; desktop keeps it.
+4. **IME and chrome:** while the soft keyboard is visible the dock disappears
+   completely (no reserved height, drawing or hits) and the keybar sits
+   directly above the IME; hiding the keyboard restores the dock with the
+   keybar above it. Palette/list/tab-list backdrops and toasts stop above the
+   keybar/dock; the display pane bar stays above the keybar.
+5. **Keybar layout:** default rows are two aligned even-column 9-key rows
+   (`Esc Ctrl Alt Shift Tab Copy Paste Kbd More` and `Home End PgUp PgDn Del
+   Left Up Down Right`); tapping keys still reaches the shell/IME.
 
 ## Phase 3 and Phase 4 verification checklists
 
@@ -147,13 +179,14 @@ adb shell input motionevent UP X Y
 The long-press threshold is `TOUCH_LONG_PRESS = 450ms`; repeatable keys repeat
 every `KEYBAR_REPEAT_INTERVAL = 65ms`.
 
-Reference coordinates for a 1080×2340 layout (verify against the current UI
-before relying on them):
+Measure tap coordinates from a fresh screenshot before relying on them; the
+keybar/dock heights scale with display density and change with IME visibility.
 
-- Keybar row 1, y≈1165: `Esc` x62, `Ctrl` x168, `Alt` x272, `Shift` x384,
-  `Tab` x498, left x603, up x705, down x806, right x908, `Kbd` x1014.
-- Keybar row 2, y≈1269: `Home` x84, `End` x219, `PgUp` x349, `PgDn` x491,
-  `Del` x618, `Copy` x743, `Paste` x884, more x1013.
+- With the keyboard hidden the keybar sits directly above the 56dp dock, which
+  splits the width into four equal slots: Terminal, Display, Hosts, Settings.
+  With the IME visible the dock is gone and the keybar sits at the top of the IME.
+- Keybar defaults are two even-column 9-key rows: row 1 `Esc Ctrl Alt Shift Tab
+  Copy Paste Kbd More`; row 2 `Home End PgUp PgDn Del Left Up Down Right`.
 - `Del` is mapped to forward-delete: place the cursor before the text before
   testing deletion.
 

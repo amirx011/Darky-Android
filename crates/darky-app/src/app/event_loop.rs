@@ -223,6 +223,7 @@ impl ApplicationHandler for App {
                         rtl,
                         insets,
                         keybar_rows,
+                        self.ui.mobile_keyboard,
                     )
                 };
                 let cell_w = layout.cell_w.max(1.0);

@@ -194,70 +194,78 @@ impl<'a> FrameBuilder<'a> {
             )
         };
 
-        // Settings toggle.
-        let settings_x = ox + if rtl { margin } else { w - margin - hit_btn };
-        let settings_rect = Rect::new(settings_x, btn_y, hit_btn, hit_btn);
-        let settings_hover = self.hovered(&settings_rect);
-        let settings_bg = visual_rect(settings_rect);
-        if self.ui.settings_open {
-            self.rounded(
-                settings_bg.x,
-                settings_bg.y,
-                settings_bg.w,
-                settings_bg.h,
-                8.0 * s,
-                self.colors.accent_bg,
-            );
-        } else if settings_hover {
-            self.rounded(
-                settings_bg.x,
-                settings_bg.y,
-                settings_bg.w,
-                settings_bg.h,
-                8.0 * s,
-                self.colors.control_bg_hover,
-            );
-        }
-        let icon_color = if self.ui.settings_open {
-            col(self.colors.accent, 1.0)
-        } else if settings_hover {
-            col(self.colors.fg, 1.0)
+        // Settings toggle. Mobile already exposes Settings in the bottom
+        // dock, so the toolbar keeps only tab/search/palette controls there.
+        let settings_x = if mobile {
+            ox + if rtl { margin } else { w - margin - hit_btn }
         } else {
-            self.colors.muted
+            let settings_x = ox + if rtl { margin } else { w - margin - hit_btn };
+            let settings_rect = Rect::new(settings_x, btn_y, hit_btn, hit_btn);
+            let settings_hover = self.hovered(&settings_rect);
+            let settings_bg = visual_rect(settings_rect);
+            if self.ui.settings_open {
+                self.rounded(
+                    settings_bg.x,
+                    settings_bg.y,
+                    settings_bg.w,
+                    settings_bg.h,
+                    8.0 * s,
+                    self.colors.accent_bg,
+                );
+            } else if settings_hover {
+                self.rounded(
+                    settings_bg.x,
+                    settings_bg.y,
+                    settings_bg.w,
+                    settings_bg.h,
+                    8.0 * s,
+                    self.colors.control_bg_hover,
+                );
+            }
+            let icon_color = if self.ui.settings_open {
+                col(self.colors.accent, 1.0)
+            } else if settings_hover {
+                col(self.colors.fg, 1.0)
+            } else {
+                self.colors.muted
+            };
+            // Sliders icon: three lines with knobs.
+            let cx = settings_rect.center_x();
+            let cy = icon_cy;
+            let line_w = 12.0 * s;
+            let knobs = [-2.8f32, 1.8, -1.0];
+            for (i, k) in knobs.iter().enumerate() {
+                let ly = cy - 4.2 * s + i as f32 * 4.2 * s;
+                self.rounded(
+                    cx - line_w * 0.5,
+                    ly - 0.7 * s,
+                    line_w,
+                    1.4 * s,
+                    0.7 * s,
+                    icon_color,
+                );
+                let kx = cx + *k * s;
+                self.rounded(
+                    kx - 1.8 * s,
+                    ly - 1.8 * s,
+                    3.6 * s,
+                    3.6 * s,
+                    1.8 * s,
+                    icon_color,
+                );
+            }
+            if settings_hover {
+                let label = self.msg().settings;
+                self.tooltip_under(settings_rect, label);
+            }
+            self.register(settings_rect, HitAction::SettingsToggle, None);
+            settings_x
         };
-        // Sliders icon: three lines with knobs.
-        let cx = settings_rect.center_x();
-        let cy = icon_cy;
-        let line_w = 12.0 * s;
-        let knobs = [-2.8f32, 1.8, -1.0];
-        for (i, k) in knobs.iter().enumerate() {
-            let ly = cy - 4.2 * s + i as f32 * 4.2 * s;
-            self.rounded(
-                cx - line_w * 0.5,
-                ly - 0.7 * s,
-                line_w,
-                1.4 * s,
-                0.7 * s,
-                icon_color,
-            );
-            let kx = cx + *k * s;
-            self.rounded(
-                kx - 1.8 * s,
-                ly - 1.8 * s,
-                3.6 * s,
-                3.6 * s,
-                1.8 * s,
-                icon_color,
-            );
-        }
-        if settings_hover {
-            let label = self.msg().settings;
-            self.tooltip_under(settings_rect, label);
-        }
-        self.register(settings_rect, HitAction::SettingsToggle, None);
 
         // New tab button.
-        let new_x = if rtl {
+        let new_x = if mobile {
+            settings_x
+        } else if rtl {
             settings_x + hit_btn + icon_gap
         } else {
             settings_x - icon_gap - hit_btn
@@ -581,5 +589,6 @@ impl<'a> FrameBuilder<'a> {
     }
 }
 
+mod dock;
 mod keybar;
 mod tabs;

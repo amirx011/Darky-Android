@@ -613,4 +613,19 @@ impl App {
             label: "Unicode / emoji picker",
         },
     ];
+
+    /// Most-used commands kept directly in the main-screen palette; the
+    /// remaining catalog lives in Settings → Commands.
+    pub(crate) const PALETTE_COMMON_IDS: [&str; 10] = [
+        "new_tab",
+        "new_display",
+        "search",
+        "settings",
+        "paste",
+        "copy",
+        "select_all",
+        "clear",
+        "hints",
+        "snippets",
+    ];
 }

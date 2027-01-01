@@ -158,6 +158,7 @@ impl App {
                 rtl,
                 insets,
                 keybar_rows,
+                self.ui.mobile_keyboard,
             )
         };
         layout.corner_radius = if cfg!(target_os = "android") || window.is_maximized() {
@@ -375,6 +376,18 @@ impl App {
             password_len: prompt.password.len(),
             focus: prompt.focus,
         });
+        let dock_active = if self.ui.settings_open {
+            DockDestination::Settings
+        } else if self
+            .list_mode
+            .is_some_and(|mode| matches!(mode, ListMode::SshHosts | ListMode::RdpHosts))
+        {
+            DockDestination::Hosts
+        } else if self.display_active() {
+            DockDestination::Display
+        } else {
+            DockDestination::Terminal
+        };
         let overlays = FrameOverlays {
             search: search_overlay,
             palette: palette_overlay,
@@ -396,6 +409,7 @@ impl App {
             list: list_overlay,
             broadcast: !matches!(self.broadcast, BroadcastMode::Off),
             zoomed,
+            dock_active,
         };
         let active_display_source_id = self.tabs.get(self.active).and_then(|tab| match tab.kind {
             TabKind::LocalDisplay => Some(0),

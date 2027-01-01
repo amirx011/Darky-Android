@@ -1,6 +1,53 @@
     use super::*;
 
     #[test]
+    fn dock_switches_tabs_settings_and_hosts_without_resetting_open_hosts() {
+        let mut app = App::new_for_test();
+        app.tabs.push(crate::test_tab(1, 1));
+        let mut display = crate::test_tab(2, 2);
+        display.kind = TabKind::LocalDisplay;
+        app.tabs.push(display);
+        app.active = 0;
+
+        app.handle_dock(DockDestination::Display);
+        assert!(app.display_active());
+        assert_eq!(app.active, 1);
+
+        app.handle_dock(DockDestination::Settings);
+        assert!(app.ui.settings_open);
+        app.handle_dock(DockDestination::Settings);
+        assert!(app.ui.settings_open, "active Settings dock tap keeps it open");
+
+        app.open_palette();
+        app.search_open = true;
+        app.hints_open = true;
+        app.ui.tab_list_open = true;
+        app.handle_dock(DockDestination::Terminal);
+        assert!(!app.ui.settings_open);
+        assert!(!app.display_active());
+        assert_eq!(app.active, 0);
+        assert!(!app.palette_open);
+        assert!(!app.search_open);
+        assert!(!app.hints_open);
+        assert!(!app.ui.tab_list_open);
+
+        app.handle_dock(DockDestination::Settings);
+        app.handle_dock(DockDestination::Hosts);
+        assert!(!app.ui.settings_open);
+        assert_eq!(app.list_mode, Some(ListMode::SshHosts));
+        app.list_query = "prod".to_string();
+        app.list_selected = 3;
+        app.handle_dock(DockDestination::Hosts);
+        assert_eq!(app.list_mode, Some(ListMode::SshHosts));
+        assert_eq!(app.list_query, "prod");
+        assert_eq!(app.list_selected, 3);
+
+        app.handle_dock(DockDestination::Display);
+        assert_eq!(app.list_mode, None);
+        assert!(!app.palette_open);
+    }
+
+    #[test]
     fn resizing_refreshes_open_hints_and_clears_stale_pick() {
         let mut app = App::new_for_test();
         let mut tab = crate::test_tab(1, 1);
@@ -38,6 +85,7 @@
             bg_alpha: 1.0,
             mobile: false,
             keybar: Rect::new(0.0, 320.0, 160.0, 0.0),
+            dock: Rect::new(0.0, 320.0, 160.0, 0.0),
         };
         app.resize_panes(
             &[(app.tabs[0].id, Rect::new(0.0, 0.0, 160.0, 280.0))],

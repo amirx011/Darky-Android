@@ -98,9 +98,13 @@ impl<'a> FrameBuilder<'a> {
             let overflow = (content - avail_w).max(0.0);
             max_scroll = max_scroll.max(overflow);
             if overflow <= 0.0 && !out.is_empty() {
-                let extra = (avail_w - content) / out.len() as f32;
+                // Even columns keep key sizes consistent and align rows with
+                // the same key count instead of stretching labels differently.
+                let key_w = ((avail_w - gap * out.len().saturating_sub(1) as f32)
+                    / out.len() as f32)
+                    .max(1.0);
                 for spec in &mut out {
-                    spec.width += extra;
+                    spec.width = key_w;
                 }
             }
             specs.push(out);
