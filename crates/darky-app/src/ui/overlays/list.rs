@@ -528,7 +528,9 @@ impl<'a> FrameBuilder<'a> {
         let visible = items.len().saturating_sub(first).min(visible_rows);
         for row in 0..visible {
             let index = first + row;
-            let label = items[index].clone();
+            let label = items[index].label.clone();
+            let group_label = items[index].group_label.clone();
+            let new_group = index == 0 || items[index - 1].group_label != group_label;
             let ry = divider_y + 6.0 * s + row as f32 * row_h;
             let rect = Rect::new(x + 8.0 * s, ry, w - 16.0 * s, row_h);
             if index == selected {
@@ -541,19 +543,52 @@ impl<'a> FrameBuilder<'a> {
                     self.colors.accent_bg,
                 );
             }
+            if new_group && !group_label.is_empty() && index != 0 && row == 0 {
+                self.quad(
+                    x + pad,
+                    ry,
+                    w - 2.0 * pad,
+                    1.0 * s,
+                    self.colors.border,
+                );
+            }
             let row_clip = Some((x + pad, ry, x + w - pad, ry + row_h));
+            let group_w = if group_label.is_empty() {
+                0.0
+            } else {
+                self.measure_w(&group_label, FontFamily::Ui, 10.0 * s)
+            };
+            if !group_label.is_empty() {
+                let gx = if rtl {
+                    x + pad
+                } else {
+                    x + w - pad - group_w
+                };
+                self.text_aligned(
+                    Rect::new(gx, ry, group_w, row_h),
+                    &group_label,
+                    10.0 * s,
+                    self.colors.muted,
+                    FontFamily::Ui,
+                    false,
+                    if rtl { Align::Start } else { Align::End },
+                    row_clip,
+                );
+            }
+            let label_left = if rtl { x + w - pad - group_w - 8.0 * s } else { rect.x + 10.0 * s };
+            let label_w = (rect.w - 20.0 * s - group_w - 8.0 * s).max(10.0);
             self.text_aligned(
                 Rect::new(
-                    rect.x + 10.0 * s,
+                    if rtl { label_left - label_w } else { label_left },
                     ry + (row_h - 13.0 * s * 1.35) * 0.5,
-                    rect.w - 20.0 * s,
+                    label_w,
                     13.0 * s * 1.35,
                 ),
                 &label,
                 13.0 * s,
                 col(self.colors.fg, 0.97),
                 FontFamily::Ui,
-                false,
+                index == selected,
                 align,
                 row_clip,
             );

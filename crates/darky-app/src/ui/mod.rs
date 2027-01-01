@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
 mod bidi;
+mod hosts;
 mod layout;
 mod overlays;
 mod settings;
@@ -182,13 +183,15 @@ impl<'a> FrameBuilder<'a> {
         if !self.layout.mobile {
             return self.layout.height;
         }
-        if self.layout.keybar.h > 0.0 {
+        let safe_bottom = (self.layout.height - self.layout.insets.bottom).max(0.0);
+        let chrome_top = if self.layout.keybar.h > 0.0 {
             self.layout.keybar.y.max(0.0)
         } else if self.layout.dock.h > 0.0 {
             self.layout.dock.y.max(0.0)
         } else {
             self.layout.height
-        }
+        };
+        chrome_top.min(safe_bottom)
     }
 
     pub(crate) fn has_text_input_overlay(&self) -> bool {
@@ -452,6 +455,7 @@ impl<'a> FrameBuilder<'a> {
         let full = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
         self.ui.hits.clear();
         self.ui.panel_rect = None;
+        self.ui.hosts_panel_rect = None;
         self.ui.term_rect = None;
         self.ui.tooltip_rect = None;
         self.ui.grid = None;
@@ -514,7 +518,19 @@ impl<'a> FrameBuilder<'a> {
             self.draw_hints_overlay();
         }
         if let Some(panel) = self.layout.panel {
-            self.draw_settings(panel);
+            if self.overlays.hosts.is_some() {
+                self.draw_hosts(panel);
+            } else {
+                self.draw_settings(panel);
+            }
+        }
+        if self
+            .overlays
+            .hosts
+            .as_ref()
+            .is_some_and(|overlay| overlay.editor.is_some())
+        {
+            self.with_overlay_layer(|fb| fb.draw_hosts_editor_overlay());
         }
         if self.overlays.search.is_some() {
             self.draw_search_bar();
@@ -546,15 +562,20 @@ impl<'a> FrameBuilder<'a> {
         if self.ui.android_help {
             self.with_overlay_layer(|fb| fb.draw_android_help_modal(full));
         }
-        if self.ui.android_storage_prompt {
+        #[cfg(target_os = "android")]
+        let guest_setup = crate::android::guest_setup_view();
+        #[cfg(target_os = "android")]
+        let guest_setup_active = guest_setup.active || guest_setup.error.is_some();
+        #[cfg(not(target_os = "android"))]
+        let guest_setup_active = false;
+        // The storage dialog yields to the first-run guest setup prompt. Drawing
+        // both at once stacked two cards on top of each other on first launch.
+        if self.ui.android_storage_prompt && !guest_setup_active {
             self.with_overlay_layer(|fb| fb.draw_android_storage_modal());
         }
         #[cfg(target_os = "android")]
-        {
-            let setup = crate::android::guest_setup_view();
-            if setup.active || setup.error.is_some() {
-                self.with_overlay_layer(|fb| fb.draw_guest_setup_modal(full, setup));
-            }
+        if guest_setup_active {
+            self.with_overlay_layer(|fb| fb.draw_guest_setup_modal(full, guest_setup));
         }
         self.with_overlay_layer(|fb| fb.draw_tooltip());
         self.with_overlay_layer(|fb| fb.draw_toast());

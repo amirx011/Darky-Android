@@ -54,11 +54,63 @@ pub struct SearchOverlay {
     pub current: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct PaletteOverlayItem {
+    pub label: String,
+    pub group_label: String,
+}
+
 pub struct PaletteOverlay {
     pub query: String,
-    pub items: Vec<String>,
+    pub items: Vec<PaletteOverlayItem>,
     pub selected: usize,
     pub rename: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostRowView {
+    pub name: String,
+    pub sub: String,
+    pub detail: String,
+    pub badges: Vec<String>,
+    pub config: bool,
+    pub confirm_delete: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostFieldView {
+    pub field: HostFormField,
+    pub label: String,
+    pub value: String,
+    pub placeholder: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostToggleView {
+    pub field: HostFormField,
+    pub label: String,
+    pub checked: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostEditorOverlay {
+    pub title: String,
+    pub fields: Vec<HostFieldView>,
+    pub toggles: Vec<HostToggleView>,
+    pub focus: HostFormField,
+    pub error: Option<String>,
+    pub editing: bool,
+    pub note: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostsOverlay {
+    pub tab: HostsTab,
+    pub query: String,
+    pub search_focus: bool,
+    pub rows: Vec<HostRowView>,
+    pub notice: Option<(String, bool)>,
+    pub editor: Option<HostEditorOverlay>,
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +187,7 @@ pub struct FrameOverlays<'a> {
     pub selection_extras: &'a [(String, HitAction)],
     pub hints: Option<HintsOverlay>,
     pub list: Option<ListOverlay>,
+    pub hosts: Option<HostsOverlay>,
     pub broadcast: bool,
     pub zoomed: bool,
     /// Selected item highlighted in the Android bottom dock.

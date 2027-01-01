@@ -40,6 +40,7 @@ pub(crate) fn settings_scroll_from_delta(
 /// Row heights (in logical pixels before DPI scaling) for the scrollable
 /// overlays. Shared by rendering and touch-drag scrolling so a drag advances
 /// exactly one row per row height.
+pub(crate) const HOSTS_ROW_HEIGHT: f32 = 116.0;
 pub(crate) const PALETTE_ROW_HEIGHT: f32 = 32.0;
 pub(crate) const LIST_OVERLAY_ROW_HEIGHT: f32 = 40.0;
 pub(crate) const TAB_LIST_ROW_HEIGHT: f32 = 36.0;
@@ -113,8 +114,6 @@ pub(crate) fn clamp_selection_to_window(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ListMode {
     Snippets,
-    SshHosts,
-    RdpHosts,
     Unicode,
 }
 
@@ -124,17 +123,11 @@ pub(crate) struct ListEntry {
     pub(crate) sub: String,
     pub(crate) value: String,
     pub(crate) auto_enter: bool,
-    /// Direct argument vector (SSH bookmarks) used instead of typing `value`.
-    pub(crate) argv: Option<Vec<String>>,
-    /// Saved RDP bookmark backing this entry, if any.
-    pub(crate) rdp_host: Option<snippets::RdpHost>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ListAction {
     Send { text: String, enter: bool },
-    Ssh { label: String, argv: Vec<String> },
-    Rdp { host: snippets::RdpHost },
     InsertGlyph(String),
     CopyGlyph(String),
 }
@@ -145,21 +138,6 @@ pub(crate) fn list_action(mode: ListMode, entry: &ListEntry, copy: bool) -> List
             text: entry.value.clone(),
             enter: entry.auto_enter,
         },
-        ListMode::SshHosts | ListMode::RdpHosts => {
-            if let Some(host) = entry.rdp_host.clone() {
-                ListAction::Rdp { host }
-            } else if let Some(argv) = entry.argv.clone() {
-                ListAction::Ssh {
-                    label: entry.label.clone(),
-                    argv,
-                }
-            } else {
-                ListAction::Send {
-                    text: entry.value.clone(),
-                    enter: true,
-                }
-            }
-        }
         ListMode::Unicode => {
             if copy {
                 ListAction::CopyGlyph(entry.value.clone())
@@ -293,7 +271,6 @@ pub(crate) fn list_entries_for(
     mode: ListMode,
     raw_query: &str,
     data: &snippets::SnippetsFile,
-    ssh_config_hosts: &[snippets::SshHost],
 ) -> Vec<ListEntry> {
     let query = raw_query.trim().to_lowercase();
     let mut entries: Vec<ListEntry> = match mode {
@@ -309,56 +286,8 @@ pub(crate) fn list_entries_for(
                 },
                 value: snippet.command.clone(),
                 auto_enter: snippet.auto_enter,
-                argv: None,
-                rdp_host: None,
             })
             .collect(),
-        ListMode::SshHosts | ListMode::RdpHosts => {
-            let mut entries = Vec::new();
-            if mode == ListMode::SshHosts {
-                let mut hosts = data.ssh_hosts.clone();
-                for host in ssh_config_hosts {
-                    if !hosts.iter().any(|existing| existing.name == host.name) {
-                        hosts.push(host.clone());
-                    }
-                }
-                entries.extend(hosts.into_iter().map(|host| {
-                    let command = host.command_for(host.sftp);
-                    let argv = host.argv_for(host.sftp);
-                    ListEntry {
-                        label: host.name,
-                        sub: command.clone(),
-                        value: command,
-                        auto_enter: true,
-                        argv: Some(argv),
-                        rdp_host: None,
-                    }
-                }));
-            }
-            entries.extend(data.rdp_hosts.iter().cloned().map(|host| {
-                let target = host.effective_hostname();
-                let mut parts = Vec::new();
-                if let Some(user) = host.effective_username() {
-                    parts.push(format!("{user}@{target}"));
-                } else {
-                    parts.push(target.to_string());
-                }
-                parts.push(format!("port={}", host.effective_port()));
-                if let Some(ssh) = host.ssh_host.as_deref() {
-                    parts.push(format!("ssh={ssh}"));
-                }
-                let sub = format!("RDP  ·  {}", parts.join(" "));
-                ListEntry {
-                    label: host.name.clone(),
-                    sub: sub.clone(),
-                    value: sub,
-                    auto_enter: true,
-                    argv: None,
-                    rdp_host: Some(host),
-                }
-            }));
-            entries
-        }
         ListMode::Unicode => {
             let mut list = Vec::new();
             if let Some(ch) = unicode_picker::parse_codepoint_entry(raw_query.trim()) {
@@ -374,8 +303,6 @@ pub(crate) fn list_entries_for(
                         sub: format!("U+{:04X}", cp),
                         value: glyph,
                         auto_enter: false,
-                        argv: None,
-                        rdp_host: None,
                     });
                 }
             }
@@ -386,8 +313,6 @@ pub(crate) fn list_entries_for(
                     sub: format!("U+{:04X}", cp),
                     value: entry.glyph.to_string(),
                     auto_enter: false,
-                    argv: None,
-                    rdp_host: None,
                 });
             }
             list

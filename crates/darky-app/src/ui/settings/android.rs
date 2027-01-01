@@ -16,10 +16,10 @@ impl<'a> FrameBuilder<'a> {
         self.register(full, HitAction::Noop, None);
 
         let safe = self.modal_safe_rect();
-        let pad = 20.0 * s;
+        let pad = 22.0 * s;
         let card_w = (430.0 * s).min((safe.w - 24.0 * s).max(180.0));
         let content_w = (card_w - 2.0 * pad).max(60.0);
-        let body_size = 11.0 * s;
+        let body_size = 12.5 * s;
         let line_h = body_size * 1.4;
         let failed = setup.error.is_some();
         let title = if failed {
@@ -39,15 +39,15 @@ impl<'a> FrameBuilder<'a> {
         };
         let text_h = line_h * (error_lines.len().max(hint_lines.len()) as f32);
         let bar_h = 12.0 * s;
-        let btn_h = 34.0 * s;
+        let btn_h = 46.0 * s;
         let max_card_h = (safe.h - 24.0 * s).max(1.0);
         let card_h = (pad
-            + 24.0 * s
+            + 28.0 * s
             + line_h
-            + 10.0 * s
+            + 12.0 * s
             + text_h
-            + 16.0 * s
-            + if failed { btn_h + 12.0 * s } else { bar_h }
+            + 18.0 * s
+            + if failed { btn_h + 14.0 * s } else { bar_h }
             + pad)
             .min(max_card_h);
         let card = Rect::new(
@@ -79,9 +79,9 @@ impl<'a> FrameBuilder<'a> {
         let align = if rtl { Align::End } else { Align::Start };
         let mut y = card.y + pad;
         self.text_aligned(
-            Rect::new(x, y, content_w, 22.0 * s),
+            Rect::new(x, y, content_w, 26.0 * s),
             title,
-            15.0 * s,
+            16.0 * s,
             if failed {
                 col(c.accent, 1.0)
             } else {
@@ -92,7 +92,7 @@ impl<'a> FrameBuilder<'a> {
             align,
             clip,
         );
-        y += 24.0 * s;
+        y += 28.0 * s;
         let status = if failed {
             String::new()
         } else {
@@ -113,9 +113,9 @@ impl<'a> FrameBuilder<'a> {
                 align,
                 clip,
             );
-            y += line_h + 10.0 * s;
+            y += line_h + 12.0 * s;
         } else {
-            y += 6.0 * s;
+            y += 8.0 * s;
         }
         if failed {
             let button_y = card.bottom() - pad - btn_h;
@@ -228,15 +228,15 @@ impl<'a> FrameBuilder<'a> {
         self.register(full, HitAction::Noop, None);
 
         let safe = self.modal_safe_rect();
-        let pad = 18.0 * s;
+        let pad = 20.0 * s;
         let card_w = (440.0 * s).min((safe.w - 24.0 * s).max(180.0));
         let content_w = (card_w - 2.0 * pad).max(60.0);
-        let title_size = 15.0 * s;
-        let body_size = 11.0 * s;
-        let line_h = body_size * 1.35;
-        let paragraph_gap = 6.0 * s;
-        let btn_h = 34.0 * s;
-        let btn_gap = 8.0 * s;
+        let title_size = 16.0 * s;
+        let body_size = 12.0 * s;
+        let line_h = body_size * 1.4;
+        let paragraph_gap = 8.0 * s;
+        let btn_h = 46.0 * s;
+        let btn_gap = 10.0 * s;
 
         let intro = self.wrap_text(
             msg.android_guide_intro,
@@ -262,7 +262,7 @@ impl<'a> FrameBuilder<'a> {
             body_size,
             content_w,
         );
-        let mut content_h = 28.0 * s;
+        let mut content_h = 32.0 * s;
         for lines in [&intro, &step1, &step2, &step3] {
             content_h += lines.len() as f32 * line_h + paragraph_gap;
         }
@@ -297,7 +297,7 @@ impl<'a> FrameBuilder<'a> {
         let align = if rtl { Align::End } else { Align::Start };
         let mut y = card.y + pad;
         self.text_aligned(
-            Rect::new(content_x, y, content_w, 24.0 * s),
+            Rect::new(content_x, y, content_w, 28.0 * s),
             msg.android_guide_title,
             title_size,
             col(c.fg, 1.0),
@@ -306,7 +306,7 @@ impl<'a> FrameBuilder<'a> {
             align,
             content_clip,
         );
-        y += 28.0 * s;
+        y += 32.0 * s;
         for (lines, color) in [
             (&intro, col(c.fg, 0.82)),
             (&step1, col(c.fg, 0.96)),

@@ -447,7 +447,20 @@ impl App {
             HitAction::DisplayRightClick => self.send_display_right_click(),
             HitAction::DisplayZoomReset => self.reset_display_zoom(),
             HitAction::DisplayClose => {
-                if self.display_active() {
+                let local_display_running = self
+                    .tabs
+                    .get(self.active)
+                    .is_some_and(|tab| tab.kind.is_local_display())
+                    && crate::display::is_running();
+                if local_display_running {
+                    let msg = messages(self.lang);
+                    crate::display::stop();
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.clear_display_surface();
+                    }
+                    self.show_toast(msg.local_display_stopped_toast, false);
+                    self.request_redraw();
+                } else if self.display_active() {
                     self.close_tab(self.active);
                     self.after_tab_closed(event_loop);
                 }
@@ -482,7 +495,7 @@ impl App {
                 if let Some((tab_id, host)) = current {
                     self.open_rdp_credential_modal_at(host, Some(tab_id));
                 } else {
-                    self.open_list(ListMode::RdpHosts);
+                    self.open_hosts(HostsTab::Rdp);
                 }
                 self.request_redraw();
             }
@@ -812,10 +825,19 @@ impl App {
                 self.request_redraw();
             }
             HitAction::Dock(dest) => self.handle_dock(dest),
-            HitAction::SettingsCommand(id) => {
-                self.close_settings();
-                self.execute_palette(&id);
-            }
+            HitAction::HostsClose => self.close_hosts(),
+            HitAction::HostsTab(tab) => self.hosts_set_tab(tab),
+            HitAction::HostsSearchFocus => self.hosts_focus_search(),
+            HitAction::HostsSearchClear => self.hosts_clear_search(),
+            HitAction::HostsAdd => self.hosts_open_add(),
+            HitAction::HostsConnect(index) => self.hosts_connect(index),
+            HitAction::HostsEdit(index) => self.hosts_open_edit(index),
+            HitAction::HostsDelete(index) => self.hosts_delete(index),
+            HitAction::HostsEditorField(field) => self.hosts_focus_field(field),
+            HitAction::HostsEditorToggle(field) => self.hosts_toggle_field(field),
+            HitAction::HostsEditorSave => self.hosts_save_editor(),
+            HitAction::HostsEditorCancel => self.hosts_cancel_editor(),
+            HitAction::HostsEditorDelete => self.hosts_editor_delete(),
             HitAction::HintPick(index) => {
                 if self.hints_open && index < self.hint_matches.len() {
                     self.hint_picked = Some(index);

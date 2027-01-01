@@ -80,6 +80,36 @@ impl App {
             }
             return true;
         }
+        if self.ui.hosts_open {
+            if let Some(editor) = self.hosts_editor.as_ref() {
+                let focus = editor.focus;
+                match code {
+                    KITTY_KEY_ESCAPE => self.hosts_cancel_editor(),
+                    KITTY_KEY_ENTER => self.hosts_save_editor(),
+                    KITTY_KEY_BACKSPACE => self.hosts_backspace(),
+                    KITTY_KEY_TAB => self.hosts_cycle_focus(!shift),
+                    KITTY_KEY_UP => self.hosts_cycle_focus(false),
+                    KITTY_KEY_DOWN => self.hosts_cycle_focus(true),
+                    _ if focus.is_toggle() && code == 32 => {
+                        self.hosts_toggle_field(focus);
+                    }
+                    _ => {}
+                }
+            } else {
+                match code {
+                    KITTY_KEY_ESCAPE => self.hosts_escape(),
+                    KITTY_KEY_BACKSPACE => self.hosts_backspace(),
+                    KITTY_KEY_TAB => {
+                        let next = self.ui.hosts_tab.other();
+                        self.hosts_set_tab(next);
+                    }
+                    KITTY_KEY_UP => self.hosts_scroll_by_rows(-1.0),
+                    KITTY_KEY_DOWN => self.hosts_scroll_by_rows(1.0),
+                    _ => {}
+                }
+            }
+            return true;
+        }
         if self.ui.settings_open {
             if code == KITTY_KEY_ESCAPE {
                 self.close_settings();
@@ -274,6 +304,7 @@ impl App {
             || self.ui.theme_menu_open
             || self.ui.starship_menu_open
             || self.ui.settings_open
+            || (self.ui.hosts_open && (self.hosts_editor.is_some() || self.ui.hosts_search_focus))
             || self.pending_paste.is_some()
             || self.pending_clipboard_read.is_some()
             || self.pending_zmodem.is_some()
@@ -348,6 +379,7 @@ impl App {
             || self.ui.theme_menu_open
             || self.ui.starship_menu_open
             || self.ui.settings_open
+            || self.ui.hosts_open
             || self.pending_paste.is_some()
             || self.pending_clipboard_read.is_some()
             || self.pending_zmodem.is_some()
@@ -414,6 +446,11 @@ impl App {
         if filtered.is_empty() {
             return;
         }
+        if self.ui.hosts_open {
+            self.hosts_append_text(&filtered);
+            self.request_redraw();
+            return;
+        }
         if self.search_open {
             self.search_query.push_str(&filtered);
             self.recompute_search();
@@ -454,6 +491,15 @@ impl App {
             if let Some(clip) = self.clipboard_fetch() {
                 self.append_overlay_text(&clip);
             }
+        } else if ctrl && letter == 'u' && self.ui.hosts_open {
+            if self.hosts_editor.is_some() {
+                if let Some(editor) = self.hosts_editor.as_mut() {
+                    editor.clear_focus();
+                }
+            } else {
+                self.hosts_clear_search();
+            }
+            self.request_redraw();
         } else if ctrl && letter == 'u' && self.list_mode.is_some() {
             self.list_query.clear();
             self.list_selected = 0;
@@ -487,6 +533,13 @@ impl App {
             return;
         }
         if self.has_rdp_tofu() {
+            self.clear_mobile_key_mods();
+            return;
+        }
+        if self.ui.hosts_open {
+            if !self.overlay_ime_shortcut(text) {
+                self.hosts_append_text(text);
+            }
             self.clear_mobile_key_mods();
             return;
         }

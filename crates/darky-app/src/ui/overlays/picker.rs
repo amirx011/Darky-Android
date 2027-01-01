@@ -523,7 +523,7 @@ impl<'a> FrameBuilder<'a> {
     /// Draw an overlay text input, appending the IME preedit and a visible
     /// caret. The tail is kept in view so long queries stay readable.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_input_tail(
+    pub(crate) fn draw_input_tail(
         &mut self,
         rect: Rect,
         query: &str,

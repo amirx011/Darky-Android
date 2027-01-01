@@ -3,6 +3,19 @@ use super::*;
 impl<'a> FrameBuilder<'a> {
     pub(crate) fn draw_topbar(&mut self) {
         let s = self.s();
+        let mobile = self.layout.mobile;
+        let focused_display = self
+            .panes
+            .iter()
+            .any(|pane| pane.focused && pane.kind.is_display());
+        let page_open =
+            self.layout.panel.is_some() || self.ui.settings_open || self.ui.hosts_open;
+        // Mobile pages (Settings, Hosts) and Display own the full viewport
+        // below the status bar; the terminal tab strip belongs to terminals.
+        if mobile && (page_open || focused_display) {
+            self.ui.topbar_rect = None;
+            return;
+        }
         let ox = self.layout.content_x();
         let w = self.layout.content_w();
         let title_h = self.layout.titlebar_h;
@@ -13,16 +26,13 @@ impl<'a> FrameBuilder<'a> {
         let c = self.colors;
         let rtl = self.layout.rtl;
 
-        let mobile = self.layout.mobile;
         self.ui.topbar_rect = Some(Rect::new(ox, top, w, h));
         // First bar: the window title bar shares the terminal page colour.
         if !mobile {
             self.quad(ox, top, w, title_h, col(c.bg, self.layout.bg_alpha));
         }
-        // Second bar shares the terminal background; only the bottom border
-        // separates it from the viewport.
+        // Second bar shares the terminal background; tonal separation only.
         self.quad(ox, tool_y, w, tool_h, col(c.bg, self.layout.bg_alpha));
-        self.quad(ox, top + h - 1.0 * s, w, 1.0 * s, c.control_border);
 
         let margin = if mobile { 4.0 * s } else { 10.0 * s };
 
@@ -458,10 +468,11 @@ impl<'a> FrameBuilder<'a> {
                     HitAction::ZoomToggle,
                 ));
             }
-            let pill_h = 24.0 * s;
+            let pill_h = 28.0 * s;
             let pill_y = tool_y + (tool_h - pill_h) * 0.5;
-            let pill_font = 10.5 * s;
+            let pill_font = 11.0 * s;
             let pill_gap = 6.0 * s;
+            let pill_pad = 12.0 * s;
             let min_tabs_w = 72.0 * s;
             for (label, rgb, action) in pills {
                 let total_w = (tabs_right - tabs_left).max(0.0);
@@ -470,10 +481,15 @@ impl<'a> FrameBuilder<'a> {
                     break;
                 }
                 let natural_tw = self.measure_w(&label, FontFamily::Ui, pill_font);
-                let natural_pw = natural_tw + 16.0 * s;
+                let natural_pw = natural_tw + pill_pad * 2.0;
                 let pw = natural_pw.min(usable);
                 let shown = if natural_pw > pw {
-                    self.elide(&label, FontFamily::Ui, pill_font, (pw - 16.0 * s).max(1.0))
+                    self.elide(
+                        &label,
+                        FontFamily::Ui,
+                        pill_font,
+                        (pw - pill_pad * 2.0).max(1.0),
+                    )
                 } else {
                     label.clone()
                 };
@@ -493,19 +509,25 @@ impl<'a> FrameBuilder<'a> {
                     pill_y,
                     pw,
                     pill_h,
-                    6.0 * s,
+                    9.0 * s,
                     col(rgb, 0.18),
                     1.0 * s,
                     col(rgb, 0.85),
                 );
-                self.text(
-                    px + 8.0 * s,
-                    pill_y + (pill_h - pill_font * 1.35) * 0.5,
+                let text_rect = Rect::new(
+                    px + pill_pad,
+                    pill_y,
+                    (pw - pill_pad * 2.0).max(1.0),
+                    pill_h,
+                );
+                self.text_aligned(
+                    text_rect,
+                    &shown,
                     pill_font,
                     col(rgb, 1.0),
                     FontFamily::Ui,
-                    &shown,
                     true,
+                    if rtl { Align::End } else { Align::Start },
                     Some(pill_clip),
                 );
                 self.register(Rect::new(px, pill_y, pw, pill_h), action, None);

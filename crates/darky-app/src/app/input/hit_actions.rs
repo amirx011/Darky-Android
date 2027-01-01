@@ -117,13 +117,27 @@ impl App {
     }
 
     pub(super) fn overlay_touch_active(&self) -> bool {
-        self.palette_open || self.list_mode.is_some() || self.ui.tab_list_open
+        self.ui.hosts_open
+            || self.palette_open
+            || self.list_mode.is_some()
+            || self.ui.tab_list_open
+    }
+
+    pub(crate) fn hosts_scroll_by_rows(&mut self, rows: f32) {
+        let step = crate::HOSTS_ROW_HEIGHT * self.ui_scale() * rows;
+        let next = (self.ui.hosts_scroll + step).clamp(0.0, self.ui.max_hosts_scroll.max(0.0));
+        if (next - self.ui.hosts_scroll).abs() > 0.01 {
+            self.ui.hosts_scroll = next;
+            self.request_redraw();
+        }
     }
 
     /// Logical row height of the topmost scrollable overlay, scaled to
     /// physical pixels for touch-drag distance conversion.
     pub(super) fn overlay_touch_row_height(&self) -> f32 {
-        let logical = if self.ui.tab_list_open {
+        let logical = if self.ui.hosts_open {
+            crate::HOSTS_ROW_HEIGHT
+        } else if self.ui.tab_list_open {
             TAB_LIST_ROW_HEIGHT
         } else if self.list_mode.is_some() {
             LIST_OVERLAY_ROW_HEIGHT
@@ -135,6 +149,10 @@ impl App {
 
     pub(crate) fn scroll_overlay_by_rows(&mut self, rows: isize) {
         if rows == 0 {
+            return;
+        }
+        if self.ui.hosts_open {
+            self.hosts_scroll_by_rows(rows as f32);
             return;
         }
         if self.ui.tab_list_open {
@@ -190,6 +208,57 @@ impl App {
 
     pub(super) fn handle_overlay_touch_tap(&mut self, x: f32, y: f32, event_loop: &dyn ActiveEventLoop) {
         let hit = self.ui.hit_at(x, y).cloned();
+        if self.ui.hosts_open {
+            if self.hosts_editor.is_some() {
+                match hit {
+                    Some(hit) => match hit.action {
+                        HitAction::HostsEditorField(_)
+                        | HitAction::HostsEditorToggle(_)
+                        | HitAction::HostsEditorSave
+                        | HitAction::HostsEditorCancel
+                        | HitAction::HostsEditorDelete
+                        | HitAction::HostsClose
+                        | HitAction::Dock(_)
+                        | HitAction::MobileKey(_) => {
+                            self.handle_hit(hit, x, y, event_loop);
+                        }
+                        HitAction::Noop => {
+                            #[cfg(target_os = "android")]
+                            if !self.ui.mobile_keyboard {
+                                self.set_soft_keyboard(true);
+                            }
+                        }
+                        _ => self.hosts_cancel_editor(),
+                    },
+                    None => self.hosts_cancel_editor(),
+                }
+            } else {
+                if let Some(hit) = hit {
+                    match hit.action {
+                        HitAction::HostsClose
+                        | HitAction::HostsTab(_)
+                        | HitAction::HostsSearchFocus
+                        | HitAction::HostsSearchClear
+                        | HitAction::HostsAdd
+                        | HitAction::HostsConnect(_)
+                        | HitAction::HostsEdit(_)
+                        | HitAction::HostsDelete(_)
+                        | HitAction::Dock(_)
+                        | HitAction::MobileKey(_) => {
+                            self.handle_hit(hit, x, y, event_loop);
+                        }
+                        HitAction::Noop => {
+                            #[cfg(target_os = "android")]
+                            if !self.ui.mobile_keyboard {
+                                self.set_soft_keyboard(true);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return;
+        }
         if self.ui.tab_list_open {
             match hit {
                 Some(hit) => match hit.action {

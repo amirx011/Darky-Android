@@ -2,8 +2,10 @@ use super::*;
 
 mod android;
 mod appearance;
-mod commands;
 mod controls;
+mod dropdown;
+mod rows;
+mod system;
 mod terminal;
 
 impl<'a> FrameBuilder<'a> {
@@ -24,12 +26,6 @@ impl<'a> FrameBuilder<'a> {
         };
         self.quad_clip = None;
         self.quad(panel.x, panel.y, panel.w, panel.h, col(c_bg, panel_alpha));
-        let border_x = if self.layout.rtl {
-            panel.right() - 1.0 * s
-        } else {
-            panel.x
-        };
-        self.quad(border_x, panel.y, 1.0 * s, panel.h, self.colors.border);
         self.ui.panel_rect = Some(panel);
 
         let rtl = self.layout.rtl;
@@ -42,7 +38,6 @@ impl<'a> FrameBuilder<'a> {
         let pad = 16.0 * s;
         let inner_x = panel.x + pad;
         let inner_w = (panel.w - 2.0 * pad - 4.0 * s).max(10.0);
-        let label_x = if rtl { inner_x + inner_w } else { inner_x };
 
         // Build dropdown data before mutating the frame builder. Colour
         // families are separate from the appearance mode: each swatch shows
@@ -117,17 +112,17 @@ impl<'a> FrameBuilder<'a> {
             ),
         };
 
-        // Fixed header and tab bar; only the tab body below scrolls.
-        let header_h = 48.0 * s;
-        let tabs_h = 34.0 * s;
-        let body_y = panel.y + header_h + tabs_h + 12.0 * s;
+        // Compact app bar + underline tabs; only the tab body below scrolls.
+        let header_h = 50.0 * s;
+        let tabs_h = 38.0 * s;
+        let body_y = panel.y + header_h + tabs_h + 8.0 * s;
         let header_clip = Rect::new(panel.x, panel.y, panel.w, header_h);
         let body = Rect::new(panel.x, body_y, panel.w, (panel.bottom() - body_y).max(1.0));
         let clip = body;
         self.quad_clip = Some(body);
 
         let mut anchors = SettingsAnchors::default();
-        let mut y = body.y + 14.0 * s - self.ui.settings_scroll;
+        let mut y = body.y + 12.0 * s - self.ui.settings_scroll;
         match self.ui.settings_tab {
             SettingsTab::Appearance => self.draw_settings_appearance(
                 &mut y,
@@ -142,7 +137,7 @@ impl<'a> FrameBuilder<'a> {
             SettingsTab::Terminal => {
                 self.draw_settings_terminal(&mut y, inner_x, inner_w, clip)
             }
-            SettingsTab::Commands => self.draw_settings_commands(&mut y, inner_x, inner_w, clip),
+            SettingsTab::System => self.draw_settings_system(&mut y, inner_x, inner_w, clip),
         }
         y += 8.0 * s;
 
@@ -156,14 +151,14 @@ impl<'a> FrameBuilder<'a> {
 
         // Scrollbar.
         if max_scroll > 0.0 {
-            let bar_w = 3.0 * s;
+            let bar_w = 4.0 * s;
             let bar_x = if rtl {
-                panel.x + 3.0 * s
+                panel.x + 4.0 * s
             } else {
-                panel.right() - 6.0 * s
+                panel.right() - 8.0 * s
             };
-            let bar_y = body.y + 6.0 * s;
-            let bar_h = (body.h - 12.0 * s).max(1.0);
+            let bar_y = body.y + 8.0 * s;
+            let bar_h = (body.h - 16.0 * s).max(1.0);
             self.rounded(
                 bar_x,
                 bar_y,
@@ -186,13 +181,19 @@ impl<'a> FrameBuilder<'a> {
         }
 
         // Fixed header: title and close button.
-        let title_size = 15.0 * s;
+        let title_size = 17.0 * s;
         let title = msg.settings_title;
         let title_w = self.measure_w(title, FontFamily::Ui, title_size);
-        let title_x = if rtl { label_x - title_w } else { label_x };
+        let title_h = 24.0 * s;
+        let title_y = panel.y + (header_h - title_h) * 0.5;
+        let title_x = if rtl {
+            inner_x + inner_w - title_w
+        } else {
+            inner_x
+        };
         self.text(
             title_x,
-            panel.y + 14.0 * s,
+            title_y,
             title_size,
             fg,
             FontFamily::Ui,
@@ -200,14 +201,14 @@ impl<'a> FrameBuilder<'a> {
             true,
             Some(header_clip.tuple()),
         );
-        let close_sz = 26.0 * s;
+        let close_sz = 44.0 * s;
         let close_rect = Rect::new(
             if rtl {
                 inner_x
             } else {
                 inner_x + inner_w - close_sz
             },
-            panel.y + 10.0 * s,
+            panel.y + (header_h - close_sz) * 0.5,
             close_sz,
             close_sz,
         );
@@ -218,14 +219,14 @@ impl<'a> FrameBuilder<'a> {
                 close_rect.y,
                 close_rect.w,
                 close_rect.h,
-                7.0 * s,
+                12.0 * s,
                 self.colors.control_bg_hover,
             );
         }
         self.text_aligned(
             close_rect,
             "×",
-            14.0 * s,
+            22.0 * s,
             if close_hover { fg } else { muted },
             FontFamily::Ui,
             false,
@@ -237,75 +238,59 @@ impl<'a> FrameBuilder<'a> {
         }
         self.register(close_rect, HitAction::SettingsClose, Some(header_clip));
 
-        // Tab bar: segmented pill switcher.
+        // Tab bar: slim underline tabs (no enclosing pill or border).
         let track = Rect::new(inner_x, panel.y + header_h, inner_w, tabs_h);
-        self.bordered(
-            track.x,
-            track.y,
-            track.w,
-            track.h,
-            10.0 * s,
-            self.colors.control_bg,
-            1.0 * s,
-            self.colors.control_border,
-        );
-        let tab_pad = 3.0 * s;
-        let tab_w = (track.w - tab_pad * 2.0) / 3.0;
+        let tab_w = track.w / 3.0;
         let tabs = [
             (SettingsTab::Appearance, msg.tab_appearance),
             (SettingsTab::Terminal, msg.tab_terminal),
-            (SettingsTab::Commands, msg.tab_commands),
+            (SettingsTab::System, msg.tab_system),
         ];
         for (idx, (tab, label)) in tabs.iter().enumerate() {
             let tx = if rtl {
-                track.right() - tab_pad - (idx as f32 + 1.0) * tab_w
+                track.right() - (idx as f32 + 1.0) * tab_w
             } else {
-                track.x + tab_pad + idx as f32 * tab_w
+                track.x + idx as f32 * tab_w
             };
-            let rect = Rect::new(
-                tx,
-                track.y + tab_pad,
-                tab_w,
-                (track.h - tab_pad * 2.0).max(1.0),
-            );
+            let rect = Rect::new(tx, track.y, tab_w, track.h);
             let active = self.ui.settings_tab == *tab;
             let hovered = self.hovered(&rect);
-            if active {
-                self.bordered(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    8.0 * s,
-                    self.colors.accent_bg,
-                    1.0 * s,
-                    col(accent, 0.55),
-                );
-            } else if hovered {
+            let shown = self.elide(label, FontFamily::Ui, 13.0 * s, (tab_w - 12.0 * s).max(10.0));
+            if hovered && !active {
                 self.rounded(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    8.0 * s,
-                    self.colors.control_bg_hover,
+                    rect.x + 3.0 * s,
+                    rect.y + 3.0 * s,
+                    rect.w - 6.0 * s,
+                    rect.h - 8.0 * s,
+                    9.0 * s,
+                    col(self.colors.fg, 0.05),
                 );
             }
-            let shown = self.elide(label, FontFamily::Ui, 10.5 * s, (tab_w - 8.0 * s).max(10.0));
             self.text_aligned(
                 rect,
                 &shown,
-                10.5 * s,
+                13.0 * s,
                 if active {
                     col(accent, 1.0)
                 } else {
-                    col(self.colors.fg, 0.85)
+                    col(self.colors.fg, 0.72)
                 },
                 FontFamily::Ui,
                 active,
                 Align::Center,
                 Some(track.tuple()),
             );
+            if active {
+                let uw = (self.measure_w(&shown, FontFamily::Ui, 13.0 * s) + 8.0 * s).min(tab_w - 16.0 * s);
+                self.rounded(
+                    rect.center_x() - uw * 0.5,
+                    rect.bottom() - 3.0 * s,
+                    uw,
+                    2.5 * s,
+                    1.25 * s,
+                    col(accent, 1.0),
+                );
+            }
             self.register(rect, HitAction::SettingsTab(*tab), None);
         }
 
@@ -347,36 +332,31 @@ impl<'a> FrameBuilder<'a> {
     ) {
         let s = self.s();
         let msg = self.msg();
-        let fg = col(self.colors.fg, 1.0);
         let accent = self.colors.accent;
-        let btn_h = 38.0 * s;
-        let gap = 10.0 * s;
+        let btn_h = 40.0 * s;
+        let gap = 8.0 * s;
 
         let reset_rect = Rect::new(inner_x, *y, inner_w, btn_h);
         let reset_hover = self.hovered(&reset_rect);
-        self.bordered(
-            reset_rect.x,
-            reset_rect.y,
-            reset_rect.w,
-            reset_rect.h,
-            10.0 * s,
-            if reset_hover {
-                self.colors.control_bg_hover
-            } else {
-                self.colors.control_bg
-            },
-            1.0 * s,
-            if reset_hover {
-                col(accent, 0.4)
-            } else {
-                self.colors.control_border
-            },
-        );
+        if reset_hover {
+            self.rounded(
+                reset_rect.x,
+                reset_rect.y,
+                reset_rect.w,
+                reset_rect.h,
+                10.0 * s,
+                self.colors.control_bg_hover,
+            );
+        }
         self.text_aligned(
             reset_rect,
             msg.reset_defaults,
-            11.5 * s,
-            fg,
+            12.5 * s,
+            if reset_hover {
+                col(accent, 1.0)
+            } else {
+                col(self.colors.fg, 0.72)
+            },
             FontFamily::Ui,
             false,
             Align::Center,
@@ -402,11 +382,11 @@ impl<'a> FrameBuilder<'a> {
         _panel: Rect,
     ) {
         let s = self.s();
-        let label_color = col(self.colors.fg, 0.92);
-        let size = 11.5 * s;
+        let label_color = col(self.colors.fg, 0.94);
+        let size = 12.5 * s;
         let label_w = self.measure_w(label, FontFamily::Ui, size);
         let val_w = self.measure_w(value_text, FontFamily::Ui, size);
-        let ly = *y + 1.0 * s;
+        let ly = *y + 2.0 * s;
         if rtl {
             self.text(
                 label_x - label_w,
@@ -450,8 +430,8 @@ impl<'a> FrameBuilder<'a> {
                 Some(clip.tuple()),
             );
         }
-        let track_y = *y + 24.0 * s;
-        let track_h = 4.0 * s;
+        let track_y = *y + 30.0 * s;
+        let track_h = 6.0 * s;
         let track = Rect::new(inner_x, track_y, inner_w, track_h);
         let (min, max) = kind.range();
         let t = if value.is_finite() && max > min {
@@ -459,13 +439,13 @@ impl<'a> FrameBuilder<'a> {
         } else {
             0.0
         };
-        let full_track = Rect::new(inner_x, track_y - 16.0 * s, inner_w, 36.0 * s);
+        let full_track = Rect::new(inner_x, track_y - 14.0 * s, inner_w, 36.0 * s);
         self.rounded(
             track.x,
             track.y,
             track.w,
             track.h,
-            2.0 * s,
+            3.0 * s,
             self.colors.track,
         );
         let fill_w = (track.w * t).max(track.h);
@@ -474,10 +454,10 @@ impl<'a> FrameBuilder<'a> {
             track.y,
             fill_w.min(track.w),
             track.h,
-            2.0 * s,
+            3.0 * s,
             col(self.colors.accent, 0.95),
         );
-        let knob_size = 12.0 * s;
+        let knob_size = 14.0 * s;
         let knob_min = track.x - knob_size * 0.5 + 2.0 * s;
         let knob_max = (track.right() - knob_size * 0.5 - 2.0 * s).max(knob_min);
         let knob_x = (track.x + track.w * t - knob_size * 0.5).clamp(knob_min, knob_max);
@@ -491,6 +471,6 @@ impl<'a> FrameBuilder<'a> {
             col(self.colors.fg, 1.0),
         );
         self.register(full_track, HitAction::Slider(kind), Some(clip));
-        *y += 42.0 * s;
+        *y += 50.0 * s;
     }
 }

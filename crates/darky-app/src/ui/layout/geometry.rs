@@ -197,7 +197,8 @@ pub(crate) fn panel_and_term_rects_rows(
     );
     let content_x = insets.left;
     let content_w = (width - insets.left - insets.right).max(1.0);
-    let top = insets.top + topbar_h;
+    // Mobile Settings/Hosts are full pages without the terminal topbar.
+    let top = insets.top + if mobile && settings_open { 0.0 } else { topbar_h };
     let body_h = (height - top - keybar_h - dock_h - insets.bottom).max(1.0);
     let settings_w = (340.0 * scale).min(content_w * 0.92);
     let settings_overlay = mobile || content_w < 760.0 * scale;
@@ -340,7 +341,7 @@ pub(crate) fn selection_colors(theme: &ThemeDef) -> ([u8; 3], [u8; 3]) {
 }
 
 /// Logical height of one dropdown menu row before DPI scaling.
-pub(crate) const DROPDOWN_ITEM_HEIGHT: f32 = 30.0;
+pub(crate) const DROPDOWN_ITEM_HEIGHT: f32 = 44.0;
 /// Logical inner padding of a dropdown menu before DPI scaling.
 pub(crate) const DROPDOWN_MENU_PAD: f32 = 4.0;
 
