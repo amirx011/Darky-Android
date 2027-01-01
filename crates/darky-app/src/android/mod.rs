@@ -387,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_wrapper_only_disables_seccomp_as_fallback() {
+    fn launch_wrapper_always_disables_seccomp() {
         let dir = std::env::temp_dir().join(format!(
             "darky-wrapper-{}-{}",
             std::process::id(),
@@ -413,12 +413,12 @@ mod tests {
         };
         write_launch_wrapper(&paths).unwrap();
         let script = fs::read_to_string(&paths.launch_wrapper).unwrap();
-        assert!(script.contains("PROBE_OK"));
-        assert!(script.contains("PROBE_OFF"));
-        assert!(script.contains("export PROOT_NO_SECCOMP=1"));
-        // Seccomp stays enabled unless the first-run probe explicitly fails.
-        assert!(script.contains("if [ -f \"$PROBE_OFF\" ]; then export PROOT_NO_SECCOMP=1; fi"));
-        assert!(!script.contains("\nexport PROOT_NO_SECCOMP=1\nexec"));
+        assert!(script.contains("while [ ! -f \"$READY\" ]"));
+        assert!(script.contains("export PROOT_NO_SECCOMP=1\nexec \"$@\""));
+        // No first-run probe or marker file may re-enable proot seccomp.
+        assert!(!script.contains("PROBE"));
+        assert!(!script.contains(".darky-proot-seccomp"));
+        assert!(!script.contains("mkdir"));
         let _ = fs::remove_dir_all(&dir);
     }
 

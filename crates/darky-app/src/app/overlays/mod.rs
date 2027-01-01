@@ -187,8 +187,9 @@ impl App {
         }
         let needle = self.palette_query.to_lowercase();
         let lang = self.lang;
-        self.palette_filtered = Self::PALETTE_COMMANDS
+        self.palette_filtered = Self::PALETTE_COMMON_IDS
             .iter()
+            .filter_map(|id| Self::PALETTE_COMMANDS.iter().find(|cmd| cmd.id == *id))
             .copied()
             .filter(|cmd| !(cfg!(target_os = "android") && cmd.id == "font_next"))
             .map(|mut cmd| {

@@ -4,7 +4,7 @@ type PlaceholderGroups = HashMap<(u32, u32), Vec<(u64, usize, PlaceholderInfo)>>
 type PlaceholderOrigins = HashMap<(u32, u32), (u64, usize)>;
 
 #[allow(unused_imports)]
-pub use geometry::{TITLEBAR_BASE_H, TOOLBAR_BASE_H, KEYBAR_BASE_H, keybar_rows_height, topbar_heights, compute_layout, mix_rgb};
+pub use geometry::{TITLEBAR_BASE_H, TOOLBAR_BASE_H, KEYBAR_BASE_H, DOCK_BASE_H, keybar_rows_height, topbar_heights, compute_layout, mix_rgb};
 #[allow(unused_imports)]
 pub(crate) use geometry::{resolve_placement_origin, collect_placeholders, MAX_MEASURE_CACHE, titlebar_logo_rect, panel_and_term_rects_rows, snapped_layout_metrics, snapped_cell_width, rgb_f32, col, selection_colors, DROPDOWN_ITEM_HEIGHT, DROPDOWN_MENU_PAD, dropdown_menu_rect, dropdown_visible_items};
 
@@ -93,9 +93,19 @@ pub enum MobileKey {
     ReadOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockDestination {
+    Terminal,
+    Display,
+    Hosts,
+    Settings,
+}
+
 #[derive(Clone, Debug)]
 pub enum HitAction {
     NewTab,
+    Dock(DockDestination),
+    SettingsCommand(String),
     CloseTab(usize),
     SelectTab(usize),
     SettingsToggle,
@@ -192,8 +202,6 @@ pub enum HitAction {
     BroadcastToggle,
     ZoomToggle,
     FlowResume(usize),
-    #[allow(dead_code)]
-    PaletteCommand(String),
     HintPick(usize),
     HintOpen(usize),
     HintCopy(usize),
@@ -247,6 +255,7 @@ pub enum SettingsTab {
     #[default]
     Appearance,
     Terminal,
+    Commands,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,6 +465,8 @@ pub struct Layout {
     pub mobile: bool,
     /// Rect of the Android on-screen key bar (empty on desktop).
     pub keybar: Rect,
+    /// Rect of the Android bottom dock (empty on desktop).
+    pub dock: Rect,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

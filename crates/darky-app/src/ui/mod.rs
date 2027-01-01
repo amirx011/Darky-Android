@@ -176,6 +176,21 @@ impl<'a> FrameBuilder<'a> {
         self.overlay_layer = prev;
     }
 
+    /// Top of the Android bottom chrome (keybar when visible, otherwise the
+    /// dock). Used to keep overlays and toasts above the navigation dock.
+    pub(crate) fn bottom_chrome_limit(&self) -> f32 {
+        if !self.layout.mobile {
+            return self.layout.height;
+        }
+        if self.layout.keybar.h > 0.0 {
+            self.layout.keybar.y.max(0.0)
+        } else if self.layout.dock.h > 0.0 {
+            self.layout.dock.y.max(0.0)
+        } else {
+            self.layout.height
+        }
+    }
+
     pub(crate) fn has_text_input_overlay(&self) -> bool {
         self.overlays.search.is_some()
             || self.overlays.palette.is_some()
@@ -490,6 +505,7 @@ impl<'a> FrameBuilder<'a> {
         if self.layout.mobile {
             self.draw_display_bar();
             self.draw_keybar();
+            self.draw_dock();
         }
         if let Some(selection) = self.overlays.selection {
             self.draw_selection_overlay(selection);

@@ -137,4 +137,6 @@ pub struct FrameOverlays<'a> {
     pub list: Option<ListOverlay>,
     pub broadcast: bool,
     pub zoomed: bool,
+    /// Selected item highlighted in the Android bottom dock.
+    pub dock_active: DockDestination,
 }

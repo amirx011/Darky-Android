@@ -2,6 +2,7 @@ use super::*;
 
 mod android;
 mod appearance;
+mod commands;
 mod controls;
 mod terminal;
 
@@ -14,7 +15,13 @@ impl<'a> FrameBuilder<'a> {
         self.ui.dropdown_visible = 0;
         self.ui.dropdown_total = 0;
         let c_bg = self.colors.panel_bg;
-        let panel_alpha = if self.colors.light { 0.94 } else { 0.92 };
+        let panel_alpha = if self.layout.mobile {
+            1.0
+        } else if self.colors.light {
+            0.94
+        } else {
+            0.92
+        };
         self.quad_clip = None;
         self.quad(panel.x, panel.y, panel.w, panel.h, col(c_bg, panel_alpha));
         let border_x = if self.layout.rtl {
@@ -135,6 +142,7 @@ impl<'a> FrameBuilder<'a> {
             SettingsTab::Terminal => {
                 self.draw_settings_terminal(&mut y, inner_x, inner_w, clip)
             }
+            SettingsTab::Commands => self.draw_settings_commands(&mut y, inner_x, inner_w, clip),
         }
         y += 8.0 * s;
 
@@ -242,10 +250,11 @@ impl<'a> FrameBuilder<'a> {
             self.colors.control_border,
         );
         let tab_pad = 3.0 * s;
-        let tab_w = (track.w - tab_pad * 2.0) / 2.0;
+        let tab_w = (track.w - tab_pad * 2.0) / 3.0;
         let tabs = [
             (SettingsTab::Appearance, msg.tab_appearance),
             (SettingsTab::Terminal, msg.tab_terminal),
+            (SettingsTab::Commands, msg.tab_commands),
         ];
         for (idx, (tab, label)) in tabs.iter().enumerate() {
             let tx = if rtl {

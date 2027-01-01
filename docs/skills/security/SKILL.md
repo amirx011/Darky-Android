@@ -67,11 +67,13 @@ rootfs staging, supply chain, release workflows or unsafe code.
   `dialog`, `rc-intent-enable`, `rc-intent-disable`, `display`, `xwayland`)
   are foreground-gated, while non-sensitive commands (`toast`, `notification`,
   `battery-status`, `network-info`, `version`, `help`) remain allowed in the
-  background. Background guest children spawned via
-  `spawn_android_guest_background` (XWayland and Android RDP SSH tunnels)
-  always set host `PROOT_NO_SECCOMP=1`; the foreground interactive shell
-  launch wrapper only sets `PROOT_NO_SECCOMP=1` if its one-time seccomp probe
-  fails.
+  background. Every guest launch sets host `PROOT_NO_SECCOMP=1`: the shared
+  launch environment and the foreground interactive shell launch wrapper both
+  export it unconditionally. Proot's seccomp accelerator can corrupt guest
+  heap state when combined with Android's outer application seccomp filter
+  (observed with verbose media players such as mpv), while the bundled proot
+  patch still rewrites legacy syscalls trapped by the outer filter using
+  ptrace stops.
 - **`darky-display` (Phase 3):** the compositor uses a private runtime
   directory (`0700`) and Wayland socket (`0600`), caps `wl_shm` mappings at
   512 MiB, rejects dimension/stride arithmetic overflow and checks `fstat`
@@ -81,9 +83,8 @@ rootfs staging, supply chain, release workflows or unsafe code.
   `0600`. XWayland is started only on explicit `xwayland start` as rootful
   `:0 -noreset -auth`, writes no cookies outside the runtime directory, and
   clears only Darky-owned stale guest `/tmp/.X0-lock` and
-  `/tmp/.X11-unix/X0` on start/stop. Background guest children always set host
-  `PROOT_NO_SECCOMP=1`, while the foreground interactive shell launch wrapper
-  sets it only when its one-time seccomp probe fails.
+  `/tmp/.X11-unix/X0` on start/stop. Background guest children and foreground
+  shells all run with host `PROOT_NO_SECCOMP=1`.
 - **`darky-rdp` (Phase 4):** crate is `#![forbid(unsafe_code)]`. Host keys use
   mandatory TOFU SHA-256 verification before `connect_finalize` and are stored
   atomically in `known_rdp_hosts.json`. `RdpCredentials` and `SecretBuffer`

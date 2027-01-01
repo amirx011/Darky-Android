@@ -17,11 +17,7 @@ impl<'a> FrameBuilder<'a> {
             .iter()
             .map(|item| (item.label.clone(), item.sub.clone()))
             .collect();
-        let backdrop_h = if self.layout.mobile && self.layout.keybar.h > 0.0 {
-            self.layout.keybar.y.max(0.0)
-        } else {
-            self.layout.height
-        };
+        let backdrop_h = self.bottom_chrome_limit();
         let area = Rect::new(0.0, 0.0, self.layout.width, backdrop_h);
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.35]);
         self.register(area, HitAction::OverlayClose, None);
@@ -181,11 +177,7 @@ impl<'a> FrameBuilder<'a> {
             .min(self.layout.width - 16.0 * s)
             .max(48.0 * s);
         let x = (self.layout.width - w) * 0.5;
-        let bottom_limit = if self.layout.mobile {
-            self.layout.keybar.y
-        } else {
-            self.layout.height
-        };
+        let bottom_limit = self.bottom_chrome_limit();
         let y = (bottom_limit - h - 14.0 * s).max(self.layout.insets.top + 8.0 * s);
         let border = if is_error {
             [0.95, 0.45, 0.45, 0.85]
@@ -394,11 +386,7 @@ impl<'a> FrameBuilder<'a> {
         let items = palette.items.clone();
         let selected = palette.selected;
         let rename = palette.rename;
-        let backdrop_h = if self.layout.mobile && self.layout.keybar.h > 0.0 {
-            self.layout.keybar.y.max(0.0)
-        } else {
-            self.layout.height
-        };
+        let backdrop_h = self.bottom_chrome_limit();
         let area = Rect::new(0.0, 0.0, self.layout.width, backdrop_h);
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.35]);
         self.register(area, HitAction::PaletteClose, None);

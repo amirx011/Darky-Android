@@ -216,6 +216,14 @@ impl App {
                     }
                     return;
                 }
+                // The Android bottom dock stays usable above transient
+                // overlays and full-page settings.
+                if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                    if matches!(hit.action, HitAction::Dock(_)) {
+                        self.handle_hit(hit, x, y, event_loop);
+                        return;
+                    }
+                }
                 if self.palette_open {
                     if let Some(hit) = self.ui.hit_at(x, y).cloned() {
                         match hit.action {

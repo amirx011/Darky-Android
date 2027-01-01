@@ -13,8 +13,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: codeql-${{ github.ref }}
-  cancel-in-progress: true
+  # Keep push runs on main (and scheduled/dispatched runs) from cancelling each
+  # other: a cancelled rust analysis is recorded as a failed CodeQL analysis.
+  # Only superseded pull_request runs are cancelled.
+  group: codeql-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:

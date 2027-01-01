@@ -197,6 +197,15 @@ impl App {
                 {
                     return true;
                 }
+                // Bottom-dock taps stay live even while settings or an
+                // overlay is open; let the pointer handler activate them.
+                if self
+                    .ui
+                    .hit_at(x, y)
+                    .is_some_and(|hit| matches!(hit.action, HitAction::Dock(_)))
+                {
+                    return false;
+                }
                 // A tap outside the settings panel dismisses it without
                 // activating the control underneath.
                 if self.ui.settings_open

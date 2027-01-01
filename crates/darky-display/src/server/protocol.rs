@@ -4,7 +4,9 @@ use super::*;
 pub(super) struct BufferRef {
     pub(super) owner_client: u64,
     pub(super) buffer_obj: u32,
-    pub(super) pool: Rc<RefCell<ShmPool>>,
+    pub(super) pool: Option<Rc<RefCell<ShmPool>>>,
+    /// Premultiplied RGBA bytes for a single-pixel buffer.
+    pub(super) solid_pixel: Option<[u8; 4]>,
     pub(super) geometry: BufferGeometry,
 }
 
@@ -17,6 +19,15 @@ pub(super) struct CommittedImage {
     pub(super) pixels: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ViewportSource {
+    /// All coordinates are 24.8 fixed point surface-local units.
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) width: i32,
+    pub(super) height: i32,
+}
+
 #[derive(Clone)]
 pub(super) struct PendingSurface {
     /// `None` = no attach this commit, `Some(None)` = detach, `Some(Some)` =
@@ -27,6 +38,8 @@ pub(super) struct PendingSurface {
     pub(super) scale: i32,
     pub(super) transform: i32,
     pub(super) opaque_region: Option<Vec<IRect>>,
+    pub(super) viewport_source: Option<ViewportSource>,
+    pub(super) viewport_destination: Option<(i32, i32)>,
 }
 
 impl Default for PendingSurface {
@@ -38,6 +51,8 @@ impl Default for PendingSurface {
             scale: 1,
             transform: 0,
             opaque_region: None,
+            viewport_source: None,
+            viewport_destination: None,
         }
     }
 }
@@ -77,6 +92,9 @@ pub(super) struct SurfaceState {
     pub(super) pending_callbacks: Vec<(u64, u32)>,
     pub(super) committed_image: Option<CommittedImage>,
     pub(super) committed_scale: i32,
+    pub(super) committed_transform: i32,
+    pub(super) committed_viewport_source: Option<ViewportSource>,
+    pub(super) committed_viewport_destination: Option<(i32, i32)>,
     pub(super) opaque_region: Option<Vec<IRect>>,
     pub(super) role: SurfaceRole,
     pub(super) mapped: bool,
@@ -98,6 +116,9 @@ impl SurfaceState {
             pending_callbacks: Vec::new(),
             committed_image: None,
             committed_scale: 1,
+            committed_transform: 0,
+            committed_viewport_source: None,
+            committed_viewport_destination: None,
             opaque_region: None,
             role: SurfaceRole::None,
             mapped: false,
@@ -130,6 +151,35 @@ pub(super) enum Object {
         pool: Rc<RefCell<ShmPool>>,
         geometry: BufferGeometry,
     },
+    SolidBuffer {
+        rgba: [u8; 4],
+    },
+    Viewporter,
+    Viewport {
+        surface_id: u32,
+    },
+    SinglePixelBufferManager,
+    DecorationManager,
+    ToplevelDecoration {
+        surface_id: u32,
+    },
+    Presentation,
+    PresentationFeedback,
+    Activation,
+    ActivationToken {
+        app_id: String,
+        surface_id: Option<u32>,
+    },
+    FractionalScaleManager,
+    FractionalScale {
+        surface_id: u32,
+    },
+    CursorShapeManager {
+        version: u32,
+    },
+    CursorShapeDevice,
+    IdleInhibitManager,
+    IdleInhibitor,
     Surface {
         surface_id: u32,
     },
@@ -289,6 +339,31 @@ impl ServerState {
                 | Object::XdgPopup
         ) {
             return self.dispatch_xdg_request(cid, obj_id, object, opcode, payload, fds);
+        }
+        if matches!(
+            &*object,
+            Object::Viewporter | Object::Viewport { .. }
+        ) {
+            return self.dispatch_viewporter_request(cid, obj_id, object, opcode, payload, fds);
+        }
+        if matches!(
+            &*object,
+            Object::SinglePixelBufferManager
+                | Object::SolidBuffer { .. }
+                | Object::DecorationManager
+                | Object::ToplevelDecoration { .. }
+                | Object::Presentation
+                | Object::PresentationFeedback
+                | Object::Activation
+                | Object::ActivationToken { .. }
+                | Object::FractionalScaleManager
+                | Object::FractionalScale { .. }
+                | Object::CursorShapeManager { .. }
+                | Object::CursorShapeDevice
+                | Object::IdleInhibitManager
+                | Object::IdleInhibitor
+        ) {
+            return self.dispatch_extra_request(cid, obj_id, object, opcode, payload, fds);
         }
         let mut r = ArgReader::new(payload);
         match object {
@@ -471,7 +546,7 @@ impl ServerState {
                 }
                 _ => return Err(format!("invalid wl_shm_pool method {opcode}")),
             },
-            Object::Buffer { .. } => match opcode {
+            Object::Buffer { .. } | Object::SolidBuffer { .. } => match opcode {
                 0 => return Ok(false),
                 _ => return Err(format!("invalid wl_buffer method {opcode}")),
             },
@@ -494,8 +569,23 @@ impl ServerState {
                                     Some(Object::Buffer { pool, geometry }) => BufferRef {
                                         owner_client: cid,
                                         buffer_obj: id,
-                                        pool: pool.clone(),
+                                        pool: Some(pool.clone()),
+                                        solid_pixel: None,
                                         geometry: *geometry,
+                                    },
+                                    Some(Object::SolidBuffer { rgba }) => BufferRef {
+                                        owner_client: cid,
+                                        buffer_obj: id,
+                                        pool: None,
+                                        solid_pixel: Some(*rgba),
+                                        geometry: BufferGeometry {
+                                            width: 1,
+                                            height: 1,
+                                            stride: 4,
+                                            offset: 0,
+                                            format: shm::FORMAT_ARGB8888,
+                                            byte_len: 4,
+                                        },
                                     },
                                     Some(_) => return Err("attach target is not a wl_buffer".to_string()),
                                     None => return Err(format!("unknown wl_buffer {id}")),
@@ -632,6 +722,30 @@ impl ServerState {
             "wl_data_device_manager" => {
                 self.put_object(cid, new_id, Object::DataDeviceManager { version })?
             }
+            "wp_viewporter" => self.put_object(cid, new_id, Object::Viewporter)?,
+            "wp_single_pixel_buffer_manager_v1" => {
+                self.put_object(cid, new_id, Object::SinglePixelBufferManager)?
+            }
+            "zxdg_decoration_manager_v1" => {
+                self.put_object(cid, new_id, Object::DecorationManager)?
+            }
+            "wp_presentation" => {
+                self.put_object(cid, new_id, Object::Presentation)?;
+                let mut w = ArgWriter::new();
+                // CLOCK_MONOTONIC on Linux.
+                w.u32(1);
+                self.client_send(cid, new_id, 0, w);
+            }
+            "xdg_activation_v1" => self.put_object(cid, new_id, Object::Activation)?,
+            "wp_fractional_scale_manager_v1" => {
+                self.put_object(cid, new_id, Object::FractionalScaleManager)?
+            }
+            "wp_cursor_shape_manager_v1" => {
+                self.put_object(cid, new_id, Object::CursorShapeManager { version })?
+            }
+            "zwp_idle_inhibit_manager_v1" => {
+                self.put_object(cid, new_id, Object::IdleInhibitManager)?
+            }
             other => return Err(format!("unsupported global interface {other}")),
         }
         Ok(())
@@ -671,72 +785,6 @@ impl ServerState {
         {
             Some(Object::Surface { surface_id }) => Ok(*surface_id),
             _ => Err(format!("object {object_id} is not a wl_surface")),
-        }
-    }
-
-    pub(super) fn send_current_clipboard(&mut self, cid: u64, device_obj: u32) {
-        let offer_text = if self.clipboard.host_export_allowed() {
-            self.clipboard.host_text.clone()
-        } else {
-            None
-        };
-        let Some(text) = offer_text else {
-            let mut w = ArgWriter::new();
-            w.nullable_object(None);
-            self.client_send(cid, device_obj, 5, w);
-            return;
-        };
-        let Some(offer_id) = self.clients.get_mut(&cid).map(|client| client.alloc_server_id()) else {
-            return;
-        };
-        let mimes: Vec<String> = TEXT_INPUT_MIME_TYPES.iter().map(|s| s.to_string()).collect();
-        if let Err(err) = self.put_object(
-            cid,
-            offer_id,
-            Object::DataOffer {
-                mimes: mimes.clone(),
-            },
-        ) {
-            log_error(&err);
-            return;
-        }
-        let mut w = ArgWriter::new();
-        w.new_id(offer_id);
-        self.client_send(cid, device_obj, 0, w);
-        for mime in &mimes {
-            let mut w = ArgWriter::new();
-            w.string(mime);
-            self.client_send(cid, offer_id, 0, w);
-        }
-        let mut w = ArgWriter::new();
-        w.nullable_object(Some(offer_id));
-        self.client_send(cid, device_obj, 5, w);
-        let _ = text;
-    }
-
-    pub(super) fn send_clipboard_to_all(&mut self) {
-        let devices: Vec<(u64, u32)> = self
-            .clients
-            .iter()
-            .flat_map(|(&cid, client)| {
-                client.objects.iter().filter_map(move |(&obj_id, obj)| {
-                    matches!(obj, Object::DataDevice).then_some((cid, obj_id))
-                })
-            })
-            .collect();
-        for (cid, device_obj) in devices {
-            self.send_current_clipboard(cid, device_obj);
-        }
-    }
-
-    pub(super) fn verify_seat(&self, cid: u64, object_id: u32) -> Result<(), String> {
-        match self
-            .clients
-            .get(&cid)
-            .and_then(|client| client.objects.get(&object_id))
-        {
-            Some(Object::Seat { .. }) => Ok(()),
-            _ => Err(format!("object {object_id} is not a wl_seat")),
         }
     }
 }
