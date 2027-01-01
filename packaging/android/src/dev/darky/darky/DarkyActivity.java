@@ -132,6 +132,7 @@ public class DarkyActivity extends NativeActivity {
         requestNotificationPermissionIfNeeded();
         DarkySessionBridge.registerNetworkCallback(this);
         DarkyClipboardBridge.registerClipboardListener(this);
+        DarkyAudioBridge.start(getFilesDir());
         handleNotificationIntent(intent);
         DarkySessionBridge.handleRcIntent(this, intent);
         DarkyShareBridge.handleSendIntent(this, intent);

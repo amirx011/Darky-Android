@@ -32,8 +32,16 @@ const GLOBAL_SEAT: u32 = 5;
 const GLOBAL_XDG_WM_BASE: u32 = 6;
 const GLOBAL_TEXT_INPUT: u32 = 7;
 const GLOBAL_DATA_DEVICE_MANAGER: u32 = 8;
+const GLOBAL_VIEWPORTER: u32 = 9;
+const GLOBAL_SINGLE_PIXEL_BUFFER: u32 = 10;
+const GLOBAL_XDG_DECORATION: u32 = 11;
+const GLOBAL_PRESENTATION: u32 = 12;
+const GLOBAL_XDG_ACTIVATION: u32 = 13;
+const GLOBAL_FRACTIONAL_SCALE: u32 = 14;
+const GLOBAL_CURSOR_SHAPE: u32 = 15;
+const GLOBAL_IDLE_INHIBIT: u32 = 16;
 
-const GLOBALS: [(&str, u32, u32); 8] = [
+pub(super) const GLOBALS: [(&str, u32, u32); 16] = [
     ("wl_compositor", GLOBAL_COMPOSITOR, 4),
     ("wl_subcompositor", GLOBAL_SUBCOMPOSITOR, 1),
     ("wl_shm", GLOBAL_SHM, 1),
@@ -42,6 +50,14 @@ const GLOBALS: [(&str, u32, u32); 8] = [
     ("xdg_wm_base", GLOBAL_XDG_WM_BASE, 1),
     ("zwp_text_input_manager_v3", GLOBAL_TEXT_INPUT, 1),
     ("wl_data_device_manager", GLOBAL_DATA_DEVICE_MANAGER, 3),
+    ("wp_viewporter", GLOBAL_VIEWPORTER, 1),
+    ("wp_single_pixel_buffer_manager_v1", GLOBAL_SINGLE_PIXEL_BUFFER, 1),
+    ("zxdg_decoration_manager_v1", GLOBAL_XDG_DECORATION, 2),
+    ("wp_presentation", GLOBAL_PRESENTATION, 1),
+    ("xdg_activation_v1", GLOBAL_XDG_ACTIVATION, 1),
+    ("wp_fractional_scale_manager_v1", GLOBAL_FRACTIONAL_SCALE, 1),
+    ("wp_cursor_shape_manager_v1", GLOBAL_CURSOR_SHAPE, 1),
+    ("zwp_idle_inhibit_manager_v1", GLOBAL_IDLE_INHIBIT, 1),
 ];
 
 const SEAT_POINTER: u32 = 1;
@@ -398,6 +414,8 @@ struct ServerState {
     pointer_pos: (f32, f32),
     modifiers: (u32, u32, u32, u32),
     pending_present_callbacks: Vec<(u64, u32)>,
+    pending_presentation_feedback: Vec<(u64, u32, u32)>,
+    activation_counter: u32,
     clipboard: ClipboardState,
     /// Text already synthesized into the focused client as IME preedit when
     /// the client has no enabled zwp_text_input_v3 object (e.g. kitty/GLFW).
@@ -445,6 +463,8 @@ impl ServerState {
             pointer_pos: (0.0, 0.0),
             modifiers: (0, 0, 0, 0),
             pending_present_callbacks: Vec::new(),
+            pending_presentation_feedback: Vec::new(),
+            activation_counter: 0,
             clipboard: ClipboardState {
                 policy: config.clipboard_policy,
                 foreground: config.foreground,
@@ -526,6 +546,24 @@ fn spawn_clipboard_write(fd: OwnedFd, text: String) {
     }
 }
 
+fn monotonic_time() -> (u32, u32, u32) {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable `timespec` for the duration of the call.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return (0, 0, 0);
+    }
+    let sec = ts.tv_sec.max(0) as u64;
+    (
+        (sec >> 32) as u32,
+        sec as u32,
+        ts.tv_nsec.max(0) as u32,
+    )
+}
+
 fn log_error(message: &str) {
     #[cfg(target_os = "android")]
     log::warn!("darky-display: {message}");
@@ -536,10 +574,12 @@ fn log_error(message: &str) {
 mod client;
 mod commit;
 mod compositor;
+mod extras;
 mod protocol;
 mod seat;
 mod text_input;
 mod subsurface;
+mod viewporter;
 mod wake;
 mod xdg;
 

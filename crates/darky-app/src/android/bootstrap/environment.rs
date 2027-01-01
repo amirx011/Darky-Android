@@ -88,6 +88,12 @@ pub(crate) fn apply_runtime_overrides(
     if fs::symlink_metadata(&hosts_path).is_err() {
         write_guest_file(&hosts_path, "127.0.0.1 localhost\n::1 localhost\n", 0o644)?;
     }
+    if let Some(runtime) = runtime {
+        crate::audio_conf::install_alsa_plugin(staging, runtime)
+            .map_err(|err| format!("could not install guest ALSA plugin: {err}"))?;
+    }
+    crate::audio_conf::ensure_alsa_config(staging)
+        .map_err(|err| format!("could not configure guest ALSA audio: {err}"))?;
 
     // The guest reports its working directory through OSC 7 because proot
     // keeps the traced shell's kernel cwd at the launch directory. Write the
@@ -346,6 +352,9 @@ pub(crate) fn extract_android_assets(
     if action == GuestUpdate::UpToDate {
         ensure_helper_symlinks(&paths.rootfs)?;
         install_darky_terminfo(&paths.rootfs)?;
+        if let Err(err) = crate::audio_conf::ensure_alsa_config(&paths.rootfs) {
+            log::warn!("could not configure guest ALSA audio: {err}");
+        }
         if let Err(err) =
             crate::rootfs_util::ensure_root_storage_aliases(&paths.rootfs, Path::new("/sdcard"))
         {

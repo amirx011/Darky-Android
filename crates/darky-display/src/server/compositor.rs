@@ -88,6 +88,7 @@ impl ServerState {
         }
         let roots = self.surface_stack.clone();
         let mut visited = Vec::new();
+        let output_scale = self.scale.max(1) as u32;
         for root in roots {
             draw_surface_tree(
                 &mut self.framebuffer,
@@ -97,6 +98,7 @@ impl ServerState {
                 root,
                 0,
                 0,
+                output_scale,
                 &mut visited,
                 0,
             );
@@ -118,6 +120,7 @@ fn draw_surface_tree(
     surface_id: u32,
     origin_x: i32,
     origin_y: i32,
+    output_scale: u32,
     visited: &mut Vec<u32>,
     depth: usize,
 ) {
@@ -135,11 +138,20 @@ fn draw_surface_tree(
     for entry in order {
         if entry == PARENT_SENTINEL {
             if let Some(image) = surface.committed_image.as_ref() {
+                let geometry = viewporter::resolve_viewport(
+                    image.width,
+                    image.height,
+                    surface.committed_scale,
+                    surface.committed_viewport_source,
+                    surface.committed_viewport_destination,
+                );
                 draw_image(
                     framebuffer,
                     frame_w,
                     frame_h,
                     image,
+                    &geometry,
+                    output_scale,
                     origin_x,
                     origin_y,
                 );
@@ -159,6 +171,7 @@ fn draw_surface_tree(
             entry,
             child_x,
             child_y,
+            output_scale,
             visited,
             depth + 1,
         );
@@ -166,11 +179,14 @@ fn draw_surface_tree(
     visited.pop();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_image(
     framebuffer: &mut [u8],
     frame_w: u32,
     frame_h: u32,
     image: &CommittedImage,
+    geometry: &viewporter::ViewportGeometry,
+    output_scale: u32,
     origin_x: i32,
     origin_y: i32,
 ) {
@@ -185,41 +201,95 @@ fn draw_image(
     if image.pixels.len() < stride.saturating_mul(img_h) {
         return;
     }
-    for y in 0..img_h {
+    let dst_w = geometry.width.saturating_mul(output_scale) as usize;
+    let dst_h = geometry.height.saturating_mul(output_scale) as usize;
+    if dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    // Precompute the source column for every destination column using
+    // 16.16 fixed-point stepping (geometry source is 24.8 fixed point).
+    let src_x_start = geometry.src_x * 256;
+    let src_step_x = (geometry.src_w * 256) / dst_w as i64;
+    let src_y_start = geometry.src_y * 256;
+    let src_step_y = (geometry.src_h * 256) / dst_h as i64;
+    let direct = src_x_start == 0
+        && src_y_start == 0
+        && geometry.src_w == img_w as i64 * 256
+        && geometry.src_h == img_h as i64 * 256
+        && dst_w == img_w
+        && dst_h == img_h;
+    if direct {
+        for y in 0..img_h {
+            let dst_y = origin_y as i64 + y as i64;
+            if dst_y < 0 || dst_y >= fh as i64 {
+                continue;
+            }
+            let row = &image.pixels[y * stride..y * stride + img_w * 4];
+            for x in 0..img_w {
+                let dst_x = origin_x as i64 + x as i64;
+                if dst_x < 0 || dst_x >= fw as i64 {
+                    continue;
+                }
+                let dst_offset = (dst_y as usize * fw + dst_x as usize) * 4;
+                blend_pixel(
+                    &mut framebuffer[dst_offset..dst_offset + 4],
+                    &row[x * 4..x * 4 + 4],
+                    image.format,
+                );
+            }
+        }
+        return;
+    }
+    let mut columns = Vec::with_capacity(dst_w);
+    let mut acc = src_x_start;
+    for _ in 0..dst_w {
+        columns.push(((acc >> 16).clamp(0, img_w as i64 - 1) as usize) * 4);
+        acc += src_step_x;
+    }
+    let mut acc_y = src_y_start;
+    for y in 0..dst_h {
+        let src_y = (acc_y >> 16).clamp(0, img_h as i64 - 1) as usize;
+        acc_y += src_step_y;
         let dst_y = origin_y as i64 + y as i64;
         if dst_y < 0 || dst_y >= fh as i64 {
             continue;
         }
-        let row = &image.pixels[y * stride..y * stride + img_w * 4];
-        for x in 0..img_w {
+        let row = &image.pixels[src_y * stride..src_y * stride + img_w * 4];
+        for (x, &src_x) in columns.iter().enumerate() {
             let dst_x = origin_x as i64 + x as i64;
             if dst_x < 0 || dst_x >= fw as i64 {
                 continue;
             }
-            let src = &row[x * 4..x * 4 + 4];
-            // wl_shm little-endian memory layout is B, G, R, A.
-            let b = src[0] as u32;
-            let g = src[1] as u32;
-            let r = src[2] as u32;
-            let a = if image.format == shm::FORMAT_XRGB8888 {
-                255
-            } else {
-                src[3] as u32
-            };
             let dst_offset = (dst_y as usize * fw + dst_x as usize) * 4;
-            let dst = &mut framebuffer[dst_offset..dst_offset + 4];
-            if a == 255 {
-                dst[0] = r as u8;
-                dst[1] = g as u8;
-                dst[2] = b as u8;
-                dst[3] = 255;
-            } else if a != 0 {
-                let inv = 255 - a;
-                dst[0] = (r + (dst[0] as u32 * inv) / 255).min(255) as u8;
-                dst[1] = (g + (dst[1] as u32 * inv) / 255).min(255) as u8;
-                dst[2] = (b + (dst[2] as u32 * inv) / 255).min(255) as u8;
-                dst[3] = (a + (dst[3] as u32 * inv) / 255).min(255) as u8;
-            }
+            blend_pixel(
+                &mut framebuffer[dst_offset..dst_offset + 4],
+                &row[src_x..src_x + 4],
+                image.format,
+            );
         }
+    }
+}
+
+fn blend_pixel(dst: &mut [u8], src: &[u8], format: u32) {
+    // wl_shm little-endian memory layout is B, G, R, A.
+    let b = src[0] as u32;
+    let g = src[1] as u32;
+    let r = src[2] as u32;
+    let a = if format == shm::FORMAT_XRGB8888 {
+        255
+    } else {
+        src[3] as u32
+    };
+    if a == 255 {
+        dst[0] = r as u8;
+        dst[1] = g as u8;
+        dst[2] = b as u8;
+        dst[3] = 255;
+    } else if a != 0 {
+        let inv = 255 - a;
+        dst[0] = (r + (dst[0] as u32 * inv) / 255).min(255) as u8;
+        dst[1] = (g + (dst[1] as u32 * inv) / 255).min(255) as u8;
+        dst[2] = (b + (dst[2] as u32 * inv) / 255).min(255) as u8;
+        dst[3] = (a + (dst[3] as u32 * inv) / 255).min(255) as u8;
     }
 }

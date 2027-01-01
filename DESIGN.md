@@ -12,12 +12,14 @@ is no Gradle project and no Kotlin:
   `darky-term` (terminal engine), `darky-render` (GPU renderer),
   `darky-display` (in-process Wayland compositor) and `darky-rdp` (IronRDP
   client).
-- `packaging/android/src/dev/darky/darky/` contains fifteen Java classes
+- `packaging/android/src/dev/darky/darky/` contains seventeen Java classes
   compiled directly with `javac -source 8 -target 8` and dexed with `d8`:
   `DarkyActivity` (the thin `NativeActivity` host and JNI entry points,
-  delegating lifecycle, clipboard, share/pick, system/UI/session and IME work
-  to package-private helpers; it retains the nested `DarkyInputConnection`
-  compatibility wrapper), `DarkyClipboardBridge`
+  delegating lifecycle, clipboard, share/pick, system/UI/session/audio and IME
+  work to package-private helpers; it retains the nested `DarkyInputConnection`
+  compatibility wrapper), `DarkyAudioBridge` (reads the guest ALSA FIFO and
+  streams 48 kHz stereo PCM through `AudioTrack`),
+  `DarkyClipboardBridge`
   (clipboard listener, cache and PNG writes), `DarkyShareBridge` (inbound
   `ACTION_SEND`, file picking and outbound sharing), `DarkySystemBridge`
   (boot prefs, session service/wake lock, battery/network/media status and
@@ -282,9 +284,10 @@ external compositor process or using Android's display server:
   `xdg_toplevel` surface for mapped X windows, while rootful creates one
   fullscreen `xdg_toplevel` that follows compositor output resizes and renders
   X clients across the whole display. Android spawns it as a background guest
-  child with null stdio and a dedicated process group, forces host
-  `PROOT_NO_SECCOMP=1` for that child (Xwayland otherwise dies with `SIGSYS`
-  under proot's seccomp accelerator on Android 17), requires guest
+  child with null stdio and a dedicated process group, runs it with host
+  `PROOT_NO_SECCOMP=1` like every guest launch (proot's seccomp accelerator
+  can corrupt guest heap state under Android's outer application seccomp
+  filter), requires guest
   `/usr/bin/Xwayland` (install via `darky install-pack gui`), and receives a
   freshly generated `0600` MIT-MAGIC-COOKIE-1 Xauthority file. Stopping sends
   `SIGTERM` to the process group first (escalating to `SIGKILL` after 500 ms)
@@ -445,17 +448,20 @@ when the runtime is already up to date, so new command aliases appear without
 re-extracting the runtime.
 
 The launch wrapper (`/system/bin/sh`) waits for the ready marker, reports the
-fail marker on error, and probes proot seccomp handling once per runtime:
-`PROOT_NO_SECCOMP=1` is set only when the probe fails. `darky-core` builds the
-proot invocation (`--kill-on-exit`, `--link2symlink`, `--root-id`,
+fail marker on error, exports `PROOT_NO_SECCOMP=1` unconditionally and execs
+proot. Every Android guest launch disables proot's seccomp accelerator because
+its interaction with Android's outer application seccomp filter can corrupt
+guest heap state; the bundled proot patch still rewrites legacy syscalls
+trapped by the outer filter via ptrace stops. `darky-core` builds the proot
+invocation (`--kill-on-exit`, `--link2symlink`, `--root-id`,
 `--rootfs=<host rootfs>`, `--cwd=<guest cwd>`) and bind mounts. Host/guest
 paths follow Debian FHS conventions: guest `/` is the extracted rootfs,
 `$HOME` is `/root` (host app-private home), apps live at `/run/darky` (host
 `apps`), cache at `/var/cache/darky`, `/tmp` is the app temp directory,
 `/dev/shm` is a private temp subdirectory, and Android system directories plus
 `/data/data/dev.darky.darky` and `/data/user/0/dev.darky.darky` are bound in.
-The host environment sets `LD_LIBRARY_PATH`, `PROOT_LOADER` and
-`PROOT_TMP_DIR`; guest environment sets `HOME=/root`, `USER=root`,
+The host environment sets `LD_LIBRARY_PATH`, `PROOT_LOADER`, `PROOT_TMP_DIR`
+and `PROOT_NO_SECCOMP=1`; guest environment sets `HOME=/root`, `USER=root`,
 `LANG=C.UTF-8` (intentionally fixed instead of derived from the Android
 locale: Debian 13/trixie provides the built-in `C.UTF-8` locale without
 `locale-gen`, so UTF-8 input/output works even when the device locale is not
@@ -707,7 +713,7 @@ have the Debian runtime), builds each target with Cargo, checks every ELF's
 `PT_LOAD` alignment is at least `0x4000` (16 KB, including
 `libdarky_app.so`, `libdarky_proot.so`, `libdarky_proot_loader.so` and
 `libtalloc.so`), stages guest assets with `scripts/android-rootfs.py`
-(`--offline` uses only verified cached artifacts), compiles the fifteen Java
+(`--offline` uses only verified cached artifacts), compiles the seventeen Java
 classes with `javac -source 8 -target 8` and `d8`, links resources with
 `aapt2` for `minSdk 26`/`targetSdk 36`, and writes the APK with native
 libraries and guest assets stored uncompressed before `zipalign -P 16 4` and

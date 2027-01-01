@@ -769,4 +769,70 @@ impl ServerState {
             self.client_send(cid, obj, 4, w);
         }
     }
+
+    pub(super) fn send_current_clipboard(&mut self, cid: u64, device_obj: u32) {
+        let offer_text = if self.clipboard.host_export_allowed() {
+            self.clipboard.host_text.clone()
+        } else {
+            None
+        };
+        let Some(text) = offer_text else {
+            let mut w = ArgWriter::new();
+            w.nullable_object(None);
+            self.client_send(cid, device_obj, 5, w);
+            return;
+        };
+        let Some(offer_id) = self.clients.get_mut(&cid).map(|client| client.alloc_server_id()) else {
+            return;
+        };
+        let mimes: Vec<String> = TEXT_INPUT_MIME_TYPES.iter().map(|s| s.to_string()).collect();
+        if let Err(err) = self.put_object(
+            cid,
+            offer_id,
+            Object::DataOffer {
+                mimes: mimes.clone(),
+            },
+        ) {
+            log_error(&err);
+            return;
+        }
+        let mut w = ArgWriter::new();
+        w.new_id(offer_id);
+        self.client_send(cid, device_obj, 0, w);
+        for mime in &mimes {
+            let mut w = ArgWriter::new();
+            w.string(mime);
+            self.client_send(cid, offer_id, 0, w);
+        }
+        let mut w = ArgWriter::new();
+        w.nullable_object(Some(offer_id));
+        self.client_send(cid, device_obj, 5, w);
+        let _ = text;
+    }
+
+    pub(super) fn send_clipboard_to_all(&mut self) {
+        let devices: Vec<(u64, u32)> = self
+            .clients
+            .iter()
+            .flat_map(|(&cid, client)| {
+                client.objects.iter().filter_map(move |(&obj_id, obj)| {
+                    matches!(obj, Object::DataDevice).then_some((cid, obj_id))
+                })
+            })
+            .collect();
+        for (cid, device_obj) in devices {
+            self.send_current_clipboard(cid, device_obj);
+        }
+    }
+
+    pub(super) fn verify_seat(&self, cid: u64, object_id: u32) -> Result<(), String> {
+        match self
+            .clients
+            .get(&cid)
+            .and_then(|client| client.objects.get(&object_id))
+        {
+            Some(Object::Seat { .. }) => Ok(()),
+            _ => Err(format!("object {object_id} is not a wl_seat")),
+        }
+    }
 }
