@@ -187,9 +187,8 @@ impl App {
         }
         let needle = self.palette_query.to_lowercase();
         let lang = self.lang;
-        self.palette_filtered = Self::PALETTE_COMMON_IDS
+        let mut commands: Vec<PaletteCmd> = Self::PALETTE_COMMANDS
             .iter()
-            .filter_map(|id| Self::PALETTE_COMMANDS.iter().find(|cmd| cmd.id == *id))
             .copied()
             .filter(|cmd| !(cfg!(target_os = "android") && cmd.id == "font_next"))
             .map(|mut cmd| {
@@ -199,11 +198,23 @@ impl App {
                 cmd
             })
             .filter(|cmd| {
-                needle.is_empty()
-                    || cmd.label.to_lowercase().contains(&needle)
+                if needle.is_empty() {
+                    return true;
+                }
+                let group_label = i18n::palette_group_label(lang, cmd.group).unwrap_or(cmd.group);
+                cmd.label.to_lowercase().contains(&needle)
                     || cmd.id.contains(&needle)
+                    || group_label.to_lowercase().contains(&needle)
             })
             .collect();
+        let group_rank = |group: &str| {
+            Self::PALETTE_GROUPS
+                .iter()
+                .position(|candidate| *candidate == group)
+                .unwrap_or(usize::MAX)
+        };
+        commands.sort_by_key(|cmd| group_rank(cmd.group));
+        self.palette_filtered = commands;
         if self.palette_filtered.is_empty() {
             self.palette_selected = 0;
         } else {
@@ -549,13 +560,11 @@ impl App {
             self.ui.list_scroll = 0;
             return;
         };
-        let (data, ssh_config_hosts) = match mode {
-            ListMode::Snippets => (snippets::load_snippets(), Vec::new()),
-            ListMode::SshHosts => (snippets::load_snippets(), snippets::load_ssh_hosts()),
-            ListMode::RdpHosts => (snippets::load_snippets(), Vec::new()),
-            ListMode::Unicode => (snippets::SnippetsFile::default(), Vec::new()),
+        let data = match mode {
+            ListMode::Snippets => snippets::load_snippets(),
+            ListMode::Unicode => snippets::SnippetsFile::default(),
         };
-        self.list_entries = list_entries_for(mode, &self.list_query, &data, &ssh_config_hosts);
+        self.list_entries = list_entries_for(mode, &self.list_query, &data);
         if self.list_entries.is_empty() {
             self.list_selected = 0;
         } else {
@@ -723,8 +732,6 @@ impl App {
                     sub: String::new(),
                     value: glyph,
                     auto_enter: false,
-                    argv: None,
-                    rdp_host: None,
                 })
             } else {
                 None
@@ -736,10 +743,6 @@ impl App {
         self.close_list();
         match list_action(mode, &entry, copy) {
             ListAction::Send { text, enter } => self.send_command_input(&text, enter),
-            ListAction::Ssh { label, argv } => self.open_ssh_host(&label, argv),
-            ListAction::Rdp { host } => {
-                self.connect_rdp_host(host);
-            }
             ListAction::InsertGlyph(glyph) => self.send_glyph_input(&glyph),
             ListAction::CopyGlyph(glyph) => self.copy_glyph_input(&glyph),
         }

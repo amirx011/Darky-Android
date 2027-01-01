@@ -1027,8 +1027,9 @@
     }
 
     #[test]
-    fn palette_catalog_labels_and_common_split_are_consistent() {
-        let ids: Vec<&str> = App::PALETTE_COMMANDS.iter().map(|cmd| cmd.id).collect();
+    fn palette_catalog_labels_and_groups_are_consistent() {
+        let commands = &App::PALETTE_COMMANDS;
+        let ids: Vec<&str> = commands.iter().map(|cmd| cmd.id).collect();
         for expected in [
             "new_display",
             "snippets",
@@ -1043,30 +1044,56 @@
                 "missing palette command {expected}"
             );
         }
-        for id in &ids {
+        assert!(!ids.contains(&"palette"));
+        for cmd in commands {
             assert!(
-                i18n::palette_label(Lang::En, id).is_some(),
-                "missing English palette label for {id}"
+                App::PALETTE_GROUPS.contains(&cmd.group),
+                "command {} uses unknown group {}",
+                cmd.id,
+                cmd.group
             );
             assert!(
-                i18n::palette_label(Lang::Fa, id).is_some(),
-                "missing Persian palette label for {id}"
+                i18n::palette_label(Lang::En, cmd.id).is_some(),
+                "missing English palette label for {}",
+                cmd.id
+            );
+            assert!(
+                i18n::palette_label(Lang::Fa, cmd.id).is_some(),
+                "missing Persian palette label for {}",
+                cmd.id
             );
         }
 
         let mut app = App::new_for_test();
         app.open_palette();
-        let common: Vec<&str> = app.palette_filtered.iter().map(|cmd| cmd.id).collect();
-        assert_eq!(common, App::PALETTE_COMMON_IDS.to_vec());
-        for id in &ids {
-            let in_common = App::PALETTE_COMMON_IDS.contains(id);
-            assert_eq!(
-                common.contains(id),
-                in_common,
-                "{id} must appear in exactly one of the palette or Settings → Commands"
+        let filtered: Vec<&str> = app.palette_filtered.iter().map(|cmd| cmd.id).collect();
+        let expected: Vec<&str> = commands
+            .iter()
+            .filter(|cmd| !(cfg!(target_os = "android") && cmd.id == "font_next"))
+            .map(|cmd| cmd.id)
+            .collect();
+        for id in &expected {
+            assert!(
+                filtered.contains(id),
+                "palette should include grouped command {id}"
             );
         }
-        // Page 1's More key toggles the palette, which hosts the common commands.
+        assert!(!filtered.contains(&"palette"));
+        let rank = |group: &str| {
+            App::PALETTE_GROUPS
+                .iter()
+                .position(|candidate| *candidate == group)
+                .unwrap_or(usize::MAX)
+        };
+        let ranks: Vec<usize> = app
+            .palette_filtered
+            .iter()
+            .map(|cmd| rank(cmd.group))
+            .collect();
+        assert!(
+            ranks.windows(2).all(|pair| pair[0] <= pair[1]),
+            "palette commands must be sorted by group order"
+        );
         let msg = messages(Lang::En);
         assert!(!msg.palette_placeholder.is_empty());
     }
@@ -1270,88 +1297,6 @@
         assert!(!terminal_row_in_viewport(&term, 4));
     }
 
-    #[test]
-    fn ssh_manager_entries_respect_sftp_flag() {
-        let data = snippets::SnippetsFile {
-            snippets: Vec::new(),
-            ssh_hosts: vec![snippets::SshHost {
-                name: "files".into(),
-                hostname: Some("files.example.com".into()),
-                user: Some("ops".into()),
-                port: Some(2222),
-                identity_file: None,
-                bookmark: true,
-                sftp: true,
-                ..snippets::SshHost::default()
-            }],
-            rdp_hosts: Vec::new(),
-        };
-        let entries = list_entries_for(ListMode::SshHosts, "files", &data, &[]);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].value, "sftp -P 2222 -- ops@files.example.com");
-        assert_eq!(
-            list_action(ListMode::SshHosts, &entries[0], false),
-            ListAction::Ssh {
-                label: "files".into(),
-                argv: vec![
-                    "sftp".into(),
-                    "-P".into(),
-                    "2222".into(),
-                    "--".into(),
-                    "ops@files.example.com".into(),
-                ],
-            }
-        );
-    }
-
-    #[test]
-    fn hosts_overlay_and_rdp_manager_surface_rdp_bookmarks() {
-        let data = snippets::SnippetsFile {
-            snippets: Vec::new(),
-            ssh_hosts: vec![snippets::SshHost {
-                name: "sshbox".into(),
-                hostname: Some("ssh.example.com".into()),
-                ..snippets::SshHost::default()
-            }],
-            rdp_hosts: vec![snippets::RdpHost {
-                name: "desk".into(),
-                hostname: Some("10.0.0.20".into()),
-                username: Some("alice".into()),
-                clipboard: snippets::RdpClipboardPolicy::Enabled,
-                ssh_host: Some("sshbox".into()),
-                ..snippets::RdpHost::default()
-            }],
-        };
-        let hosts = list_entries_for(ListMode::SshHosts, "", &data, &[]);
-        assert_eq!(hosts.len(), 2);
-        let rdp = hosts
-            .iter()
-            .find(|entry| entry.label == "desk")
-            .expect("RDP host in hosts overlay");
-        assert!(rdp.sub.contains("RDP"));
-        assert!(rdp.sub.contains("alice@10.0.0.20"));
-        assert!(rdp.sub.contains("port=3389"));
-        assert!(rdp.sub.contains("ssh=sshbox"));
-        assert!(matches!(
-            list_action(ListMode::SshHosts, rdp, false),
-            ListAction::Rdp { host } if host.name == "desk"
-        ));
-        let filtered = list_entries_for(ListMode::SshHosts, "desk", &data, &[]);
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].label, "desk");
-
-        let only_rdp = list_entries_for(ListMode::RdpHosts, "", &data, &[]);
-        assert_eq!(only_rdp.len(), 1);
-        assert_eq!(only_rdp[0].label, "desk");
-        assert!(matches!(
-            list_action(ListMode::RdpHosts, &only_rdp[0], false),
-            ListAction::Rdp { host } if host.hostname.as_deref() == Some("10.0.0.20")
-        ));
-        assert!(list_entries_for(ListMode::RdpHosts, "no-such-host", &data, &[]).is_empty());
-        assert_eq!(messages(Lang::En).list_rdp_title, "RDP manager");
-        assert!(!messages(Lang::Fa).list_rdp_title.is_empty());
-    }
-
     fn test_hint(label: &str, value: &str) -> hints::HintMatch {
         hints::HintMatch {
             label: label.to_string(),
@@ -1480,18 +1425,7 @@
             }],
             rdp_hosts: Vec::new(),
         };
-        let ssh_config = vec![snippets::SshHost {
-            name: "staging".into(),
-            hostname: Some("stage.example.com".into()),
-            user: None,
-            port: None,
-            identity_file: None,
-            bookmark: false,
-            sftp: false,
-            ..snippets::SshHost::default()
-        }];
-
-        let entries = list_entries_for(ListMode::Snippets, "dep", &data, &[]);
+        let entries = list_entries_for(ListMode::Snippets, "dep", &data);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].label, "Deploy");
         assert_eq!(
@@ -1501,7 +1435,7 @@
                 enter: false
             }
         );
-        let entries = list_entries_for(ListMode::Snippets, "git", &data, &[]);
+        let entries = list_entries_for(ListMode::Snippets, "git", &data);
         assert_eq!(
             list_action(ListMode::Snippets, &entries[0], false),
             ListAction::Send {
@@ -1510,25 +1444,7 @@
             }
         );
 
-        let entries = list_entries_for(ListMode::SshHosts, "stage", &data, &ssh_config);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].label, "staging");
-        let ssh = list_entries_for(ListMode::SshHosts, "prod", &data, &ssh_config);
-        assert_eq!(
-            list_action(ListMode::SshHosts, &ssh[0], false),
-            ListAction::Ssh {
-                label: "prod".into(),
-                argv: vec![
-                    "ssh".into(),
-                    "-p".into(),
-                    "2222".into(),
-                    "--".into(),
-                    "deploy@prod.example.com".into()
-                ]
-            }
-        );
-
-        let unicode = list_entries_for(ListMode::Unicode, "U+2713", &data, &[]);
+        let unicode = list_entries_for(ListMode::Unicode, "U+2713", &data);
         let check = unicode
             .iter()
             .find(|entry| entry.value == "\u{2713}")

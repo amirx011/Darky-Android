@@ -36,22 +36,19 @@ keyboard without a key event.
 - **Android bottom dock.** `ui/toolbar/dock.rs` draws a Material 3-style 56dp (`DOCK_BASE_H * scale`) dock with four equal 44dp+ slots: **Terminal · Display · Hosts ·
   Settings**, localized EN/FA, RTL-aware order, primitive icons, hover state and an accent pill on the active destination. `Layout.dock` is populated by
   `compute_layout`/`mobile_chrome_heights` on Android; desktop has no dock. The dock reserves no height, draws nothing and registers no hits while `ui.mobile_keyboard` is
-  true; the keybar then sits directly above the IME. With the keyboard hidden the keybar stacks above the dock and hides while Settings is open so the dock remains visible.
-  `bottom_chrome_limit()` keeps palette/list/tab-list backdrops, Settings backdrops and toasts above the keybar/dock.
-- **Dock routing.** `HitAction::Dock(DockDestination)` → `App::handle_dock`: close transient overlays/palette/list/tabs/ hints/search, switch/create Terminal/Display
-  tabs, open the unified SSH/RDP host list (**Hosts**), or toggle Settings. Tapping active **Hosts** preserves the open host list/query/selection; active **Settings** stays
+  true; the keybar then sits directly above the IME. With the keyboard hidden the keybar stacks above the dock and hides while Settings or Hosts is focused so the dock remains visible; Display keeps the keybar below its single-row display toolbar.
+  `bottom_chrome_limit()` keeps palette/list/tab-list/Hosts backdrops, Settings backdrops and toasts above the keybar/dock.
+- **Dock routing.** `HitAction::Dock(DockDestination)` → `App::handle_dock`: close transient overlays/palette/list/tabs/hints/search, switch/create Terminal/Display
+  tabs, open the dedicated **Hosts** manager page, or toggle Settings. Tapping active **Hosts** preserves the open Hosts page/query/focus; active **Settings** stays
   open. Pointer/touch routing lets dock taps through above non-modal overlays/settings after modal guards (help/guest-setup/storage/other modals still block the dock).
-  `FrameOverlays.dock_active`: Settings when settings open, Hosts for SSH/RDP host lists, Display for a focused display tab, else Terminal.
-- **Command palette split.** The main palette shows only the 10 most-used commands in `App::PALETTE_COMMON_IDS` (`new_tab`, `new_display`, `search`, `settings`, `paste`,
-  `copy`, `select_all`, `clear`, `hints`, `snippets`) filtered by query. The remaining catalog (`PALETTE_COMMANDS`, 51 entries) renders in **Settings → Commands**
-  (`ui/settings/commands.rs`, 44dp rows, `HitAction::SettingsCommand`); selecting a row closes Settings and executes the command. Android still filters desktop-only
-  `font_next`.
-- **Settings.** Full-page opaque panel from below the top toolbar to above the dock/IME on Android; 340dp side panel with translucent background on desktop. Tabs:
-  Appearance (mode/12 palettes/Starship theme), Terminal (typography/cursor/paste/ OSC 52/shell/local display/rootfs/storage/background/boot/diagnostics/battery/remote
-  control, collapsible sections, live preview), Commands. Changes apply live and persist atomically; open dropdowns paint in the overlay layer and receive hits first.
+  `FrameOverlays.dock_active`: Settings when settings open, Hosts when the Hosts page is open, Display for a focused display tab, else Terminal.
+- **Command palette.** One grouped, searchable palette covers the pruned `PALETTE_COMMANDS` catalog (50 entries; no `palette` self-command or `PALETTE_COMMON_IDS` split). Groups render in order **Tabs**, **Panes**, **Terminal**, **Appearance**, **Display**, **Connections**, **Tools** with headers/separators in `ui/overlays/list.rs::draw_palette`; matching checks id, localized label and group label, preserving group order. Android filters desktop-only `font_next`; selecting a row closes the palette and runs the command.
+- **Settings.** Full-page opaque panel from the status bar inset to above the dock/IME on Android (no terminal top toolbar); 340dp side panel with translucent background on desktop. No outer frame line: a compact 50dp title row and slim underline tabs (Appearance / Terminal / System) sit above a scrollable body of borderless 16dp-radius grouped lists (`ui/settings/controls.rs`: group captions, 1dp low-alpha dividers, flat 42dp+ toggle/choice/action rows, 36dp segmented controls and sliders with 36dp live bands). Appearance shows a compact live terminal preview followed by grouped mode/theme/Starship rows and a quiet reset action; Terminal groups typography, shell and collapsible terminal behaviour; System groups Local display plus Android storage/rootfs grant/reset/backup/restore, maintenance/boot/diagnostics/battery and remote control token copy/regenerate. There is no Settings command catalog; changes apply live and persist atomically, and open dropdowns paint in the overlay layer and receive hits first.
+- **Hosts manager.** A dedicated full-page panel above the dock (same mobile geometry as Settings), opened from dock **Hosts** or palette manager commands, not a terminal/list overlay. It is borderless at the page edge, with a compact header, slim SSH/RDP segmented tabs, search/add row, centered empty states and a scrollable 116dp row list; SSH shows saved bookmarks plus `~/.ssh/config` hosts in a separate read-only "From `~/.ssh/config` · read-only" group (duplicate names skipped), rows show config/SFTP/mosh/RDP badges and elide long names/connection strings. Add/Edit opens a modal editor (`ui/hosts/editor.rs`) with validated fields/toggles, Save/Cancel and Delete for saved hosts; deleting from a card needs a second tap ("Tap again to delete") while config hosts are read-only. Connecting an SSH host closes the page and opens a terminal tab; RDP validates, closes and starts credential/connect; opening never raises the keyboard (only Search/Add/field does) and Back/Escape unwinds editor → search focus → page while dock stays visible and keybar hides.
 - **Toolbar, keybar and gestures.** Android has no desktop title bar; its top toolbar has tab chips, new tab, search and palette with 44dp hit slots (no Settings button
-  because the dock owns Settings); desktop keeps the toolbar Settings toggle. Overflowing tabs collapse into a scrollable tab list (`⋯` + hidden count). Keybar loads
-  `keybar.properties` (`extra-keys`-style; 1–4 rows/page, `extra-keys-2`…, swipe paging + dots). Defaults are two aligned even-column 9-key rows: `Esc Ctrl Alt Shift Tab
+  because the dock owns Settings) and is hidden on full-page Settings/Hosts and focused Display tabs, reclaiming its height; desktop keeps the toolbar Settings toggle. Topbar, keybar and dock use tonal fills without full-width separator lines, so no frame
+  border wraps the page. Overflowing tabs collapse into a scrollable tab list (`⋯` + hidden count). Keybar loads
+  `keybar.properties` (`extra-keys`-style; 1–4 rows/page, `extra-keys-2`…, swipe paging + dots) and is shared by terminal and display panes. On a focused Display it stacks directly below the single-row display toolbar and above the dock, and the toolbar's **Keybar** chip toggles it. Defaults are two aligned even-column 9-key rows: `Esc Ctrl Alt Shift Tab
   Copy Paste Kbd More` and `Home End PgUp PgDn Del Left Up Down Right`; modifiers latch for the next key/IME commit; repeatables repeat every 65 ms; Volume Down/Up toggle
   Ctrl/Alt. Gestures: tap keyboard/selection, vertical drag scroll/settings, horizontal drag select, pinch font zoom 10–22, long press word, double/triple tap word/line.
   Selection handles expose Copy/Paste/Select all/Block plus Open URL/Select Output/Share; mouse-reporting apps still select on long press. Search bar has result navigation
@@ -63,8 +60,8 @@ keyboard without a key event.
   `wl_subcompositor`, seat pointer/keyboard/touch, `text-input` and clipboard policy. Socket lives in a `0700` dir with mode `0600`; `mark_presented()` clears damage and
   flushes frame callbacks. `darky-render` owns `DisplaySurface` (`DISPLAY_IMAGE_ID`), damaged-region uploads, `DisplayViewport` (1x–8x) and aspect-fit `DisplayGeometry`.
 - `TabKind` is `Terminal`, `LocalDisplay` or `RdpSession`; display tabs own no PTY and keep per-tab viewport/touch-mode/collapsed/ pointer state. Running panes draw the
-  reserved image; stopped panes show a localized tap-to-start placeholder. The collapsible floating bar sits inside the pane above the keybar: **Hide/Show**,
-  **Touch/Trackpad**, **Keyboard**, **Keybar**, **Right click**, **Reset zoom**, **Close**. **Keybar** hides the keybar only while a display pane is focused. Direct Touch
+  reserved image; stopped panes show a frameless localized start placeholder where only the Start/Reconnect pill is tappable (the pane background is inert). The single-row borderless display toolbar floats inside the pane above the keybar/dock/IME with all seven controls on one line: **Hide/Show**,
+  **Touch/Trackpad**, **Keyboard**, **Keybar**, **Right click**, **Reset zoom**, **Close**. The standard accessory keybar sits directly below the display toolbar (RDP uses its preset keybar); the **Keybar** chip hides/shows it. While a local display is running, its toolbar **Close** control stops the display and returns to the stopped Start placeholder; a second **Close** closes the tab. Direct Touch
   sends compositor touch (pinch zooms/pans); Trackpad uses relative motion (tap left, two-finger tap right, two-finger drag scroll); keyboard/IME text-input applies only
   with a focused display pane and no overlay open.
 - `src/display.rs` owns the global compositor and lazy rootful XWayland (`:0 -noreset -auth ...`; rootless Xwayland 24.1.6 created no `xdg_toplevel`). Runtime: Android
@@ -72,10 +69,7 @@ keyboard without a key event.
   a dedicated guest process group with null stdio, `PROOT_NO_SECCOMP=1`, `0600` Xauthority cookie, `SIGTERM`→500 ms →`SIGKILL` stop, and stale guest
   `/tmp/.X0-lock`/`/tmp/.X11-unix/X0` cleanup. `darky display start|stop|status` and `xwayland start|stop` (plus aliases) are foreground-gated; closing the last
   display/final tab or exiting stops both. `local_display_auto_start` starts only Wayland at launch.
-- **RDP (IronRDP).** `RdpTabState` owns the session and optional `ssh -N -L` tunnel child. Input routes only after overlay/modal gating; TOFU/credential prompts are
-  modal; passwords live only in zeroizing buffers and are never persisted. Keybar swaps to the RDP preset (`Esc Ctrl Alt Super Tab Alt+Tab Ctrl+Alt+Del`). Clipboard
-  redirection is opt-in (default off), host bookmark opt-in and foreground-only. RDP hosts live in `snippets.json` (`rdp_hosts`) and appear with SSH hosts in the **Hosts**
-  dock list; SSH-tunneled RDP uses an ephemeral loopback port unless configured.
+- **RDP (IronRDP).** `RdpTabState` owns the session and optional `ssh -N -L` tunnel child. Input routes only after overlay/modal gating; TOFU/credential prompts are modal; passwords live only in zeroizing buffers and are never persisted. Keybar swaps to the RDP preset (`Esc Ctrl Alt Super Tab Alt+Tab Ctrl+Alt+Del`). Clipboard redirection is opt-in (default off), host bookmark opt-in and foreground-only. RDP hosts live in `snippets.json` (`rdp_hosts`) and appear in the **Hosts** page's RDP tab alongside saved SSH bookmarks; SSH-tunneled RDP uses an ephemeral loopback port unless configured.
 
 ## Clipboard, guest and helper protocol
 - Clipboard work goes through JNI (`DarkyActivity`) with `runOnMainThreadSync` (2 s timeout fallback). Text writes use `ClipData.newPlainText`; reads walk items with
@@ -98,7 +92,7 @@ keyboard without a key event.
   vibrate install-pack display xwayland reload-settings rc-intent-enable rc-intent-disable version help`; parser helpers live in `helper_proto.rs`. URL allowlist:
   `http(s)`, `mailto:`, `tel:`, `sms:`, `geo:`, `content://dev.darky.darky*`.
 - Opt-in `RUN_COMMAND` uses `SharedPreferences` `rc_intent_enabled`/`rc_intent_token` (random 128-bit hex, constant-time `MessageDigest.isEqual`) and accepts
-  `command`/`token` extras before forwarding to the async RC dispatcher; `rc-intent-enable/disable` and Settings → Terminal → Remote control manage it. Android 17
+  `command`/`token` extras before forwarding to the async RC dispatcher; `rc-intent-enable/disable` and Settings → System → Remote control manage it. Android 17
   cold-start `BAL_BLOCK` can reject delivery until the process is warm. Inbound share saves text/files uniquely into guest `/root/Downloads`; SAF exposes `/root` with
   canonical guards; boot starts only when opted in; diagnostics use `ApplicationExitInfo` (API 30+) and battery-optimization state.
 
@@ -107,7 +101,7 @@ keyboard without a key event.
   PTY drain/`about_to_wait` poll cwds, config saves debounce, background tasks wake the loop. Shutdown flushes config, saves session, stops display/XWayland, closes PTYs
   (SIGHUP then 500 ms SIGKILL), stops the service and exits; Java has a 1200 ms fallback kill and Rust waits up to 2 s for a prior loop to retire.
 - Shared storage uses `MANAGE_EXTERNAL_STORAGE` (API 30+) or legacy R/W (<=29) cached in `ANDROID_STORAGE_ACCESS`; without access tabs stay in `/root`. Guest setup
-  refreshes `~/storage/*` links without clobbering user files. The startup storage prompt offers grant/continue-limited and blocks input until answered; Settings → Terminal
+  refreshes `~/storage/*` links without clobbering user files. The startup storage prompt offers grant/continue-limited and blocks input until answered; Settings → System
   offers **Grant storage access**, two-step rootfs reset and backup/restore.
 - Shells `bash`, `zsh`, `fish` are found in `/usr/bin` or `/bin` and stored in guest `~/.config/darky/shell`; installation uses guest `apt-get` only. Starship installs
   pinned 1.28.0 (musl, SHA-256, guest curl/tar, `/root/.local/bin/starship`, `--version` check); palette edits write atomically with backup/customisation preservation.

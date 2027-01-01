@@ -17,7 +17,6 @@ impl<'a> FrameBuilder<'a> {
             if c.light { 0.45 } else { 0.08 },
         );
         self.quad(bar.x, bar.y, bar.w, bar.h, col(bg, 1.0));
-        self.quad(bar.x, bar.y, bar.w, 1.0 * s, c.control_border);
 
         let rtl = self.layout.rtl;
         let msg = self.msg();
@@ -28,11 +27,11 @@ impl<'a> FrameBuilder<'a> {
             (DockDestination::Settings, msg.settings_title),
         ];
         let slot_w = bar.w / destinations.len() as f32;
-        let pill_h = 28.0 * s;
-        let pill_y = bar.y + 5.0 * s;
+        let pill_h = 29.0 * s;
+        let pill_y = bar.y + 4.0 * s;
         let label_h = 18.0 * s;
         let label_y = bar.y + 33.0 * s;
-        let font = 11.0 * s;
+        let font = 11.5 * s;
         for (index, (dest, label)) in destinations.iter().enumerate() {
             let x = if rtl {
                 bar.right() - (index as f32 + 1.0) * slot_w
@@ -45,13 +44,15 @@ impl<'a> FrameBuilder<'a> {
             let cx = rect.center_x();
             let pill_w = (56.0 * s).min((slot_w - 10.0 * s).max(24.0));
             if active {
-                self.rounded(
+                self.bordered(
                     cx - pill_w * 0.5,
                     pill_y,
                     pill_w,
                     pill_h,
                     pill_h * 0.5,
                     self.colors.accent_bg,
+                    1.0 * s,
+                    col(self.colors.accent, 0.32),
                 );
             } else if hovered {
                 self.rounded(
@@ -80,7 +81,7 @@ impl<'a> FrameBuilder<'a> {
                 if active {
                     col(self.colors.accent, 1.0)
                 } else {
-                    col(self.colors.fg, 0.72)
+                    col(self.colors.fg, 0.76)
                 },
                 FontFamily::Ui,
                 active,

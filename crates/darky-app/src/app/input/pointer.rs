@@ -315,6 +315,69 @@ impl App {
                     }
                     return;
                 }
+                if self.ui.hosts_open {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        if self.hosts_editor.is_some() {
+                            match hit.action {
+                                HitAction::HostsEditorField(_)
+                                | HitAction::HostsEditorToggle(_)
+                                | HitAction::HostsEditorSave
+                                | HitAction::HostsEditorCancel
+                                | HitAction::HostsEditorDelete
+                                | HitAction::HostsClose => {
+                                    self.handle_hit(hit, x, y, event_loop);
+                                }
+                                HitAction::Noop => {
+                                    #[cfg(target_os = "android")]
+                                    if !self.ui.mobile_keyboard {
+                                        self.set_soft_keyboard(true);
+                                    }
+                                }
+                                _ => self.hosts_cancel_editor(),
+                            }
+                        } else {
+                            match hit.action {
+                                HitAction::HostsClose
+                                | HitAction::HostsTab(_)
+                                | HitAction::HostsSearchFocus
+                                | HitAction::HostsSearchClear
+                                | HitAction::HostsAdd
+                                | HitAction::HostsConnect(_)
+                                | HitAction::HostsEdit(_)
+                                | HitAction::HostsDelete(_) => {
+                                    self.handle_hit(hit, x, y, event_loop);
+                                }
+                                HitAction::MobileKey(key) => {
+                                    self.handle_mobile_key(key, event_loop);
+                                }
+                                HitAction::Noop => {
+                                    #[cfg(target_os = "android")]
+                                    if !self.ui.mobile_keyboard {
+                                        self.set_soft_keyboard(true);
+                                    }
+                                }
+                                _ => {
+                                    if !self
+                                        .ui
+                                        .hosts_panel_rect
+                                        .is_some_and(|r| r.contains(x, y))
+                                    {
+                                        self.close_hosts();
+                                    }
+                                }
+                            }
+                        }
+                    } else if self
+                        .ui
+                        .hosts_panel_rect
+                        .is_none_or(|r| !r.contains(x, y))
+                    {
+                        self.close_hosts();
+                    } else if self.hosts_editor.is_some() {
+                        self.hosts_cancel_editor();
+                    }
+                    return;
+                }
                 if self.ui.settings_open
                     && !self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
                     && !self.ui.android_help
@@ -393,6 +456,7 @@ impl App {
                 }
                 if self.display_active()
                     && !self.ui.settings_open
+                    && !self.ui.hosts_open
                     && self.display_contains_point(x, y)
                 {
                     if let Some(btn) = button {
@@ -637,7 +701,7 @@ impl App {
             return;
         }
 
-        if self.display_active() && !self.ui.settings_open {
+        if self.display_active() && !self.ui.settings_open && !self.ui.hosts_open {
             let dragging = self.display_buttons_down != 0 || self.mouse_button_down.is_some();
             let inside = self.display_contains_point(x, y) && self.ui.hit_at(x, y).is_none();
             if dragging || inside {
@@ -748,8 +812,28 @@ impl App {
         {
             return;
         }
+        if self.ui.hosts_open {
+            let in_panel = match self.ui.hosts_panel_rect {
+                Some(panel) => panel.contains(x, y),
+                None => true,
+            };
+            if in_panel {
+                let next = settings_scroll_from_delta(
+                    self.ui.hosts_scroll,
+                    delta,
+                    self.ui_scale(),
+                    self.ui.max_hosts_scroll,
+                );
+                if (next - self.ui.hosts_scroll).abs() > 0.01 {
+                    self.ui.hosts_scroll = next;
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
         if self.display_active()
             && !self.ui.settings_open
+            && !self.ui.hosts_open
             && self.display_contains_point(x, y)
         {
             self.display_wheel(delta, x, y);

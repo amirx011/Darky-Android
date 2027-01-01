@@ -105,7 +105,6 @@ pub enum DockDestination {
 pub enum HitAction {
     NewTab,
     Dock(DockDestination),
-    SettingsCommand(String),
     CloseTab(usize),
     SelectTab(usize),
     SettingsToggle,
@@ -210,6 +209,19 @@ pub enum HitAction {
     OverlayItem(usize),
     OverlayClose,
     PaletteClose,
+    HostsClose,
+    HostsTab(HostsTab),
+    HostsSearchFocus,
+    HostsSearchClear,
+    HostsAdd,
+    HostsConnect(usize),
+    HostsEdit(usize),
+    HostsDelete(usize),
+    HostsEditorField(HostFormField),
+    HostsEditorToggle(HostFormField),
+    HostsEditorSave,
+    HostsEditorCancel,
+    HostsEditorDelete,
     TabListToggle,
     TabListSelect(usize),
     TabListCloseTab(usize),
@@ -251,11 +263,57 @@ pub struct GridGeom {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HostsTab {
+    #[default]
+    Ssh,
+    Rdp,
+}
+
+impl HostsTab {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Ssh => Self::Rdp,
+            Self::Rdp => Self::Ssh,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HostFormField {
+    #[default]
+    Name,
+    Hostname,
+    User,
+    Port,
+    Identity,
+    RemoteCommand,
+    Domain,
+    Width,
+    Height,
+    SshHost,
+    SshLocalPort,
+    SshRemoteHost,
+    Sftp,
+    Mosh,
+    Clipboard,
+    DynamicResize,
+}
+
+impl HostFormField {
+    pub fn is_toggle(self) -> bool {
+        matches!(
+            self,
+            Self::Sftp | Self::Mosh | Self::Clipboard | Self::DynamicResize
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SettingsTab {
     #[default]
     Appearance,
     Terminal,
-    Commands,
+    System,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,6 +350,17 @@ impl SettingsSection {
 #[derive(Default)]
 pub struct UiState {
     pub settings_open: bool,
+    pub hosts_open: bool,
+    pub hosts_tab: HostsTab,
+    pub hosts_scroll: f32,
+    pub max_hosts_scroll: f32,
+    pub hosts_search_focus: bool,
+    pub hosts_visible_rows: usize,
+    pub hosts_delete_confirm: Option<usize>,
+    pub hosts_notice: Option<(String, bool)>,
+    pub hosts_panel_rect: Option<Rect>,
+    pub hosts_editor_reveal: bool,
+    pub hosts_editor_last_body: f32,
     pub settings_tab: SettingsTab,
     pub settings_scroll: f32,
     pub max_settings_scroll: f32,

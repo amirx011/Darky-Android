@@ -16,7 +16,6 @@ impl<'a> FrameBuilder<'a> {
             mix_rgb(c.bg, [255, 255, 255], 0.06)
         };
         self.quad(bar.x, bar.y, bar.w, bar.h, col(tool_bg, 1.0));
-        self.quad(bar.x, bar.y, bar.w, 1.0 * s, c.control_border);
 
         let msg = self.msg();
         let rdp_active = self
@@ -157,12 +156,28 @@ impl<'a> FrameBuilder<'a> {
                 } else {
                     self.colors.control_bg
                 };
-                self.rounded(rect.x, rect.y, rect.w, rect.h, 7.0 * s, fill);
+                let border = if active {
+                    col(c.accent, 0.34)
+                } else if hovered {
+                    col(c.fg, 0.16)
+                } else {
+                    col(c.fg, 0.08)
+                };
+                self.bordered(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    9.0 * s,
+                    fill,
+                    1.0 * s,
+                    border,
+                );
                 if sticky {
                     self.quad(
-                        rect.x + 4.0 * s,
-                        rect.bottom() - 3.0 * s,
-                        rect.w - 8.0 * s,
+                        rect.x + 6.0 * s,
+                        rect.bottom() - 3.5 * s,
+                        rect.w - 12.0 * s,
                         1.5 * s,
                         col(c.accent, 1.0),
                     );
@@ -259,17 +274,17 @@ impl<'a> FrameBuilder<'a> {
         let s = self.s();
         let msg = self.msg();
         let margin = 8.0 * s;
-        let chip_h = 32.0 * s;
-        let font = 11.5 * s;
-        let pad_x = 10.0 * s;
-        let gap = 6.0 * s;
-        let bar_pad = 6.0 * s;
-        let max_bar_w = (rect.w - margin * 2.0).clamp(40.0 * s, 520.0 * s);
+        let chip_h = 34.0 * s;
+        let pad_x = 5.0 * s;
+        let gap = 3.0 * s;
+        let bar_pad = 5.0 * s;
+        let max_bar_w = (rect.w - margin * 2.0).clamp(20.0 * s, 540.0 * s);
 
         if display.bar_collapsed {
             let label = msg.display_bar_show;
-            let tw = self.measure_w(label, FontFamily::Ui, font);
-            let chip_w = (tw + pad_x * 2.0).min(max_bar_w);
+            let show_font = 12.0 * s;
+            let tw = self.measure_w(label, FontFamily::Ui, show_font);
+            let chip_w = (tw + 28.0 * s).min(max_bar_w);
             let chip = Rect::new(
                 rect.center_x() - chip_w * 0.5,
                 (rect.bottom() - margin - chip_h).max(rect.y + margin),
@@ -277,29 +292,27 @@ impl<'a> FrameBuilder<'a> {
                 chip_h,
             );
             let hover = self.hovered(&chip);
-            self.bordered(
+            self.rounded(
                 chip.x,
                 chip.y,
                 chip.w,
                 chip.h,
-                16.0 * s,
+                chip_h * 0.5,
                 col(
                     self.colors.panel_bg,
-                    if hover { 0.98 } else { 0.9 },
+                    if hover { 0.98 } else { 0.92 },
                 ),
-                1.0 * s,
-                col(self.colors.accent, 0.55),
             );
             let shown = self.elide(
                 label,
                 FontFamily::Ui,
-                font,
-                (chip_w - pad_x * 2.0 + 0.5 * s).max(0.0),
+                show_font,
+                (chip_w - 20.0 * s).max(0.0),
             );
             self.text_aligned(
                 chip,
                 &shown,
-                font,
+                show_font,
                 col(self.colors.accent, 1.0),
                 FontFamily::Ui,
                 true,
@@ -312,7 +325,6 @@ impl<'a> FrameBuilder<'a> {
 
         struct Chip {
             label: &'static str,
-            width: f32,
             action: HitAction,
             active: bool,
         }
@@ -343,103 +355,100 @@ impl<'a> FrameBuilder<'a> {
             (msg.display_close, HitAction::DisplayClose, false),
         ];
         let inner_w = (max_bar_w - bar_pad * 2.0).max(10.0);
-        let mut rows: Vec<Vec<Chip>> = Vec::new();
-        let mut row: Vec<Chip> = Vec::new();
-        let mut row_w = 0.0_f32;
-        let mut widest = 0.0_f32;
-        for (label, action, active) in specs {
-            let natural = self.measure_w(label, FontFamily::Ui, font) + pad_x * 2.0;
-            let width = natural.min(inner_w);
-            let needed = if row.is_empty() {
-                width
-            } else {
-                row_w + gap + width
-            };
-            if !row.is_empty() && needed > inner_w {
-                widest = widest.max(row_w);
-                rows.push(std::mem::take(&mut row));
-                row_w = 0.0;
+        let gaps = gap * specs.len().saturating_sub(1) as f32;
+        let mut font = 10.5 * s;
+        let min_font = 8.5 * s;
+        let total_width = |fb: &mut Self, font: f32| -> f32 {
+            specs
+                .iter()
+                .map(|(label, _, _)| fb.measure_w(label, FontFamily::Ui, font) + pad_x * 2.0)
+                .sum::<f32>()
+                + gaps
+        };
+        while font > min_font && total_width(self, font) > inner_w {
+            font = (font - 0.5 * s).max(min_font);
+        }
+        // Every display control stays on one row. If even the compact font is
+        // too wide (for example long RTL labels), shrink the chips evenly and
+        // elide their labels rather than wrapping onto a second row.
+        let mut widths: Vec<f32> = specs
+            .iter()
+            .map(|(label, _, _)| self.measure_w(label, FontFamily::Ui, font) + pad_x * 2.0)
+            .collect();
+        let avail_widths = (inner_w - gaps).max(1.0);
+        let sum_widths: f32 = widths.iter().sum();
+        if sum_widths > avail_widths {
+            let shrink = avail_widths / sum_widths.max(1.0);
+            for width in &mut widths {
+                *width *= shrink;
             }
-            if row.is_empty() {
-                row_w = width;
-            } else {
-                row_w += gap + width;
-            }
-            row.push(Chip {
-                label,
-                width,
-                action,
-                active,
-            });
         }
-        if !row.is_empty() {
-            widest = widest.max(row_w);
-            rows.push(row);
-        }
-        if rows.is_empty() {
-            return;
-        }
-        let rows_h = rows.len() as f32 * chip_h + rows.len().saturating_sub(1) as f32 * gap;
-        let bar_w = (widest + bar_pad * 2.0).clamp(20.0 * s, max_bar_w);
-        let bar_h = rows_h + bar_pad * 2.0;
+        let total = widths.iter().sum::<f32>() + gaps;
+        let bar_w = (total + bar_pad * 2.0).clamp(20.0 * s, max_bar_w);
+        let bar_h = chip_h + bar_pad * 2.0;
         let bar = Rect::new(
             rect.center_x() - bar_w * 0.5,
             (rect.bottom() - margin - bar_h).max(rect.y + margin),
             bar_w,
             bar_h,
         );
-        self.bordered(
+        self.rounded(
             bar.x,
             bar.y,
             bar.w,
             bar.h,
-            12.0 * s,
-            col(self.colors.panel_bg, 0.94),
-            1.0 * s,
-            self.colors.border,
+            bar.h * 0.5,
+            col(self.colors.panel_bg, 0.96),
         );
         let clip = Some(rect);
-        let mut cy = bar.y + bar_pad;
-        for chips in rows {
-            let mut cx = bar.x + bar_pad;
-            for chip in chips {
-                let chip_rect = Rect::new(cx, cy, chip.width, chip_h);
-                cx += chip.width + gap;
-                let hover = self.hovered(&chip_rect);
-                let fill = if chip.active {
-                    self.colors.accent_bg
-                } else if hover {
-                    self.colors.control_bg_hover
-                } else {
-                    self.colors.control_bg
-                };
-                self.rounded(
-                    chip_rect.x,
-                    chip_rect.y,
-                    chip_rect.w,
-                    chip_rect.h,
-                    9.0 * s,
-                    fill,
-                );
-                let color = if chip.active {
-                    col(self.colors.accent, 1.0)
-                } else {
-                    col(self.colors.fg, 0.92)
-                };
-                let shown = self.elide(chip.label, FontFamily::Ui, font, chip_rect.w - 4.0 * s);
-                self.text_aligned(
-                    chip_rect,
-                    &shown,
-                    font,
-                    color,
-                    FontFamily::Ui,
-                    chip.active,
-                    Align::Center,
-                    Some(bar.tuple()),
-                );
-                self.register(chip_rect, chip.action, clip);
-            }
-            cy += chip_h + gap;
+        let mut cx = bar.x + bar_pad;
+        let cy = bar.y + bar_pad;
+        for ((label, action, active), width) in specs.into_iter().zip(widths) {
+            let chip = Chip {
+                label,
+                action,
+                active,
+            };
+            let chip_rect = Rect::new(cx, cy, width, chip_h);
+            cx += width + gap;
+            let hover = self.hovered(&chip_rect);
+            let fill = if chip.active {
+                self.colors.accent_bg
+            } else if hover {
+                self.colors.control_bg_hover
+            } else {
+                col(self.colors.fg, 0.055)
+            };
+            self.rounded(
+                chip_rect.x,
+                chip_rect.y,
+                chip_rect.w,
+                chip_rect.h,
+                9.0 * s,
+                fill,
+            );
+            let color = if chip.active {
+                col(self.colors.accent, 1.0)
+            } else {
+                col(self.colors.fg, 0.88)
+            };
+            let shown = self.elide(
+                chip.label,
+                FontFamily::Ui,
+                font,
+                (chip_rect.w - 4.0 * s).max(4.0),
+            );
+            self.text_aligned(
+                chip_rect,
+                &shown,
+                font,
+                color,
+                FontFamily::Ui,
+                chip.active,
+                Align::Center,
+                Some(bar.tuple()),
+            );
+            self.register(chip_rect, chip.action, clip);
         }
     }
 
@@ -511,11 +520,11 @@ impl<'a> FrameBuilder<'a> {
                 );
             }
             if term.scroll_offset > 0 {
-                let font = 11.5 * s;
+                let font = 12.0 * s;
                 let label = msg.jump_to_bottom;
                 let tw = self.measure_w(label, FontFamily::Ui, font);
-                let pill_h = 32.0 * s;
-                let pill_w = (tw + 26.0 * s).min((rect.w - 16.0 * s).max(40.0 * s));
+                let pill_h = 40.0 * s;
+                let pill_w = (tw + 42.0 * s).min((rect.w - 16.0 * s).max(40.0 * s));
                 let min_x = rect.x + 8.0 * s;
                 let px = (rect.center_x() - pill_w * 0.5)
                     .clamp(min_x, (rect.right() - 8.0 * s - pill_w).max(min_x));
@@ -532,15 +541,39 @@ impl<'a> FrameBuilder<'a> {
                     1.0 * s,
                     col(self.colors.accent, if hover { 0.85 } else { 0.55 }),
                 );
+                let chevron_cx = pill.x + 17.0 * s;
+                let chevron_cy = pill.center_y();
+                let chevron = col(self.colors.accent, 1.0);
+                self.line(
+                    chevron_cx - 4.0 * s,
+                    chevron_cy - 2.0 * s,
+                    chevron_cx,
+                    chevron_cy + 2.0 * s,
+                    1.7 * s,
+                    chevron,
+                );
+                self.line(
+                    chevron_cx,
+                    chevron_cy + 2.0 * s,
+                    chevron_cx + 4.0 * s,
+                    chevron_cy - 2.0 * s,
+                    1.7 * s,
+                    chevron,
+                );
                 self.text_aligned(
-                    pill,
+                    Rect::new(
+                        pill.x + 27.0 * s,
+                        pill.y,
+                        (pill.w - 34.0 * s).max(1.0),
+                        pill.h,
+                    ),
                     label,
                     font,
-                    col(self.colors.accent, 1.0),
+                    chevron,
                     FontFamily::Ui,
                     true,
                     Align::Center,
-                    Some(rect.tuple()),
+                    Some(pill.tuple()),
                 );
                 self.register(pill, HitAction::ScrollToBottom, Some(rect));
             }
@@ -562,7 +595,7 @@ impl<'a> FrameBuilder<'a> {
                 self.quad(r.right() - t, r.y, t, r.h, amber);
             }
             if pane.flow_paused {
-                let bar_h = 26.0 * s;
+                let bar_h = 34.0 * s;
                 let bar_w = (r.w - 16.0 * s).max(40.0 * s);
                 let bx = r.x + 8.0 * s;
                 let by = r.y + 8.0 * s;
@@ -572,21 +605,30 @@ impl<'a> FrameBuilder<'a> {
                     by,
                     bar_w,
                     bar_h,
-                    7.0 * s,
+                    10.0 * s,
                     col(self.colors.panel_bg, 0.96),
                     1.0 * s,
                     border,
                 );
-                let font = 11.5 * s;
-                let clip = Some((bx + 8.0 * s, by, bx + bar_w - 8.0 * s, by + bar_h));
+                let dot_r = 3.5 * s;
+                self.rounded(
+                    bx + 12.0 * s - dot_r,
+                    by + bar_h * 0.5 - dot_r,
+                    dot_r * 2.0,
+                    dot_r * 2.0,
+                    dot_r,
+                    col([245, 158, 11], 1.0),
+                );
+                let font = 12.0 * s;
+                let clip = Some((bx + 22.0 * s, by, bx + bar_w - 8.0 * s, by + bar_h));
                 self.text(
-                    bx + 8.0 * s,
+                    bx + 22.0 * s,
                     by + (bar_h - font * 1.35) * 0.5,
                     font,
                     col([245, 158, 11], 1.0),
                     FontFamily::Ui,
                     msg.flow_paused_banner,
-                    false,
+                    true,
                     clip,
                 );
                 self.register(

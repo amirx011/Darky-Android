@@ -29,6 +29,7 @@ mod app {
     mod event_loop;
     pub(crate) mod export;
     pub(crate) mod helpers;
+    pub(crate) mod hosts;
     mod input;
     pub(crate) mod input_mapping;
     pub(crate) mod keybar;
@@ -50,6 +51,7 @@ mod app {
 
 pub(crate) use app::export::*;
 pub(crate) use app::helpers::*;
+pub(crate) use app::hosts::*;
 pub(crate) use app::input_mapping::*;
 pub(crate) use app::keybar::*;
 pub(crate) use app::layout::*;
@@ -133,10 +135,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
     compute_layout, CredentialOverlay, DockDestination, FrameBuilder, FrameOverlays, GridGeom,
-    HintBadge, HintsOverlay, HitAction, HitBox, Insets, Layout, ListOverlay, ListOverlayItem,
-    MeasureCache, MobileKey, PaletteOverlay, PaneView, RdpCredentialField, Rect, SearchMatch,
-    SearchOverlay, SelectionHandle, SelectionOverlay, SettingsSection, SliderKind, SplitHandleUi,
-    TofuConfirmOverlay, UiState, ZmodemConfirmOverlay,
+    HintBadge, HintsOverlay, HitAction, HitBox, HostEditorOverlay, HostFieldView,
+    HostFormField, HostRowView, HostToggleView, HostsOverlay, HostsTab, Insets, Layout,
+    ListOverlay, ListOverlayItem, MeasureCache, MobileKey, PaletteOverlay, PaletteOverlayItem,
+    PaneView, RdpCredentialField, Rect, SearchMatch, SearchOverlay, SelectionHandle,
+    SelectionOverlay, SettingsSection, SliderKind, SplitHandleUi, TofuConfirmOverlay, UiState,
+    ZmodemConfirmOverlay,
 };
 use winit::application::ApplicationHandler;
 #[cfg(not(target_os = "android"))]

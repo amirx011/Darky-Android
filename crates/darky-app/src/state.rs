@@ -4,6 +4,7 @@ use crate::*;
 pub(crate) struct PaletteCmd {
     pub(crate) id: &'static str,
     pub(crate) label: &'static str,
+    pub(crate) group: &'static str,
 }
 
 pub(crate) struct Gpu {
@@ -168,6 +169,9 @@ pub(crate) struct App {
     pub(crate) list_query: String,
     pub(crate) list_selected: usize,
     pub(crate) list_entries: Vec<ListEntry>,
+    pub(crate) hosts_query: String,
+    pub(crate) hosts_entries: Vec<HostsEntry>,
+    pub(crate) hosts_editor: Option<HostEditor>,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) last_ctrl_tap: Option<Instant>,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -376,6 +380,9 @@ impl App {
             list_query: String::new(),
             list_selected: 0,
             list_entries: Vec::new(),
+            hosts_query: String::new(),
+            hosts_entries: Vec::new(),
+            hosts_editor: None,
             last_ctrl_tap: None,
             last_alt_tap: None,
             last_shift_tap: None,
@@ -407,225 +414,267 @@ impl App {
         )
     }
 
-    pub(crate) const PALETTE_COMMANDS: [PaletteCmd; 51] = [
+    pub(crate) const PALETTE_GROUPS: [&'static str; 7] = [
+        "tabs",
+        "panes",
+        "terminal",
+        "appearance",
+        "display",
+        "connections",
+        "tools",
+    ];
+
+    pub(crate) const PALETTE_COMMANDS: [PaletteCmd; 50] = [
         PaletteCmd {
             id: "new_tab",
             label: "New tab",
-        },
-        PaletteCmd {
-            id: "new_display",
-            label: "New local display",
+            group: "tabs",
         },
         PaletteCmd {
             id: "close_pane",
             label: "Close tab or pane",
-        },
-        PaletteCmd {
-            id: "split_right",
-            label: "Split pane right",
-        },
-        PaletteCmd {
-            id: "split_down",
-            label: "Split pane down",
-        },
-        PaletteCmd {
-            id: "search",
-            label: "Search scrollback",
-        },
-        PaletteCmd {
-            id: "palette",
-            label: "Open command palette",
-        },
-        PaletteCmd {
-            id: "settings",
-            label: "Open settings",
-        },
-        PaletteCmd {
-            id: "clear",
-            label: "Clear scrollback",
-        },
-        PaletteCmd {
-            id: "theme_next",
-            label: "Next theme",
-        },
-        PaletteCmd {
-            id: "theme_prev",
-            label: "Previous theme",
-        },
-        PaletteCmd {
-            id: "zoom_in",
-            label: "Increase font size",
-        },
-        PaletteCmd {
-            id: "zoom_out",
-            label: "Decrease font size",
-        },
-        PaletteCmd {
-            id: "zoom_reset",
-            label: "Reset font size",
-        },
-        PaletteCmd {
-            id: "font_next",
-            label: "Next font family",
-        },
-        PaletteCmd {
-            id: "paste",
-            label: "Paste clipboard",
-        },
-        PaletteCmd {
-            id: "copy",
-            label: "Copy selection",
-        },
-        PaletteCmd {
-            id: "select_all",
-            label: "Select all",
-        },
-        PaletteCmd {
-            id: "focus_left",
-            label: "Focus pane left",
-        },
-        PaletteCmd {
-            id: "focus_right",
-            label: "Focus pane right",
-        },
-        PaletteCmd {
-            id: "focus_up",
-            label: "Focus pane up",
-        },
-        PaletteCmd {
-            id: "focus_down",
-            label: "Focus pane down",
-        },
-        PaletteCmd {
-            id: "prompt_prev",
-            label: "Jump to previous prompt",
-        },
-        PaletteCmd {
-            id: "prompt_next",
-            label: "Jump to next prompt",
-        },
-        PaletteCmd {
-            id: "copy_last_output",
-            label: "Copy last command output",
-        },
-        PaletteCmd {
-            id: "jump_prev_error",
-            label: "Jump to previous error",
-        },
-        PaletteCmd {
-            id: "jump_next_error",
-            label: "Jump to next error",
-        },
-        PaletteCmd {
-            id: "open_last_output_pager",
-            label: "Open last output in pager",
+            group: "tabs",
         },
         PaletteCmd {
             id: "new_tab_profile",
             label: "New tab with profile...",
+            group: "tabs",
         },
         PaletteCmd {
             id: "switch_profile",
             label: "Switch profile...",
-        },
-        PaletteCmd {
-            id: "toggle_read_only",
-            label: "Toggle read-only mode",
+            group: "tabs",
         },
         PaletteCmd {
             id: "rename_tab",
             label: "Rename tab...",
+            group: "tabs",
         },
         PaletteCmd {
             id: "set_tab_color",
             label: "Cycle tab color",
+            group: "tabs",
         },
         PaletteCmd {
             id: "close_other_tabs",
             label: "Close other tabs",
+            group: "tabs",
+        },
+        PaletteCmd {
+            id: "split_right",
+            label: "Split pane right",
+            group: "panes",
+        },
+        PaletteCmd {
+            id: "split_down",
+            label: "Split pane down",
+            group: "panes",
+        },
+        PaletteCmd {
+            id: "focus_left",
+            label: "Focus pane left",
+            group: "panes",
+        },
+        PaletteCmd {
+            id: "focus_right",
+            label: "Focus pane right",
+            group: "panes",
+        },
+        PaletteCmd {
+            id: "focus_up",
+            label: "Focus pane up",
+            group: "panes",
+        },
+        PaletteCmd {
+            id: "focus_down",
+            label: "Focus pane down",
+            group: "panes",
         },
         PaletteCmd {
             id: "detach_pane_to_tab",
             label: "Detach pane to new tab",
-        },
-        PaletteCmd {
-            id: "monitor_activity",
-            label: "Toggle activity monitor",
-        },
-        PaletteCmd {
-            id: "monitor_finish",
-            label: "Toggle command-finish monitor",
-        },
-        PaletteCmd {
-            id: "monitor_silence",
-            label: "Cycle silence monitor (10/30/60s)",
+            group: "panes",
         },
         PaletteCmd {
             id: "toggle_broadcast",
             label: "Toggle broadcast input",
+            group: "panes",
         },
         PaletteCmd {
             id: "toggle_pane_zoom",
             label: "Zoom pane",
+            group: "panes",
         },
         PaletteCmd {
             id: "equalize_splits",
             label: "Equalize splits",
+            group: "panes",
         },
         PaletteCmd {
             id: "rotate_split",
             label: "Rotate split axis",
+            group: "panes",
         },
         PaletteCmd {
             id: "swap_pane_next",
             label: "Swap pane with next",
+            group: "panes",
+        },
+        PaletteCmd {
+            id: "search",
+            label: "Search scrollback",
+            group: "terminal",
+        },
+        PaletteCmd {
+            id: "clear",
+            label: "Clear scrollback",
+            group: "terminal",
+        },
+        PaletteCmd {
+            id: "paste",
+            label: "Paste clipboard",
+            group: "terminal",
+        },
+        PaletteCmd {
+            id: "copy",
+            label: "Copy selection",
+            group: "terminal",
+        },
+        PaletteCmd {
+            id: "select_all",
+            label: "Select all",
+            group: "terminal",
+        },
+        PaletteCmd {
+            id: "prompt_prev",
+            label: "Jump to previous prompt",
+            group: "terminal",
+        },
+        PaletteCmd {
+            id: "prompt_next",
+            label: "Jump to next prompt",
+            group: "terminal",
+        },
+        PaletteCmd {
+            id: "copy_last_output",
+            label: "Copy last command output",
+            group: "terminal",
+        },
+        PaletteCmd {
+            id: "jump_prev_error",
+            label: "Jump to previous error",
+            group: "terminal",
+        },
+        PaletteCmd {
+            id: "jump_next_error",
+            label: "Jump to next error",
+            group: "terminal",
+        },
+        PaletteCmd {
+            id: "open_last_output_pager",
+            label: "Open last output in pager",
+            group: "terminal",
+        },
+        PaletteCmd {
+            id: "toggle_read_only",
+            label: "Toggle read-only mode",
+            group: "terminal",
         },
         PaletteCmd {
             id: "toggle_block_selection",
             label: "Block (rectangular) selection",
+            group: "terminal",
         },
         PaletteCmd {
             id: "hints",
             label: "Show hints overlay",
+            group: "terminal",
         },
         PaletteCmd {
             id: "export_txt",
             label: "Export scrollback as TXT",
+            group: "terminal",
         },
         PaletteCmd {
             id: "export_html",
             label: "Export scrollback as HTML",
+            group: "terminal",
         },
         PaletteCmd {
-            id: "snippets",
-            label: "Snippets (quick commands)",
+            id: "theme_next",
+            label: "Next theme",
+            group: "appearance",
+        },
+        PaletteCmd {
+            id: "theme_prev",
+            label: "Previous theme",
+            group: "appearance",
+        },
+        PaletteCmd {
+            id: "zoom_in",
+            label: "Increase font size",
+            group: "appearance",
+        },
+        PaletteCmd {
+            id: "zoom_out",
+            label: "Decrease font size",
+            group: "appearance",
+        },
+        PaletteCmd {
+            id: "zoom_reset",
+            label: "Reset font size",
+            group: "appearance",
+        },
+        PaletteCmd {
+            id: "font_next",
+            label: "Next font family",
+            group: "appearance",
+        },
+        PaletteCmd {
+            id: "new_display",
+            label: "New local display",
+            group: "display",
         },
         PaletteCmd {
             id: "ssh_manager",
             label: "SSH manager",
+            group: "connections",
         },
         PaletteCmd {
             id: "rdp_manager",
             label: "RDP manager",
+            group: "connections",
+        },
+        PaletteCmd {
+            id: "settings",
+            label: "Open settings",
+            group: "tools",
+        },
+        PaletteCmd {
+            id: "monitor_activity",
+            label: "Toggle activity monitor",
+            group: "tools",
+        },
+        PaletteCmd {
+            id: "monitor_finish",
+            label: "Toggle command-finish monitor",
+            group: "tools",
+        },
+        PaletteCmd {
+            id: "monitor_silence",
+            label: "Cycle silence monitor (10/30/60s)",
+            group: "tools",
+        },
+        PaletteCmd {
+            id: "snippets",
+            label: "Snippets (quick commands)",
+            group: "tools",
         },
         PaletteCmd {
             id: "unicode_picker",
             label: "Unicode / emoji picker",
+            group: "tools",
         },
     ];
 
-    /// Most-used commands kept directly in the main-screen palette; the
-    /// remaining catalog lives in Settings → Commands.
-    pub(crate) const PALETTE_COMMON_IDS: [&str; 10] = [
-        "new_tab",
-        "new_display",
-        "search",
-        "settings",
-        "paste",
-        "copy",
-        "select_all",
-        "clear",
-        "hints",
-        "snippets",
-    ];
 }

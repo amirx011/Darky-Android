@@ -53,6 +53,7 @@ impl App {
             && !touch.panel
             && !touch.dropdown
             && !self.ui.settings_open
+            && !self.ui.hosts_open
             && !self.ui.tab_list_open
             && !self.palette_open
             && self.list_mode.is_none()
@@ -72,6 +73,7 @@ impl App {
 
     pub(super) fn touch_on_display(&self, touch: &TouchGesture) -> bool {
         self.display_active()
+            && !self.ui.hosts_open
             && !touch.keybar
             && !touch.panel
             && !touch.dropdown
@@ -206,6 +208,14 @@ impl App {
                 {
                     return false;
                 }
+                if self.ui.hosts_open
+                    && !self.ui.hosts_panel_rect.is_some_and(|r| r.contains(x, y))
+                    && !self.ui.android_help
+                    && !self.ui.android_storage_prompt
+                {
+                    self.close_hosts();
+                    return true;
+                }
                 // A tap outside the settings panel dismisses it without
                 // activating the control underneath.
                 if self.ui.settings_open
@@ -219,7 +229,11 @@ impl App {
                 // Touch controls defer activation to release so a drag
                 // anywhere on the settings panel scrolls it. Sliders are the
                 // exception: they need immediate press-and-drag adjustment.
-                if self.ui.settings_open && self.ui.panel_rect.is_some_and(|r| r.contains(x, y)) {
+                let settings_panel =
+                    self.ui.settings_open && self.ui.panel_rect.is_some_and(|r| r.contains(x, y));
+                let hosts_panel =
+                    self.ui.hosts_open && self.ui.hosts_panel_rect.is_some_and(|r| r.contains(x, y));
+                if settings_panel || hosts_panel {
                     let dropdown_hit = (self.ui.theme_menu_open || self.ui.starship_menu_open)
                         && self
                             .ui
@@ -336,6 +350,7 @@ impl App {
                 }
                 if self.display_active()
                     && !self.ui.settings_open
+                    && !self.ui.hosts_open
                     && self.display_contains_point(x, y)
                 {
                     self.ui.theme_menu_open = false;
@@ -736,7 +751,17 @@ impl App {
             TouchMode::Scroll => {
                 if panel {
                     if delta_y != 0.0 {
-                        if touch.dropdown {
+                        if self.ui.hosts_open {
+                            let next = settings_scroll_by_pixels(
+                                self.ui.hosts_scroll,
+                                delta_y,
+                                self.ui.max_hosts_scroll,
+                            );
+                            if (next - self.ui.hosts_scroll).abs() > 0.001 {
+                                self.ui.hosts_scroll = next;
+                                self.request_redraw();
+                            }
+                        } else if touch.dropdown {
                             let row_h =
                                 (crate::ui::DROPDOWN_ITEM_HEIGHT * self.ui_scale()).max(1.0);
                             touch.scroll_accum -= delta_y;

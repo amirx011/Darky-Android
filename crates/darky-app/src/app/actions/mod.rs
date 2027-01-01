@@ -22,6 +22,9 @@ impl App {
 
     /// Close transient overlays before a bottom-dock destination takes over.
     fn close_dock_overlays(&mut self) {
+        if self.ui.hosts_open {
+            self.close_hosts();
+        }
         if self.palette_open {
             self.close_palette();
         }
@@ -79,9 +82,7 @@ impl App {
                 self.request_redraw();
             }
             DockDestination::Hosts => {
-                if !self.ui.settings_open
-                    && self.list_mode.is_some_and(|mode| mode == ListMode::SshHosts)
-                {
+                if self.ui.hosts_open {
                     self.request_redraw();
                     return;
                 }
@@ -89,7 +90,7 @@ impl App {
                 if self.ui.settings_open {
                     self.close_settings();
                 }
-                self.open_list(ListMode::SshHosts);
+                self.open_hosts(HostsTab::Ssh);
                 self.request_redraw();
             }
             DockDestination::Settings => {
@@ -604,8 +605,8 @@ impl App {
             "export_txt" => self.export_active_scrollback(ExportFormat::Txt),
             "export_html" => self.export_active_scrollback(ExportFormat::Html),
             "snippets" => self.open_list(ListMode::Snippets),
-            "ssh_manager" => self.open_list(ListMode::SshHosts),
-            "rdp_manager" => self.open_list(ListMode::RdpHosts),
+            "ssh_manager" => self.open_hosts(HostsTab::Ssh),
+            "rdp_manager" => self.open_hosts(HostsTab::Rdp),
             "unicode_picker" => self.open_list(ListMode::Unicode),
             _ => {}
         }

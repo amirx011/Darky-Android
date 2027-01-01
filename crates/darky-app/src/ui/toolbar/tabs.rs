@@ -10,10 +10,10 @@ impl<'a> FrameBuilder<'a> {
         }
         let rtl = self.layout.rtl;
         let gap = 4.0 * s;
-        let title_size = 12.0 * s;
-        let close_w = 17.0 * s;
-        // Keep the glyph compact but give fingers a 28dp target.
-        let close_hit_w = close_w.max(28.0 * s);
+        let title_size = 12.5 * s;
+        let close_w = 18.0 * s;
+        // Keep the glyph compact while giving fingers a comfortable target.
+        let close_hit_w = close_w.max(30.0 * s);
         let pad_l = 9.0 * s;
         let pad_r = 6.0 * s;
         let icon_w = 14.0 * s;
@@ -44,7 +44,7 @@ impl<'a> FrameBuilder<'a> {
         // Every tab shares the strip until the 56dp floor; beyond that the
         // remaining tabs live behind an overflow button and scrollable list.
         let overflow = min_total > region.w + 0.5;
-        let list_btn_w = 34.0 * s;
+        let list_btn_w = 38.0 * s;
         let strip_w = if overflow {
             (region.w - list_btn_w - gap).max(0.0)
         } else {
@@ -72,7 +72,7 @@ impl<'a> FrameBuilder<'a> {
             Some((avail / visible_tabs as f32).max(min_tab_w))
         };
 
-        let tab_h = 30.0 * s;
+        let tab_h = 34.0 * s;
         let ty = region.y + (region.h - tab_h) * 0.5;
         let start = if overflow {
             let active = self.active.min(n.saturating_sub(1));
@@ -115,11 +115,14 @@ impl<'a> FrameBuilder<'a> {
             let c = self.colors;
             if active {
                 let bg = c.accent_bg;
-                let border = col(c.accent, 0.27);
-                self.bordered(rect.x, rect.y, rect.w, rect.h, 9.0 * s, bg, 1.0 * s, border);
+                let border = col(c.accent, 0.30);
+                self.bordered(rect.x, rect.y, rect.w, rect.h, 10.0 * s, bg, 1.0 * s, border);
             } else if hovered {
                 let bg = c.control_bg_hover;
-                self.rounded(rect.x, rect.y, rect.w, rect.h, 9.0 * s, bg);
+                self.rounded(rect.x, rect.y, rect.w, rect.h, 10.0 * s, bg);
+            } else {
+                let bg = col(c.fg, 0.04);
+                self.rounded(rect.x, rect.y, rect.w, rect.h, 10.0 * s, bg);
             }
             let fg = if active {
                 col(self.colors.fg, 1.0)
@@ -284,7 +287,7 @@ impl<'a> FrameBuilder<'a> {
                     close_rect.y,
                     close_rect.w,
                     close_rect.h,
-                    5.0 * s,
+                    6.0 * s,
                     col(self.colors.accent, 0.2),
                 );
             }
@@ -333,7 +336,7 @@ impl<'a> FrameBuilder<'a> {
             } else {
                 self.colors.control_bg
             };
-            self.rounded(btn.x, btn.y, btn.w, btn.h, 9.0 * s, fill);
+            self.rounded(btn.x, btn.y, btn.w, btn.h, 10.0 * s, fill);
             let fg = if self.ui.tab_list_open {
                 col(self.colors.accent, 1.0)
             } else {
@@ -424,8 +427,8 @@ impl<'a> FrameBuilder<'a> {
         let avail = self.overlay_area();
         let w = (440.0 * s).min(avail.w);
         let row_h = TAB_LIST_ROW_HEIGHT * s;
-        let header_h = 46.0 * s;
-        let footer_h = 36.0 * s;
+        let header_h = 48.0 * s;
+        let footer_h = 44.0 * s;
         let pad = 10.0 * s;
         let max_rows =
             (((avail.h - header_h - footer_h - pad) / row_h).floor() as i32).clamp(1, 16) as usize;
@@ -442,14 +445,14 @@ impl<'a> FrameBuilder<'a> {
             y,
             w,
             h,
-            12.0 * s,
+            14.0 * s,
             col(self.colors.panel_bg, 0.99),
             1.0 * s,
             self.colors.control_border,
         );
         self.register(Rect::new(x, y, w, h), HitAction::Noop, None);
         let title = self.msg().tab_list_title;
-        let close_size = 30.0 * s;
+        let close_size = 34.0 * s;
         let close_btn = Rect::new(
             if rtl {
                 x + pad
@@ -473,7 +476,7 @@ impl<'a> FrameBuilder<'a> {
         self.text_aligned(
             Rect::new(
                 title_left,
-                y + 12.0 * s,
+                y + 13.0 * s,
                 (title_right - title_left).max(1.0),
                 15.0 * s * 1.35,
             ),
@@ -492,7 +495,7 @@ impl<'a> FrameBuilder<'a> {
                 close_btn.y,
                 close_btn.w,
                 close_btn.h,
-                7.0 * s,
+                8.0 * s,
                 col(self.colors.accent, 0.2),
             );
         }
@@ -526,7 +529,7 @@ impl<'a> FrameBuilder<'a> {
                     rect.y,
                     rect.w,
                     rect.h,
-                    7.0 * s,
+                    8.0 * s,
                     self.colors.accent_bg,
                 );
             } else if hovered {
@@ -535,7 +538,7 @@ impl<'a> FrameBuilder<'a> {
                     rect.y,
                     rect.w,
                     rect.h,
-                    7.0 * s,
+                    8.0 * s,
                     self.colors.control_bg_hover,
                 );
             }
@@ -623,8 +626,8 @@ impl<'a> FrameBuilder<'a> {
             1.0 * s,
             self.colors.border,
         );
-        let btn_w = 38.0 * s;
-        let btn_h = 28.0 * s;
+        let btn_w = 44.0 * s;
+        let btn_h = 36.0 * s;
         let by = footer_y + (footer_h - btn_h) * 0.5;
         let (up, down) = if rtl {
             (
@@ -650,14 +653,14 @@ impl<'a> FrameBuilder<'a> {
                     rect.y,
                     rect.w,
                     rect.h,
-                    6.0 * s,
+                    8.0 * s,
                     self.colors.control_bg_hover,
                 );
             }
             self.text_aligned(
                 rect,
                 label,
-                13.0 * s,
+                14.0 * s,
                 if enabled {
                     col(self.colors.fg, 0.9)
                 } else {

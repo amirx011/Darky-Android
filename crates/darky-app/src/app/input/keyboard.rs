@@ -545,6 +545,10 @@ impl App {
         if modifier_only && (kitty_flags & KITTY_KB_ALL_KEYS) == 0 && !self.display_active() {
             return;
         }
+        if self.ui.hosts_open {
+            self.handle_hosts_key(&event);
+            return;
+        }
         #[cfg(target_os = "android")]
         if event.state == ElementState::Pressed
             && matches!(event.logical_key, Key::Named(NamedKey::BrowserBack))
@@ -738,5 +742,69 @@ impl App {
         }
         self.send_active(&bytes);
         self.request_redraw();
+    }
+}
+
+
+impl App {
+    pub(crate) fn handle_hosts_key(&mut self, event: &winit::event::KeyEvent) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        let shift = self.modifiers.shift_key();
+        let ctrl = self.modifiers.control_key();
+        let alt = self.modifiers.alt_key();
+        if let Some(editor) = self.hosts_editor.as_ref() {
+            let focus = editor.focus;
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) | Key::Named(NamedKey::BrowserBack) => {
+                    self.hosts_cancel_editor();
+                }
+                Key::Named(NamedKey::Tab) => self.hosts_cycle_focus(!shift),
+                Key::Named(NamedKey::ArrowDown) => self.hosts_cycle_focus(true),
+                Key::Named(NamedKey::ArrowUp) => self.hosts_cycle_focus(false),
+                Key::Named(NamedKey::Backspace) => self.hosts_backspace(),
+                Key::Named(NamedKey::Enter) => self.hosts_save_editor(),
+                Key::Character(s) => {
+                    if ctrl && s.eq_ignore_ascii_case("u") {
+                        if let Some(editor) = self.hosts_editor.as_mut() {
+                            editor.clear_focus();
+                        }
+                        self.request_redraw();
+                    } else if !ctrl && !alt {
+                        if s == " " && focus.is_toggle() {
+                            self.hosts_toggle_field(focus);
+                        } else {
+                            self.hosts_append_text(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) | Key::Named(NamedKey::BrowserBack) => {
+                self.hosts_escape();
+            }
+            Key::Named(NamedKey::Tab) => {
+                let next = self.ui.hosts_tab.other();
+                self.hosts_set_tab(next);
+            }
+            Key::Named(NamedKey::ArrowUp) => self.hosts_scroll_by_rows(-1.0),
+            Key::Named(NamedKey::ArrowDown) => self.hosts_scroll_by_rows(1.0),
+            Key::Named(NamedKey::Backspace) => self.hosts_backspace(),
+            Key::Character(s) => {
+                if ctrl && s.eq_ignore_ascii_case("u") {
+                    self.hosts_clear_search();
+                } else if !ctrl && !alt {
+                    if !self.ui.hosts_search_focus {
+                        self.hosts_focus_search();
+                    }
+                    self.hosts_append_text(s);
+                }
+            }
+            _ => {}
+        }
     }
 }

@@ -95,28 +95,58 @@ After changes to Android UI chrome, verify:
 
 1. **Dock layout:** the bottom dock shows **Terminal · Display · Hosts ·
    Settings** with the active accent pill; it stays visible above the keybar
-   and while Settings or a non-modal overlay is open. Keybar stacks above the
-   dock and is hidden while Settings is open. On mobile the top toolbar has no
-   Settings button (Settings is reached only from the dock). Labels and tap
+   and while Settings, Hosts or a non-modal overlay is open. Keybar stacks above
+   the dock on terminal tabs and focused Display panes (below the single-row
+   display toolbar), and is hidden while Settings or Hosts is open. On mobile
+   the terminal top toolbar (tabs, new tab, search, palette) is hidden on
+   full-page Settings/Hosts and focused Display, reclaiming its height, and has
+   no Settings button (Settings is reached only from the dock). Labels and tap
    order mirror in Persian/RTL.
-2. **Navigation:** **Terminal** returns from Display/Settings and clears
+2. **Navigation:** **Terminal** returns from Display/Settings/Hosts and clears
    overlays; **Display** switches to/creates a display tab; **Hosts** opens the
-   unified SSH/RDP list (tapping it again keeps the list/query/selection);
-   **Settings** opens/toggles the full-page opaque panel. Modal dialogs
-   (storage prompt, guest setup, help, TOFU/credentials) still block dock taps.
-3. **Palette split:** the main palette lists only the 10 common commands
-   (new tab/display, search, settings, paste, copy, select all, clear, hints,
-   snippets); **Settings → Commands** lists the remaining catalog in 44dp rows
-   and executing a row closes Settings and runs the command. Android hides
-   `font_next`; desktop keeps it.
-4. **IME and chrome:** while the soft keyboard is visible the dock disappears
+   dedicated full-page Hosts manager above the dock (tapping it again keeps the
+   page/query/focus); **Settings** opens/toggles the full-page opaque panel.
+   Modal dialogs (storage prompt, guest setup, help, TOFU/credentials) still
+   block dock taps. Back/Escape unwinds Hosts editor → search focus → page.
+3. **Settings tabs:** **Appearance / Terminal / System**, with no command
+   catalog. The redesigned shell has no terminal top toolbar above it, uses a
+   compact app bar, slim underline tabs and
+   borderless grouped lists (captions + dividers + flat 42dp+ rows) with no page
+   frame line. Appearance has a compact live preview above mode/theme/Starship
+   groups; Terminal groups typography/shell/terminal behaviour with collapsible
+   sections; System owns Local display, Android storage/rootfs (grant/reset/
+   backup/restore), maintenance/boot/diagnostics/battery, and remote control.
+4. **Palette:** one searchable palette grouped as Tabs, Panes, Terminal,
+   Appearance, Display, Connections, Tools with visible group headers and
+   separators; search matches label/id/group. Executing a row closes the
+   palette and runs the command; the old `palette` self-command is gone. Android
+   hides desktop-only `font_next`; desktop keeps it.
+5. **Hosts manager:** borderless page with compact header, slim SSH/RDP tabs,
+   search/add row, centered empty states (both title and wrapped description are
+   centered in LTR and RTL) and a compact scrollable row list; SSH shows saved
+   bookmarks and a separate read-only `~/.ssh/config` group (config hosts have
+   no Edit/Delete). Long names/connection strings elide instead of colliding
+   with badges. Add opens the editor modal; tapping a field requests the soft
+   keyboard, but opening Hosts must **not** raise it. Delete requires two taps on
+   a row; Save validates and refreshes the list. Connect on an SSH host closes
+   Hosts and opens a terminal tab; RDP validates and opens the credential/connect
+   flow. Dock stays visible and keybar hidden while Hosts is open.
+6. **IME and chrome:** while the soft keyboard is visible the dock disappears
    completely (no reserved height, drawing or hits) and the keybar sits
    directly above the IME; hiding the keyboard restores the dock with the
-   keybar above it. Palette/list/tab-list backdrops and toasts stop above the
-   keybar/dock; the display pane bar stays above the keybar.
-5. **Keybar layout:** default rows are two aligned even-column 9-key rows
+   keybar above it. Palette/list/tab-list/Hosts backdrops and toasts stop above
+   the keybar/dock; on a Display the single-row display toolbar sits above the
+   keybar/dock/IME, and the toolbar's **Keybar** chip toggles the keybar. On a
+   stopped Display pane only the Start/Reconnect pill is tappable (tapping the
+   empty background does nothing). On a running local Display, the toolbar's
+   **Close** stops the display and returns to the stopped Start placeholder; a
+   second Close closes the tab.
+7. **Keybar layout:** default rows are two aligned even-column 9-key rows
    (`Esc Ctrl Alt Shift Tab Copy Paste Kbd More` and `Home End PgUp PgDn Del
-   Left Up Down Right`); tapping keys still reaches the shell/IME.
+   Left Up Down Right`); tapping keys still reaches the shell/IME. Terminal and
+   Display panes share the keybar (RDP keeps its preset keybar); on a focused
+   Display it sits directly under the seven-control single-row display toolbar
+   and above the dock.
 
 ## Phase 3 and Phase 4 verification checklists
 
@@ -185,6 +215,9 @@ keybar/dock heights scale with display density and change with IME visibility.
 - With the keyboard hidden the keybar sits directly above the 56dp dock, which
   splits the width into four equal slots: Terminal, Display, Hosts, Settings.
   With the IME visible the dock is gone and the keybar sits at the top of the IME.
+  On a focused Display the single-row display toolbar sits directly above the
+  keybar, which sits above the dock/IME; the terminal top toolbar is not shown
+  on Display, Settings, or Hosts.
 - Keybar defaults are two even-column 9-key rows: row 1 `Esc Ctrl Alt Shift Tab
   Copy Paste Kbd More`; row 2 `Home End PgUp PgDn Del Left Up Down Right`.
 - `Del` is mapped to forward-delete: place the cursor before the text before

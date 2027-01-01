@@ -34,16 +34,17 @@
         app.handle_dock(DockDestination::Settings);
         app.handle_dock(DockDestination::Hosts);
         assert!(!app.ui.settings_open);
-        assert_eq!(app.list_mode, Some(ListMode::SshHosts));
-        app.list_query = "prod".to_string();
-        app.list_selected = 3;
+        assert!(app.ui.hosts_open);
+        assert_eq!(app.ui.hosts_tab, HostsTab::Ssh);
+        app.hosts_query = "prod".to_string();
+        app.ui.hosts_search_focus = true;
         app.handle_dock(DockDestination::Hosts);
-        assert_eq!(app.list_mode, Some(ListMode::SshHosts));
-        assert_eq!(app.list_query, "prod");
-        assert_eq!(app.list_selected, 3);
+        assert!(app.ui.hosts_open);
+        assert_eq!(app.hosts_query, "prod");
+        assert!(app.ui.hosts_search_focus);
 
         app.handle_dock(DockDestination::Display);
-        assert_eq!(app.list_mode, None);
+        assert!(!app.ui.hosts_open);
         assert!(!app.palette_open);
     }
 

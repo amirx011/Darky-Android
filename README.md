@@ -75,7 +75,7 @@ bookmarks live in `~/.config/darky/snippets.json` with `--mosh`, `--local-forwar
 ### Local display
 - Display tabs support direct touch or trackpad input, pinch zoom/pan, physical keyboard/evdev + IME, and a
   collapsible floating bar (**Touch/Trackpad**, **Keyboard**, **Keybar**, **Right-Click**, **Reset zoom**,
-  **Close**). **Keybar** hides the keybar only while a display pane is focused.
+  **Close**). The accessory keybar sits directly below that bar; **Keybar** hides/shows it.
 - `darky display start|stop|status` and `darky xwayland start|stop` control the runtime; Settings → Terminal
   auto-start starts only Wayland; closing the last display tab or exiting stops both servers.
 

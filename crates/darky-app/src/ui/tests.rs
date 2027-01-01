@@ -158,9 +158,8 @@
         let menu = dropdown_menu_rect(button, 8, body, 1.0);
         assert_eq!(menu.x, button.x);
         assert_eq!(menu.w, button.w);
-        assert_eq!(menu.h, 8.0 * 30.0 + 8.0);
-        assert!(menu.y >= body.y && menu.bottom() <= body.bottom());
-        assert!(menu.y >= button.bottom());
+        assert_eq!(menu.h, 8.0 * 44.0 + 8.0);
+        assert!(menu.y >= body.y + 4.0 && menu.bottom() <= body.bottom() - 4.0);
         // Near the bottom edge the menu flips above the button.
         let low_button = Rect::new(20.0, 420.0, 300.0, 34.0);
         let flipped = dropdown_menu_rect(low_button, 4, body, 1.0);
@@ -178,8 +177,8 @@
         assert_eq!(long.h, short.h - 8.0);
         assert!(long.y >= short.y + 4.0 && long.bottom() <= short.bottom() - 4.0);
         let visible = super::dropdown_visible_items(long, 12, 1.0);
-        assert_eq!(visible, 6);
-        assert_eq!(super::dropdown_visible_items(long, 12, 1.0), 6);
+        assert_eq!(visible, 4);
+        assert_eq!(super::dropdown_visible_items(long, 12, 1.0), 4);
     }
 
     #[test]
@@ -517,6 +516,7 @@
             selection_extras: &[],
             hints: None,
             list: None,
+            hosts: None,
             broadcast: false,
             zoomed: false,
             dock_active: DockDestination::Terminal,
@@ -823,7 +823,10 @@
         let mut overlays = empty_overlays();
         overlays.palette = Some(PaletteOverlay {
             query: "palette-query-unique".to_string(),
-            items: vec!["palette-item".to_string()],
+            items: vec![PaletteOverlayItem {
+                label: "palette-item".to_string(),
+                group_label: String::new(),
+            }],
             selected: 0,
             rename: false,
         });
@@ -1190,7 +1193,10 @@
         let mut overlays = empty_overlays();
         overlays.palette = Some(PaletteOverlay {
             query: String::new(),
-            items: vec!["item".to_string()],
+            items: vec![PaletteOverlayItem {
+                label: "item".to_string(),
+                group_label: String::new(),
+            }],
             selected: 0,
             rename: false,
         });
@@ -1860,7 +1866,7 @@
     }
 
     #[test]
-    fn settings_commands_tab_lists_only_non_common_commands() {
+    fn settings_tabs_cover_appearance_terminal_and_system() {
         let presets = crate::presets();
         let config = Config::defaults(&presets);
         let theme =
@@ -1877,7 +1883,8 @@
         layout.term = Rect::new(0.0, 40.0, 400.0, 760.0);
         let mut ui = UiState {
             settings_open: true,
-            settings_tab: SettingsTab::Commands,
+            settings_tab: SettingsTab::System,
+            settings_sections_open: SettingsSection::DEFAULT_OPEN,
             ..Default::default()
         };
         let mut scene = Scene::new();
@@ -1900,24 +1907,28 @@
         );
         builder.build();
 
-        let commands: Vec<&str> = ui
+        let tabs: Vec<SettingsTab> = ui
             .hits
             .iter()
-            .filter_map(|hit| match &hit.action {
-                HitAction::SettingsCommand(id) => Some(id.as_str()),
+            .filter_map(|hit| match hit.action {
+                HitAction::SettingsTab(tab) => Some(tab),
                 _ => None,
             })
             .collect();
-        assert!(commands.contains(&"close_pane"));
-        assert!(commands.contains(&"split_right"));
-        for common in crate::App::PALETTE_COMMON_IDS {
-            assert!(
-                !commands.contains(&common),
-                "common command {common} must stay in the palette only"
-            );
-        }
-        assert!(scene_text(&scene.ui_texts, "More terminal and window commands"));
-        assert!(scene_text(&scene.ui_texts, "Close tab or pane"));
+        assert_eq!(
+            tabs,
+            vec![
+                SettingsTab::Appearance,
+                SettingsTab::Terminal,
+                SettingsTab::System
+            ]
+        );
+        let msg = messages(Lang::En);
+        assert!(scene_text(&scene.ui_texts, msg.tab_system));
+        assert!(ui
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.action, HitAction::LocalDisplayAutoStartToggle)));
     }
 
     #[test]
@@ -2144,7 +2155,7 @@
             .iter()
             .filter(|hit| matches!(hit.action, HitAction::SettingsSectionToggle(_)))
             .collect();
-        assert!(toggles.len() >= 3);
+        assert!(toggles.len() >= 2);
         for toggle in &toggles {
             assert!(
                 toggle.rect.h >= 36.0,
@@ -2157,7 +2168,7 @@
             .hits
             .iter()
             .any(|hit| matches!(hit.action, HitAction::Slider(SliderKind::FontSize))));
-        assert!(ui
+        assert!(!ui
             .hits
             .iter()
             .any(|hit| matches!(hit.action, HitAction::LocalDisplayAutoStartToggle)));
@@ -2178,6 +2189,14 @@
             .iter()
             .any(|hit| matches!(hit.action, HitAction::CursorStyle(_))));
         assert!(ui.max_settings_scroll > collapsed_scroll);
+
+        ui.settings_tab = SettingsTab::System;
+        ui.settings_sections_open = SettingsSection::DEFAULT_OPEN;
+        build(&mut ui);
+        assert!(ui
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.action, HitAction::LocalDisplayAutoStartToggle)));
     }
 
     #[test]
@@ -2718,7 +2737,7 @@
     }
 
     #[test]
-    fn settings_terminal_card_exposes_local_display_toggle_and_start_stop() {
+    fn settings_system_card_exposes_local_display_toggle_and_start_stop() {
         let presets = crate::presets();
         let config = Config::defaults(&presets);
         let theme =
@@ -2735,7 +2754,7 @@
         layout.term = Rect::new(0.0, 40.0, 400.0, 2560.0);
         let mut ui = UiState {
             settings_open: true,
-            settings_tab: SettingsTab::Terminal,
+            settings_tab: SettingsTab::System,
             settings_sections_open: SettingsSection::DEFAULT_OPEN,
             ..Default::default()
         };

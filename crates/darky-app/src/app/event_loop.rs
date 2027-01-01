@@ -219,7 +219,7 @@ impl ApplicationHandler for App {
                         size.height as f32,
                         scale,
                         &self.config,
-                        self.ui.settings_open,
+                        self.ui.settings_open || self.ui.hosts_open,
                         rtl,
                         insets,
                         keybar_rows,

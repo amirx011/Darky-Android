@@ -154,13 +154,24 @@ impl App {
                 size.height as f32,
                 scale,
                 &self.config,
-                self.ui.settings_open,
+                self.ui.settings_open || self.ui.hosts_open,
                 rtl,
                 insets,
                 keybar_rows,
                 self.ui.mobile_keyboard,
             )
         };
+        if layout.mobile
+            && !(self.ui.settings_open || self.ui.hosts_open)
+            && self.display_active()
+        {
+            layout.term = Rect::new(
+                layout.term.x,
+                layout.insets.top,
+                layout.term.w,
+                layout.term.h + layout.topbar_h,
+            );
+        }
         layout.corner_radius = if cfg!(target_os = "android") || window.is_maximized() {
             0.0
         } else {
@@ -271,7 +282,16 @@ impl App {
                 items: self
                     .palette_filtered
                     .iter()
-                    .map(|cmd| cmd.label.to_string())
+                    .map(|cmd| PaletteOverlayItem {
+                        label: cmd.label.to_string(),
+                        group_label: if self.palette_rename {
+                            String::new()
+                        } else {
+                            i18n::palette_group_label(self.lang, cmd.group)
+                                .unwrap_or(cmd.group)
+                                .to_string()
+                        },
+                    })
                     .collect(),
                 selected: self.palette_selected,
                 rename: self.palette_rename,
@@ -327,8 +347,6 @@ impl App {
             let msg = messages(self.lang);
             let (title, placeholder) = match mode {
                 ListMode::Snippets => (msg.list_snippets_title, msg.list_snippets_placeholder),
-                ListMode::SshHosts => (msg.list_ssh_title, msg.list_ssh_placeholder),
-                ListMode::RdpHosts => (msg.list_rdp_title, msg.list_rdp_placeholder),
                 ListMode::Unicode => (msg.list_unicode_title, msg.list_unicode_placeholder),
             };
             ListOverlay {
@@ -346,6 +364,115 @@ impl App {
                 selected: self.list_selected,
             }
         });
+        let hosts_overlay = if self.ui.hosts_open {
+            let msg = messages(self.lang);
+            let rows = self
+                .hosts_entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let mut badges = Vec::new();
+                    if entry.config() {
+                        badges.push(msg.hosts_badge_config.to_string());
+                    } else if entry.tab == HostsTab::Rdp {
+                        badges.push(msg.hosts_badge_rdp.to_string());
+                    } else {
+                        if entry.sftp {
+                            badges.push(msg.hosts_badge_sftp.to_string());
+                        }
+                        if entry.use_mosh {
+                            badges.push(msg.hosts_badge_mosh.to_string());
+                        }
+                    }
+                    HostRowView {
+                        name: entry.name.clone(),
+                        sub: entry.sub.clone(),
+                        detail: entry.detail.clone(),
+                        badges,
+                        config: entry.config(),
+                        confirm_delete: self.ui.hosts_delete_confirm == Some(index),
+                    }
+                })
+                .collect();
+            let editor = self.hosts_editor.as_ref().map(|ed| {
+                let field_label = |field| match field {
+                    HostFormField::Name => msg.hosts_form_name,
+                    HostFormField::Hostname => msg.hosts_form_hostname,
+                    HostFormField::User => msg.hosts_form_user,
+                    HostFormField::Port => msg.hosts_form_port,
+                    HostFormField::Identity => msg.hosts_form_identity,
+                    HostFormField::RemoteCommand => msg.hosts_form_remote_command,
+                    HostFormField::Domain => msg.hosts_form_domain,
+                    HostFormField::Width => msg.hosts_form_width,
+                    HostFormField::Height => msg.hosts_form_height,
+                    HostFormField::SshHost => msg.hosts_form_ssh_host,
+                    HostFormField::SshLocalPort => msg.hosts_form_ssh_local_port,
+                    HostFormField::SshRemoteHost => msg.hosts_form_ssh_remote_host,
+                    HostFormField::Sftp => msg.hosts_form_sftp,
+                    HostFormField::Mosh => msg.hosts_form_mosh,
+                    HostFormField::Clipboard => msg.hosts_form_clipboard,
+                    HostFormField::DynamicResize => msg.hosts_form_dynamic_resize,
+                };
+                let placeholder = |field| match field {
+                    HostFormField::Name => "my-server",
+                    HostFormField::Hostname => "example.com",
+                    HostFormField::User => "root",
+                    HostFormField::Port if ed.tab == HostsTab::Rdp => "3389",
+                    HostFormField::Port => "22",
+                    HostFormField::Identity => "~/.ssh/id_ed25519",
+                    HostFormField::RemoteCommand => "tmux attach",
+                    HostFormField::Domain => "EXAMPLE",
+                    HostFormField::Width => "1280",
+                    HostFormField::Height => "800",
+                    HostFormField::SshHost => "user@jump.example",
+                    HostFormField::SshLocalPort => "3389",
+                    HostFormField::SshRemoteHost => "127.0.0.1",
+                    _ => "",
+                };
+                HostEditorOverlay {
+                    title: if ed.tab == HostsTab::Ssh {
+                        msg.hosts_form_ssh_title.to_string()
+                    } else {
+                        msg.hosts_form_rdp_title.to_string()
+                    },
+                    fields: ed
+                        .fields()
+                        .iter()
+                        .copied()
+                        .map(|field| HostFieldView {
+                            field,
+                            label: field_label(field).to_string(),
+                            value: ed.value(field).to_string(),
+                            placeholder: placeholder(field).to_string(),
+                        })
+                        .collect(),
+                    toggles: ed
+                        .toggles()
+                        .iter()
+                        .copied()
+                        .map(|field| HostToggleView {
+                            field,
+                            label: field_label(field).to_string(),
+                            checked: ed.toggle_value(field),
+                        })
+                        .collect(),
+                    focus: ed.focus,
+                    error: ed.error.clone(),
+                    editing: ed.editing.is_some(),
+                    note: msg.hosts_form_required_note.to_string(),
+                }
+            });
+            Some(HostsOverlay {
+                tab: self.ui.hosts_tab,
+                query: self.hosts_query.clone(),
+                search_focus: self.ui.hosts_search_focus,
+                rows,
+                notice: self.ui.hosts_notice.clone(),
+                editor,
+            })
+        } else {
+            None
+        };
         let selection_extras = &self.selection_extras;
         let zmodem_confirm = self
             .pending_zmodem
@@ -378,10 +505,7 @@ impl App {
         });
         let dock_active = if self.ui.settings_open {
             DockDestination::Settings
-        } else if self
-            .list_mode
-            .is_some_and(|mode| matches!(mode, ListMode::SshHosts | ListMode::RdpHosts))
-        {
+        } else if self.ui.hosts_open {
             DockDestination::Hosts
         } else if self.display_active() {
             DockDestination::Display
@@ -407,6 +531,7 @@ impl App {
             selection_extras,
             hints: hints_overlay,
             list: list_overlay,
+            hosts: hosts_overlay,
             broadcast: !matches!(self.broadcast, BroadcastMode::Off),
             zoomed,
             dock_active,
