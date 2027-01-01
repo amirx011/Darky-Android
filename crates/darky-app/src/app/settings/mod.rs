@@ -811,7 +811,11 @@ impl App {
                 });
                 self.request_redraw();
             }
-            HitAction::PaletteCommand(id) => self.execute_palette(&id),
+            HitAction::Dock(dest) => self.handle_dock(dest),
+            HitAction::SettingsCommand(id) => {
+                self.close_settings();
+                self.execute_palette(&id);
+            }
             HitAction::HintPick(index) => {
                 if self.hints_open && index < self.hint_matches.len() {
                     self.hint_picked = Some(index);

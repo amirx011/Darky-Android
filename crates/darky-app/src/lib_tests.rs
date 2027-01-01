@@ -1027,7 +1027,7 @@
     }
 
     #[test]
-    fn mobile_palette_exposes_snippets_ssh_and_unicode_tools() {
+    fn palette_catalog_labels_and_common_split_are_consistent() {
         let ids: Vec<&str> = App::PALETTE_COMMANDS.iter().map(|cmd| cmd.id).collect();
         for expected in [
             "new_display",
@@ -1053,7 +1053,20 @@
                 "missing Persian palette label for {id}"
             );
         }
-        // Page 1's More key toggles the palette, which hosts those commands.
+
+        let mut app = App::new_for_test();
+        app.open_palette();
+        let common: Vec<&str> = app.palette_filtered.iter().map(|cmd| cmd.id).collect();
+        assert_eq!(common, App::PALETTE_COMMON_IDS.to_vec());
+        for id in &ids {
+            let in_common = App::PALETTE_COMMON_IDS.contains(id);
+            assert_eq!(
+                common.contains(id),
+                in_common,
+                "{id} must appear in exactly one of the palette or Settings → Commands"
+            );
+        }
+        // Page 1's More key toggles the palette, which hosts the common commands.
         let msg = messages(Lang::En);
         assert!(!msg.palette_placeholder.is_empty());
     }

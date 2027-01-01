@@ -20,6 +20,89 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Close transient overlays before a bottom-dock destination takes over.
+    fn close_dock_overlays(&mut self) {
+        if self.palette_open {
+            self.close_palette();
+        }
+        if self.list_mode.is_some() {
+            self.close_list();
+        }
+        if self.ui.tab_list_open {
+            self.ui.tab_list_open = false;
+        }
+        if self.hints_open {
+            self.close_hints();
+        }
+        if self.search_open {
+            self.toggle_search();
+        }
+        self.ui.theme_menu_open = false;
+        self.ui.starship_menu_open = false;
+    }
+
+    pub(crate) fn handle_dock(&mut self, dest: DockDestination) {
+        if self.storage_prompt_blocking() {
+            return;
+        }
+        match dest {
+            DockDestination::Terminal => {
+                self.close_dock_overlays();
+                if self.ui.settings_open {
+                    self.close_settings();
+                }
+                if self.display_active() {
+                    if let Some(index) = self
+                        .tabs
+                        .iter()
+                        .position(|tab| tab.kind == TabKind::Terminal)
+                    {
+                        self.select_tab(index);
+                    } else {
+                        self.add_tab();
+                    }
+                }
+                self.request_redraw();
+            }
+            DockDestination::Display => {
+                self.close_dock_overlays();
+                if self.ui.settings_open {
+                    self.close_settings();
+                }
+                if !self.display_active() {
+                    if let Some(index) = self.tabs.iter().position(|tab| tab.kind.is_display()) {
+                        self.select_tab(index);
+                    } else {
+                        self.add_display_tab();
+                    }
+                }
+                self.request_redraw();
+            }
+            DockDestination::Hosts => {
+                if !self.ui.settings_open
+                    && self.list_mode.is_some_and(|mode| mode == ListMode::SshHosts)
+                {
+                    self.request_redraw();
+                    return;
+                }
+                self.close_dock_overlays();
+                if self.ui.settings_open {
+                    self.close_settings();
+                }
+                self.open_list(ListMode::SshHosts);
+                self.request_redraw();
+            }
+            DockDestination::Settings => {
+                self.close_dock_overlays();
+                if !self.ui.settings_open {
+                    self.toggle_settings();
+                } else {
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+
     pub(crate) fn toggle_pane_zoom(&mut self) {
         if let Some(group) = self.active_group() {
             if !self.zoomed_groups.remove(&group) {

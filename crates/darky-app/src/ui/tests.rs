@@ -497,6 +497,7 @@
             bg_alpha: 1.0,
             mobile: false,
             keybar: Rect::new(0.0, height, width, 0.0),
+            dock: Rect::new(0.0, height, width, 0.0),
         }
     }
 
@@ -518,6 +519,7 @@
             list: None,
             broadcast: false,
             zoomed: false,
+            dock_active: DockDestination::Terminal,
         }
     }
 
@@ -1443,7 +1445,6 @@
         builder.build();
 
         let actions = [
-            HitAction::SettingsToggle,
             HitAction::NewTab,
             HitAction::SearchToggle,
             HitAction::PaletteToggle,
@@ -1454,6 +1455,12 @@
             .filter(|hit| actions.iter().any(|a| std::mem::discriminant(a) == std::mem::discriminant(&hit.action)))
             .collect();
         assert_eq!(toolbar_hits.len(), actions.len());
+        assert!(
+            !ui.hits
+                .iter()
+                .any(|hit| matches!(hit.action, HitAction::SettingsToggle)),
+            "mobile top bar must leave Settings to the bottom dock"
+        );
         for hit in &toolbar_hits {
             assert!(
                 hit.rect.w >= 44.0 && hit.rect.h >= 44.0,
@@ -1601,6 +1608,316 @@
                 button.action
             );
         }
+    }
+
+    #[test]
+    fn mobile_dock_draws_all_destinations_and_registers_hits() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+        let mut layout = headless_layout(360.0, 640.0);
+        layout.mobile = true;
+        layout.titlebar_h = 0.0;
+        layout.toolbar_h = 40.0;
+        layout.topbar_h = 40.0;
+        layout.term = Rect::new(0.0, 40.0, 360.0, 544.0);
+        layout.keybar = Rect::new(0.0, 584.0, 360.0, 0.0);
+        layout.dock = Rect::new(0.0, 584.0, 360.0, DOCK_BASE_H);
+        let dock_y = layout.dock.y;
+        let mut ui = UiState::default();
+        let mut overlays = empty_overlays();
+        overlays.dock_active = DockDestination::Display;
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        let builder = FrameBuilder::new_headless(
+            &mut scene,
+            &mut measure,
+            layout,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &keybar,
+            &[],
+            0,
+            &[],
+            false,
+            overlays,
+        );
+        builder.build();
+
+        let mut dock_hits: Vec<(DockDestination, Rect)> = ui
+            .hits
+            .iter()
+            .filter_map(|hit| match hit.action {
+                HitAction::Dock(dest) => Some((dest, hit.rect)),
+                _ => None,
+            })
+            .collect();
+        dock_hits.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        assert_eq!(
+            dock_hits.iter().map(|(dest, _)| *dest).collect::<Vec<_>>(),
+            vec![
+                DockDestination::Terminal,
+                DockDestination::Display,
+                DockDestination::Hosts,
+                DockDestination::Settings,
+            ]
+        );
+        for (_, rect) in dock_hits {
+            assert!((rect.h - DOCK_BASE_H).abs() < 0.01);
+            assert!((rect.y - dock_y).abs() < 0.01);
+        }
+        for label in ["Terminal", "Display", "Hosts", "Settings"] {
+            assert!(
+                scene_text(&scene.ui_texts, label),
+                "missing dock label {label}"
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mobile_frame<'a>(
+        layout: Layout,
+        ui: &'a mut UiState,
+        keybar: &'a crate::KeybarLayout,
+        scene: &'a mut Scene,
+        measure: &'a mut MeasureCache,
+        config: &'a Config,
+        presets: &'a PresetFile,
+        theme: &'a ThemeDef,
+    ) {
+        let builder = FrameBuilder::new_headless(
+            scene,
+            measure,
+            layout,
+            Lang::En,
+            config,
+            presets,
+            theme,
+            ui,
+            keybar,
+            &[],
+            0,
+            &[],
+            false,
+            empty_overlays(),
+        );
+        builder.build();
+    }
+
+    #[test]
+    fn mobile_keyboard_visible_hides_dock_but_keeps_keybar() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+        let mut layout = headless_layout(360.0, 640.0);
+        layout.mobile = true;
+        layout.titlebar_h = 0.0;
+        layout.toolbar_h = 40.0;
+        layout.topbar_h = 40.0;
+        layout.term = Rect::new(0.0, 40.0, 360.0, 520.0);
+        layout.keybar = Rect::new(0.0, 560.0, 360.0, 80.0);
+        layout.dock = Rect::new(0.0, 640.0, 360.0, 0.0);
+        let mut ui = UiState::default();
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        mobile_frame(
+            layout,
+            &mut ui,
+            &keybar,
+            &mut scene,
+            &mut measure,
+            &config,
+            &presets,
+            theme,
+        );
+
+        assert!(
+            !ui.hits
+                .iter()
+                .any(|hit| matches!(hit.action, HitAction::Dock(_))),
+            "dock hits must disappear with the IME-visible dock"
+        );
+        assert!(
+            !scene_text(&scene.ui_texts, "Hosts"),
+            "hidden dock must not paint destination labels"
+        );
+        assert!(
+            ui.hits
+                .iter()
+                .any(|hit| matches!(hit.action, HitAction::MobileKey(_))),
+            "keybar stays available above the IME"
+        );
+    }
+
+    #[test]
+    fn mobile_keybar_default_rows_have_aligned_even_columns() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+        let mut layout = headless_layout(400.0, 800.0);
+        layout.mobile = true;
+        layout.titlebar_h = 0.0;
+        layout.toolbar_h = 40.0;
+        layout.topbar_h = 40.0;
+        layout.term = Rect::new(0.0, 40.0, 400.0, 639.0);
+        layout.keybar = Rect::new(0.0, 719.0, 400.0, 81.0);
+        layout.dock = Rect::new(0.0, 800.0, 400.0, 0.0);
+        let keybar_y = layout.keybar.y;
+        let mut ui = UiState::default();
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        mobile_frame(
+            layout,
+            &mut ui,
+            &keybar,
+            &mut scene,
+            &mut measure,
+            &config,
+            &presets,
+            theme,
+        );
+
+        let hits: Vec<&HitBox> = ui
+            .hits
+            .iter()
+            .filter(|hit| matches!(hit.action, HitAction::MobileKey(_)))
+            .collect();
+        let mut row1: Vec<&HitBox> = hits
+            .iter()
+            .copied()
+            .filter(|hit| hit.rect.y < keybar_y + 40.0)
+            .collect();
+        let mut row2: Vec<&HitBox> = hits
+            .iter()
+            .copied()
+            .filter(|hit| hit.rect.y >= keybar_y + 40.0)
+            .collect();
+        row1.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
+        row2.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
+        let key_order = |row: &[&HitBox]| -> Vec<MobileKey> {
+            row.iter()
+                .map(|hit| match hit.action {
+                    HitAction::MobileKey(key) => key,
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        assert_eq!(
+            key_order(&row1),
+            vec![
+                MobileKey::Esc,
+                MobileKey::Ctrl,
+                MobileKey::Alt,
+                MobileKey::Shift,
+                MobileKey::Tab,
+                MobileKey::Copy,
+                MobileKey::Paste,
+                MobileKey::Keyboard,
+                MobileKey::More,
+            ]
+        );
+        assert_eq!(
+            key_order(&row2),
+            vec![
+                MobileKey::Home,
+                MobileKey::End,
+                MobileKey::PgUp,
+                MobileKey::PgDn,
+                MobileKey::Delete,
+                MobileKey::Left,
+                MobileKey::Up,
+                MobileKey::Down,
+                MobileKey::Right,
+            ]
+        );
+        assert_eq!(row1.len(), row2.len());
+        for (top, bottom) in row1.iter().zip(row2.iter()) {
+            assert!(
+                (top.rect.x - bottom.rect.x).abs() < 0.01
+                    && (top.rect.w - bottom.rect.w).abs() < 0.01,
+                "columns must align across both keybar rows"
+            );
+        }
+        let first_w = row1[0].rect.w;
+        assert!(
+            row1.iter()
+                .chain(row2.iter())
+                .all(|hit| (hit.rect.w - first_w).abs() < 0.01),
+            "all keys must share one even column width"
+        );
+    }
+
+    #[test]
+    fn settings_commands_tab_lists_only_non_common_commands() {
+        let presets = crate::presets();
+        let config = Config::defaults(&presets);
+        let theme =
+            darky_render::theme::resolve_theme(&presets, &config.theme, &config.mode, Some(false))
+                .expect("default theme");
+        let keybar = crate::KeybarLayout::default_layout();
+        let mut layout = headless_layout(400.0, 800.0);
+        layout.mobile = true;
+        layout.titlebar_h = 0.0;
+        layout.toolbar_h = 40.0;
+        layout.topbar_h = 40.0;
+        layout.settings_overlay = true;
+        layout.panel = Some(Rect::new(0.0, 40.0, 400.0, 760.0));
+        layout.term = Rect::new(0.0, 40.0, 400.0, 760.0);
+        let mut ui = UiState {
+            settings_open: true,
+            settings_tab: SettingsTab::Commands,
+            ..Default::default()
+        };
+        let mut scene = Scene::new();
+        let mut measure = MeasureCache::default();
+        let builder = FrameBuilder::new_headless(
+            &mut scene,
+            &mut measure,
+            layout,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &keybar,
+            &[],
+            0,
+            &[],
+            false,
+            empty_overlays(),
+        );
+        builder.build();
+
+        let commands: Vec<&str> = ui
+            .hits
+            .iter()
+            .filter_map(|hit| match &hit.action {
+                HitAction::SettingsCommand(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(commands.contains(&"close_pane"));
+        assert!(commands.contains(&"split_right"));
+        for common in crate::App::PALETTE_COMMON_IDS {
+            assert!(
+                !commands.contains(&common),
+                "common command {common} must stay in the palette only"
+            );
+        }
+        assert!(scene_text(&scene.ui_texts, "More terminal and window commands"));
+        assert!(scene_text(&scene.ui_texts, "Close tab or pane"));
     }
 
     #[test]

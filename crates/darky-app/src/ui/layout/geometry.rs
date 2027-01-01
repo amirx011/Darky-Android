@@ -89,6 +89,10 @@ pub const TOOLBAR_BASE_H: f32 = 40.0;
 
 pub const KEYBAR_BASE_H: f32 = 44.0;
 
+/// Height of the Android bottom navigation dock (Terminal, Display, Hosts,
+/// Settings).
+pub const DOCK_BASE_H: f32 = 56.0;
+
 /// Height of the Android keybar for `rows` visual rows. One row keeps the
 /// historical 44dp height; extra rows add 37dp each so a two-row Termux-style
 /// bar does not squeeze terminal content.
@@ -97,9 +101,37 @@ pub fn keybar_rows_height(rows: usize, scale: f32) -> f32 {
     (KEYBAR_BASE_H * scale) + (rows - 1.0) * 37.0 * scale
 }
 
+/// Reserved `(dock_h, keybar_h)` on Android. Desktop has no bottom chrome.
+fn mobile_chrome_heights(
+    mobile: bool,
+    scale: f32,
+    settings_open: bool,
+    keybar_rows: usize,
+    keyboard_visible: bool,
+) -> (f32, f32) {
+    if !mobile {
+        return (0.0, 0.0);
+    }
+    // The dock yields the bottom edge to the IME so the shortcut keybar and
+    // terminal get the available height while typing.
+    let dock_h = if keyboard_visible {
+        0.0
+    } else {
+        DOCK_BASE_H * scale
+    };
+    // The shortcut keybar is hidden while settings are open so the panel
+    // owns the body height; the dock stays visible for navigation.
+    let keybar_h = if !settings_open && keybar_rows > 0 {
+        keybar_rows_height(keybar_rows, scale)
+    } else {
+        0.0
+    };
+    (dock_h, keybar_h)
+}
+
 /// Heights of the two top bars: the window title bar (same colour as the page)
-/// and the slightly lighter toolbar carrying tabs, new-tab and settings.
-/// Android is fullscreen so it keeps only the toolbar row.
+/// and the slightly lighter toolbar carrying tabs and controls. Android is
+/// fullscreen so it keeps only the toolbar row.
 pub fn topbar_heights(scale: f32) -> (f32, f32) {
     if cfg!(target_os = "android") {
         (0.0, TOOLBAR_BASE_H * scale)
@@ -139,7 +171,7 @@ pub(crate) fn panel_and_term_rects(
     rtl: bool,
     insets: Insets,
 ) -> (bool, Option<Rect>, Rect) {
-    panel_and_term_rects_rows(width, height, scale, settings_open, rtl, insets, 1)
+    panel_and_term_rects_rows(width, height, scale, settings_open, rtl, insets, 1, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -151,26 +183,32 @@ pub(crate) fn panel_and_term_rects_rows(
     rtl: bool,
     insets: Insets,
     keybar_rows: usize,
+    keyboard_visible: bool,
 ) -> (bool, Option<Rect>, Rect) {
     let (title_h, tool_h) = topbar_heights(scale);
     let topbar_h = title_h + tool_h;
-    // The shortcut keybar is hidden while settings are open so the panel
-    // owns the full body height and is never cut off by the bar. Passing
-    // `keybar_rows == 0` hides the bar as well.
-    let keybar_h = if cfg!(target_os = "android") && !settings_open && keybar_rows > 0 {
-        keybar_rows_height(keybar_rows, scale)
-    } else {
-        0.0
-    };
+    let mobile = cfg!(target_os = "android");
+    let (dock_h, keybar_h) = mobile_chrome_heights(
+        mobile,
+        scale,
+        settings_open,
+        keybar_rows,
+        keyboard_visible,
+    );
     let content_x = insets.left;
     let content_w = (width - insets.left - insets.right).max(1.0);
     let top = insets.top + topbar_h;
-    let body_h = (height - top - keybar_h - insets.bottom).max(1.0);
+    let body_h = (height - top - keybar_h - dock_h - insets.bottom).max(1.0);
     let settings_w = (340.0 * scale).min(content_w * 0.92);
-    let settings_overlay = content_w < 760.0 * scale;
+    let settings_overlay = mobile || content_w < 760.0 * scale;
     let panel = if settings_open {
-        let x = content_x + if rtl { 0.0 } else { content_w - settings_w };
-        Some(Rect::new(x, top, settings_w, body_h))
+        if mobile {
+            // Full-page settings on Android, above the dock when it is shown.
+            Some(Rect::new(content_x, top, content_w, body_h))
+        } else {
+            let x = content_x + if rtl { 0.0 } else { content_w - settings_w };
+            Some(Rect::new(x, top, settings_w, body_h))
+        }
     } else {
         None
     };
@@ -219,6 +257,7 @@ pub fn compute_layout(
     rtl: bool,
     insets: Insets,
     keybar_rows: usize,
+    keyboard_visible: bool,
 ) -> Layout {
     let (titlebar_h, toolbar_h) = topbar_heights(scale);
     let topbar_h = titlebar_h + toolbar_h;
@@ -226,6 +265,7 @@ pub fn compute_layout(
     let probe = renderer.measure_text("M", FontFamily::Mono, font_px);
     let cell_w = snapped_cell_width(probe, font_px);
     let pad = config.padding * scale;
+    let mobile = cfg!(target_os = "android");
     let (settings_overlay, panel, term) = panel_and_term_rects_rows(
         width,
         height,
@@ -234,15 +274,18 @@ pub fn compute_layout(
         rtl,
         insets,
         keybar_rows,
+        keyboard_visible,
     );
-    let mobile = cfg!(target_os = "android");
-    let keybar_h = if mobile && !settings_open && keybar_rows > 0 {
-        keybar_rows_height(keybar_rows, scale)
-    } else {
-        0.0
-    };
+    let (dock_h, keybar_h) = mobile_chrome_heights(
+        mobile,
+        scale,
+        settings_open,
+        keybar_rows,
+        keyboard_visible,
+    );
     let content_x = insets.left;
     let content_w = (width - insets.left - insets.right).max(1.0);
+    let dock_y = height - insets.bottom - dock_h;
     Layout {
         scale,
         width,
@@ -262,12 +305,8 @@ pub fn compute_layout(
         corner_radius: 12.0 * scale,
         bg_alpha: 1.0,
         mobile,
-        keybar: Rect::new(
-            content_x,
-            height - insets.bottom - keybar_h,
-            content_w,
-            keybar_h,
-        ),
+        keybar: Rect::new(content_x, dock_y - keybar_h, content_w, keybar_h),
+        dock: Rect::new(content_x, dock_y, content_w, dock_h),
     }
 }
 
@@ -341,4 +380,24 @@ pub(crate) fn dropdown_visible_items(menu: Rect, item_count: usize, s: f32) -> u
     ((content_h / item_h).floor() as usize)
         .max(1)
         .min(item_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_dock_yields_to_visible_keyboard_while_keybar_stays() {
+        let (dock, keybar) = mobile_chrome_heights(true, 2.0, false, 2, false);
+        assert_eq!(dock, DOCK_BASE_H * 2.0);
+        assert_eq!(keybar, keybar_rows_height(2, 2.0));
+
+        let (dock, keybar) = mobile_chrome_heights(true, 2.0, false, 2, true);
+        assert_eq!(dock, 0.0, "hidden dock must not reserve height above IME");
+        assert_eq!(keybar, keybar_rows_height(2, 2.0));
+
+        let (dock, keybar) = mobile_chrome_heights(true, 2.0, true, 2, true);
+        assert_eq!((dock, keybar), (0.0, 0.0));
+        assert_eq!(mobile_chrome_heights(false, 2.0, false, 2, false), (0.0, 0.0));
+    }
 }

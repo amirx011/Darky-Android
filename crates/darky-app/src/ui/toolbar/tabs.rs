@@ -417,11 +417,7 @@ impl<'a> FrameBuilder<'a> {
         let s = self.s();
         let rtl = self.layout.rtl;
         let align = if rtl { Align::End } else { Align::Start };
-        let backdrop_h = if self.layout.mobile && self.layout.keybar.h > 0.0 {
-            self.layout.keybar.y.max(0.0)
-        } else {
-            self.layout.height
-        };
+        let backdrop_h = self.bottom_chrome_limit();
         let area = Rect::new(0.0, 0.0, self.layout.width, backdrop_h);
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.38]);
         self.register(area, HitAction::TabListDismiss, None);
